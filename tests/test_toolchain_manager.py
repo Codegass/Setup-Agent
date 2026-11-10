@@ -365,6 +365,82 @@ def test_java_version_normalization_does_not_change_other_tool_versions():
     assert manager.matches_requirement("unknown", requirement, tool="java") is False
 
 
+def test_probed_java_version_keeps_all_five_parts():
+    # Ubuntu 24.04's openjdk-17-jdk prints a JEP 322 version with five parts.
+    path = "/usr/lib/jvm/java-17-openjdk-amd64/bin/java"
+    orchestrator = FakeToolchainOrchestrator(
+        {
+            path: 'openjdk version "17.0.21.0.3" 2026-10-24\n'
+            "OpenJDK Runtime Environment (build 17.0.21.0.3+1-1-24.04.1-Ubuntu)\n"
+            "OpenJDK 64-Bit Server VM (build 17.0.21.0.3+1-1-24.04.1-Ubuntu, mixed mode)"
+        }
+    )
+    orchestrator.publish_overlay(
+        {"version": 1, "tools": {"java": {"active": path, "candidates": {path: {}}}}}
+    )
+    requirement = ToolVersionRequirement.from_raw("[17.0.21.0.3]")
+
+    resolved = ToolchainManager(orchestrator).resolve(
+        ToolchainSpec(name="java", executable="java", version_requirement=requirement)
+    )
+
+    assert resolved is not None
+    assert resolved.candidate.version == "17.0.21.0.3"
+
+
+@pytest.mark.parametrize(
+    ("lower", "higher"),
+    [("17.0.21.0.3", "17.0.21.0.4"), ("17.0.21", "17.0.21.0.3"), ("17", "17.0.1")],
+)
+def test_highest_registered_version_compares_every_part_and_any_length(lower, higher):
+    # The lower version sits on the path that wins a tie, so only a real
+    # version comparison selects the higher one.
+    lower_path, higher_path = "/opt/a-jdk/bin/java", "/opt/b-jdk/bin/java"
+    orchestrator = FakeToolchainOrchestrator(
+        {
+            lower_path: f'openjdk version "{lower}"',
+            higher_path: f'openjdk version "{higher}"',
+        }
+    )
+    orchestrator.publish_overlay(
+        {
+            "version": 1,
+            "tools": {
+                "java": {
+                    "candidates": {
+                        lower_path: {"version": lower},
+                        higher_path: {"version": higher},
+                    }
+                }
+            },
+        }
+    )
+
+    resolved = ToolchainManager(orchestrator).resolve(
+        ToolchainSpec(name="java", executable="java")
+    )
+
+    assert resolved is not None
+    assert resolved.candidate.path == higher_path
+
+
+@pytest.mark.parametrize(
+    ("version", "raw", "accepted"),
+    [
+        ("3.9.6.0.1", "3.9.6.0.2", False),
+        ("3.9.6.0.2", "3.9.6.0.2", True),
+        ("3.9.6.0.1", "[3.9.6.0.2,)", False),
+        ("3.9.6.0.3", "[3.9.6.0.2,)", True),
+        ("3.9.0", "3.9", True),
+        ("3.9", "3.9.0", True),
+    ],
+)
+def test_exact_and_range_requirements_compare_versions_the_same_way(version, raw, accepted):
+    requirement = ToolVersionRequirement.from_raw(raw)
+
+    assert ToolchainManager(None).matches_requirement(version, requirement) is accepted
+
+
 def test_bare_resolution_inherits_observed_overlay_requirement():
     orchestrator = FakeToolchainOrchestrator(
         {

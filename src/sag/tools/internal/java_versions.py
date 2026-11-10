@@ -94,14 +94,24 @@ def parse_java_verification(output: str) -> Dict[str, Optional[str]]:
 
 
 def _java_version_tuple(raw: Any) -> Optional[tuple[int, ...]]:
-    """Numeric Enforcer versions only; unresolved/qualified versions stay unknown."""
+    """Numeric Enforcer versions only; unresolved/qualified versions stay unknown.
+
+    JEP 322 puts no limit on the numeric parts: Ubuntu 24.04's openjdk-17-jdk
+    states itself as `17.0.21.0.3`, and every part counts. The tuple is padded
+    to four parts and drops zeros past the fourth, so `17.0.21` and
+    `17.0.21.0.0` are one tuple and Python's tuple order is version order
+    whatever the lengths.
+    """
     value = str(raw or "").strip()
-    if not re.fullmatch(r"\d+(?:[._-]\d+){0,3}", value):
+    if not re.fullmatch(r"\d+(?:[._-]\d+)*", value):
         return None
     parts = [int(part) for part in re.split(r"[._-]", value)]
     if len(parts) > 1 and parts[0] == 1:
         parts.pop(0)
-    return tuple(parts + [0] * (4 - len(parts)))
+    parts += [0] * (4 - len(parts))
+    while len(parts) > 4 and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
 
 
 @dataclass(frozen=True)
