@@ -63,6 +63,21 @@ three cannot describe the same run differently.
   is still killed when every live member of the group is in the job's session;
   stall diagnostics dump every JVM in the group, newest first.
 
+### Java versions with five parts (2026-11-10)
+
+- Ubuntu 24.04's `openjdk-17-jdk` moved to `17.0.21.0.3`; JEP 322 allows any
+  number of numeric parts. The Java version reader accepted at most four, so
+  the version was unknown and could satisfy no requirement: `env register`
+  refused the JDK 17 the provision had just installed (`Registered java
+  17.0.21.0.3 does not satisfy [17,)`), and every Maven call ran on the image's
+  Java 8 (commons-csv r2 and r3 of the 2026-11-10 regression run). The reader
+  now keeps every numeric part, `17.0.21` and `17.0.21.0.0` are the same
+  version, and qualified strings (`17.0.21.0.3+1`) stay unknown.
+- The toolchain manager reads all five parts from `java -version` (it kept
+  `17.0.21.0`), counts every part in exact and range checks for any tool,
+  treats `3.9` and `3.9.0` as one version, and picks the highest registered
+  version by version order whatever the lengths (it chose 17 over 17.0.1).
+
 ### Task completion
 
 - Tracked files that the required command itself rewrote (a test suite
