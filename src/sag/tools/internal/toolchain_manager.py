@@ -841,9 +841,6 @@ class ToolchainManager:
     def _compare_versions(self, left: str, right: str) -> int:
         left_tuple = self._version_tuple(left)
         right_tuple = self._version_tuple(right)
-        width = max(len(left_tuple), len(right_tuple))
-        left_tuple = left_tuple + (0,) * (width - len(left_tuple))
-        right_tuple = right_tuple + (0,) * (width - len(right_tuple))
         if left_tuple < right_tuple:
             return -1
         if left_tuple > right_tuple:
@@ -851,16 +848,36 @@ class ToolchainManager:
         return 0
 
     def _negative_version_tuple(self, version: Optional[str]) -> Tuple[int, ...]:
-        return tuple(-part for part in self._version_tuple(version or "0"))
+        """Sort key that puts the higher version first.
+
+        Negating each part reverses the order of two versions that differ at a
+        shared position, but not Python's rule that a prefix sorts first:
+        `(-17,)` would still sort before `(-17, 0, -1)`, putting 17 ahead of
+        17.0.1. The trailing 1 is larger than any negated part, so a version
+        sorts after every higher version it is a prefix of.
+        """
+        return tuple(-part for part in self._version_tuple(version or "0")) + (1,)
 
     def _version_tuple(self, version: str) -> Tuple[int, ...]:
-        return tuple(int(part) for part in re.findall(r"\d+", version)[:4]) or (0,)
+        """The leading numeric version, every part kept, trailing zeros dropped.
+
+        `3.9` and `3.9.0` are one version and so one tuple; with the zeros kept
+        Python would compare them by length. A five-part JDK (`17.0.21.0.3`)
+        keeps its fifth part. Text after the numeric run (`+1-Ubuntu`, a
+        commit hash, a date) is not part of the version.
+        """
+        match = re.search(r"\d+(?:[._-]\d+)*", version)
+        parts = [int(part) for part in re.split(r"[._-]", match.group(0))] if match else [0]
+        while len(parts) > 1 and parts[-1] == 0:
+            parts.pop()
+        return tuple(parts)
 
     def _extract_version(self, output: str) -> Optional[str]:
         match = re.search(r"Apache Maven\s+([0-9]+(?:\.[0-9]+){0,3})", output)
         if match:
             return match.group(1)
-        match = re.search(r"\b([0-9]+(?:\.[0-9]+){1,3})\b", output)
+        # No cap on the parts: `openjdk version "17.0.21.0.3"` is five.
+        match = re.search(r"\b([0-9]+(?:\.[0-9]+)+)\b", output)
         return match.group(1) if match else None
 
     def _resolution_reason(
