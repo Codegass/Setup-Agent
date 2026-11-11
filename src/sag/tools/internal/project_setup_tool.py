@@ -73,11 +73,13 @@ def repository_identity(url: Optional[str]) -> Optional[str]:
     """Host and path of a git URL, lower-cased, without `.git`; None if it is not one.
 
     `https://github.com/Apache/commons-cli.git/`, `https://github.com/apache/commons-cli`
-    and `git@github.com:apache/commons-cli.git` are one repository.
+    and `git@github.com:apache/commons-cli.git` are one repository, and so are
+    `host:org/repo.git` and `git@host:org/repo` (the scp form, with or without a
+    user). A local path or `file://` URL has no host and gives None.
     """
 
     text = str(url or "").strip()
-    match = re.fullmatch(r"[\w.-]+@([\w.-]+):(.+)", text)
+    match = re.fullmatch(r"(?:[\w.-]+@)?([\w.-]+):(?!/)(.+)", text)
     if match:
         host, path = match.group(1), match.group(2)
     else:
@@ -1684,7 +1686,12 @@ class ProjectSetupTool(BaseTool):
         wanted = repository_identity(self.run_repository_url)
         if wanted is not None and repository_identity(repository_url) == wanted:
             return None
-        if wanted is None:
+        run_text = str(self.run_repository_url or "").strip().rstrip("/")
+        # A local path or file:// URL has no host/path identity: only the
+        # run's own text, give or take a trailing slash, is that repository.
+        if wanted is None and run_text and str(repository_url).strip().rstrip("/") == run_text:
+            return None
+        if not run_text:
             error = (
                 "Web access is turned off for this run, and this run names no repository "
                 "to clone, so clone fetches nothing."

@@ -571,6 +571,52 @@ def test_with_web_access_off_clone_of_the_run_repository_runs(url):
     assert any(command.startswith("git clone ") for command in orchestrator.commands)
 
 
+@pytest.mark.parametrize(
+    "run_repository, url",
+    [
+        ("file:///srv/mirror/commons-cli.git", "file:///srv/mirror/commons-cli.git"),
+        ("file:///srv/mirror/commons-cli.git", "file:///srv/mirror/commons-cli.git/"),
+        ("/srv/mirror/commons-cli", "/srv/mirror/commons-cli"),
+        ("host:org/repo.git", "host:org/repo.git"),
+        ("host:org/repo.git", "git@host:org/repo"),
+    ],
+)
+def test_with_web_access_off_clone_of_a_local_or_userless_run_repository_runs(
+    run_repository, url
+):
+    orchestrator = _CloneOrchestrator()
+
+    result = _clone_tool(
+        orchestrator, web_access=False, run_repository_url=run_repository
+    ).execute(action="clone", repo_url=url)
+
+    assert result.error_code != "CLONE_NOT_RUN_REPOSITORY"
+    assert any(command.startswith("git clone ") for command in orchestrator.commands)
+
+
+@pytest.mark.parametrize(
+    "run_repository, url",
+    [
+        ("file:///srv/mirror/commons-cli.git", "file:///etc"),
+        ("/srv/mirror/commons-cli", "https://github.com/apache/commons-cli.git"),
+        ("host:org/repo.git", "host:org/other.git"),
+    ],
+)
+def test_with_web_access_off_a_local_run_repository_does_not_open_other_urls(
+    run_repository, url
+):
+    orchestrator = _CloneOrchestrator()
+
+    result = _clone_tool(
+        orchestrator, web_access=False, run_repository_url=run_repository
+    ).execute(action="clone", repo_url=url)
+
+    assert result.error_code == "CLONE_NOT_RUN_REPOSITORY"
+    assert run_repository in result.error
+    assert "names no repository" not in result.error
+    assert orchestrator.commands == []
+
+
 def test_with_web_access_off_and_no_run_repository_clone_is_refused():
     orchestrator = _CloneOrchestrator()
 

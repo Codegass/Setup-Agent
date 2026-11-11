@@ -49,7 +49,8 @@ three cannot describe the same run differently.
   with "Web access is turned off for this run" and no request is made, and the
   tool description, parameter help, suggestions, system prompt and
   unknown-tool hints no longer mention the web. Clone fetches only this run's
-  repository (any other URL is refused, `CLONE_NOT_RUN_REPOSITORY`). On, every
+  repository, matched by host and path, or by its exact text for a local path
+  or `file://` URL (any other URL is refused, `CLONE_NOT_RUN_REPOSITORY`). On, every
   one of those texts is byte-for-byte what it was and clone takes any URL as
   before. The run pin's recorded config shows the value. The repo-only
   benchmark runs every agent without a web tool; SAG's own fixed downloads
