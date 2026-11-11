@@ -698,6 +698,7 @@ class SetupAgent:
             gradle_tool=gradle_tool,
             python_tool=python_tool,
         )
+        web_access = getattr(self.config, "web_search_enabled", True) is not False
         tools = [
             BashTool(self.orchestrator, config=bash_config, build_tool=build_tool),
             FileIOTool(self.orchestrator),
@@ -712,8 +713,11 @@ class SetupAgent:
             SearchTool(
                 self.orchestrator,
                 output_search=output_search,
-                web_search=WebSearchTool(),
+                # With web search off the tool has no web backend at all and
+                # does not mention one to the model.
+                web_search=WebSearchTool() if web_access else None,
                 command_tracker=self.command_tracker,
+                web_access=web_access,
             ),
             report_tool,
         ]

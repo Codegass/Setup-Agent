@@ -958,7 +958,11 @@ class ToolOrchestrator:
                 "file_io": "Read, write, and manipulate files",
                 "build": "Run builds and tests (action= deps|compile|test|package; auto-selects maven/gradle)",
                 "project": "Clone, provision, analyze, and register env (action= clone|provision|analyze|env)",
-                "search": "Search stored outputs, container files, job logs, or the web",
+                "search": (
+                    "Search stored outputs, container files, job logs, or the web"
+                    if getattr(self.tools.get("search"), "web_access", True) is not False
+                    else "Search stored outputs, container files, or job logs"
+                ),
                 "manage_context": "Manage task context and branching",
                 "report": "Generate project reports",
             }

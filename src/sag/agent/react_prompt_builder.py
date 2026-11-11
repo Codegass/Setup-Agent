@@ -19,6 +19,28 @@ if TYPE_CHECKING:
     from .phase_handoff import HandoffProjection
 
 
+#: With web search off, the prompt sentences that offer the web are rewritten
+#: to the same sentence without it. Applied to the text loaded from
+#: react_engine.yaml, so the bundle (and its hash in the run pin) is the same
+#: either way, and with web search on the prompt is byte-for-byte unchanged.
+WEB_OFF_PROMPT_REWRITES: tuple[tuple[str, str], ...] = (
+    (
+        "Search stored output refs, container files, job logs, or the web (target='web:<query>')",
+        "Search stored output refs, container files, or job logs",
+    ),
+    (
+        "search supports stored output refs, container files, job logs, and web targets",
+        "search supports stored output refs, container files, and job logs",
+    ),
+)
+
+
+def _without_web(text: str) -> str:
+    for before, after in WEB_OFF_PROMPT_REWRITES:
+        text = text.replace(before, after)
+    return text
+
+
 class ReActPromptBuilder:
     """Render the system prompt and the per-phase intro guidance."""
 
@@ -159,7 +181,14 @@ Current Focus: {context_info.get('focus', 'Not specified')}
             # Prompt key: initial_system.continuous_cycle_reminder
             parts.append(self.prompts.get("initial_system.continuous_cycle_reminder"))
 
-        return "\n\n".join(part.rstrip() for part in parts if part).rstrip() + "\n"
+        prompt = "\n\n".join(part.rstrip() for part in parts if part).rstrip() + "\n"
+        return prompt if self._web_access() else _without_web(prompt)
+
+    def _web_access(self) -> bool:
+        """Whether this run's search tool offers `web:` and `url:` targets."""
+
+        search = self.tools.get("search") if isinstance(self.tools, dict) else None
+        return getattr(search, "web_access", True) is not False
 
     def _repository_ref_notice(self, repository_ref: str | None) -> str:
         if not repository_ref:

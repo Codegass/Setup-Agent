@@ -26,6 +26,15 @@ DEFAULT_BUILD_COVERAGE_THRESHOLD = 1.0
 # rate is named by the band table — never by a configured cut-off.
 
 
+def _env_flag(name: str, *, default: bool) -> bool:
+    """A yes/no setting from the environment: true/1/yes or false/0/no."""
+
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in ("true", "1", "yes")
+
+
 class Config(BaseModel):
     """Main configuration class."""
 
@@ -77,6 +86,10 @@ class Config(BaseModel):
     # Opt-in account for the project's own commands (build, test, install and
     # the bash tool). None keeps every command as root, exactly as before.
     project_user: Optional[str] = Field(default=None, pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
+    # The `web:` and `url:` targets of the search tool (DuckDuckGo search and
+    # a page reader). False removes them from the model's tools and prompt for
+    # the whole run: the repo-only benchmark gives no agent a web tool.
+    web_search_enabled: bool = True
 
     # Agent configuration
     max_iterations: int = Field(default=50)
@@ -211,6 +224,7 @@ class Config(BaseModel):
                 else None
             ),
             project_user=os.getenv("SAG_PROJECT_USER") or None,
+            web_search_enabled=_env_flag("SAG_WEB_SEARCH_ENABLED", default=True),
             max_iterations=int(os.getenv("SAG_MAX_ITERATIONS", "50")),
             code_mode=os.getenv("SAG_CODE_MODE", "false").lower() == "true",
             max_logical_tool_calls=int(os.getenv("SAG_MAX_LOGICAL_TOOL_CALLS", "150")),

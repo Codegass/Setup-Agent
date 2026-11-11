@@ -8,6 +8,18 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### Web search can be turned off for a run (2026-11-12)
+
+- **`SAG_WEB_SEARCH_ENABLED`** (`web_search_enabled`, default on). Off, the
+  search tool is built without its web backend: the `web:` (DuckDuckGo) and
+  `url:` (page reader) targets are refused with "Web access is turned off for
+  this run" and no request is made, and the tool description, parameter help,
+  suggestions, system prompt and unknown-tool hints no longer mention the web.
+  On, every one of those texts is byte-for-byte what it was. The run pin's
+  recorded config shows the value. The repo-only benchmark runs every agent
+  without a web tool; SAG's own fixed downloads (JDK, Maven, the repository
+  clone) and the shell inside the container are unchanged.
+
 ### The verdict says what happened, in measured terms (2026-10-22)
 
 - **The word follows the pinned command.** A grounded coding of every

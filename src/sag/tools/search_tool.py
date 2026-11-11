@@ -51,14 +51,29 @@ class SearchTool(BaseTool):
         output_search=None,
         web_search=None,
         command_tracker=None,
+        web_access: bool = True,
     ):
-        super().__init__(
-            name="search",
-            description=(
+        # Set before the base class builds the parameter schema from it.
+        self.web_access = bool(web_access)
+        if self.web_access:
+            targets = (
                 "Search stored outputs, files, background-job logs, or the web. "
                 "target: ref id (e.g. 'output_5b9a') | 'file:<path>' | 'name:<dir>' "
                 "| 'job:<id>' | 'web:<query>' | 'url:<https URL>' (read a known documentation/release page). "
-                "'file:' greps file CONTENTS (a file, or a directory searched "
+            )
+            web_pattern_note = "ignored for web; "
+        else:
+            targets = (
+                "Search stored outputs, files, or background-job logs. "
+                "target: ref id (e.g. 'output_5b9a') | 'file:<path>' | 'name:<dir>' "
+                "| 'job:<id>'. "
+            )
+            web_pattern_note = ""
+        super().__init__(
+            name="search",
+            description=(
+                targets
+                + "'file:' greps file CONTENTS (a file, or a directory searched "
                 "recursively): it matches text INSIDE files, so it cannot report "
                 "whether a file exists. "
                 "'file:' on a receipt under /workspace/.setup_agent/invocation_receipts or "
@@ -73,8 +88,9 @@ class SearchTool(BaseTool):
                 "searches instead of using PCRE-only inline flags such as (?i); "
                 "for 'name:' one or more shell globs separated by "
                 f"'{_NAME_GLOB_SEPARATOR}' (e.g. 'pom.xml|build.gradle|gradlew'), "
-                "matched against the name alone; ignored for web; "
-                "for a ref id, omit pattern to read the stored output itself."
+                "matched against the name alone; "
+                + web_pattern_note
+                + "for a ref id, omit pattern to read the stored output itself."
                 " Ref reads support zero-based start_line, exclusive end_line, column_offset "
                 "and max_chars; follow Next read to continue. Ref searches support "
                 "offset (matching lines to skip) and context_lines. File searches also support "
@@ -112,6 +128,8 @@ class SearchTool(BaseTool):
             return self._find_by_name(target[5:], pattern, max_results)
         if target.startswith("job:"):
             return self._poll_job(target[4:])
+        if (target.startswith("web:") or target.startswith("url:")) and not self.web_access:
+            return self._web_access_off()
         if target.startswith("web:"):
             return self._web(target[4:], max_results)
         if target.startswith("url:"):
@@ -156,7 +174,24 @@ class SearchTool(BaseTool):
                 "Use 'file:/workspace/...' to grep the CONTENTS of a file in the container",
                 "Use 'name:/workspace/...' to find a file by NAME under a directory",
                 "Use 'job:<id>' to grep a background job log",
-                "Use 'web:<query>' for a web search",
+                *(("Use 'web:<query>' for a web search",) if self.web_access else ()),
+            ],
+        )
+
+    @staticmethod
+    def _web_access_off() -> ToolResult:
+        """`web:` and `url:` when the run has web search turned off.
+
+        The backend is never reached, so no request leaves SAG. The answer
+        names no other web route to try: there is none in this run.
+        """
+
+        return ToolResult.completed_failure(
+            output="Web access is turned off for this run.",
+            error="Web access is turned off for this run",
+            error_code="WEB_ACCESS_OFF",
+            suggestions=[
+                "Use 'file:<path>' or 'name:<dir>' to read what is in the container",
             ],
         )
 
@@ -580,7 +615,11 @@ class SearchTool(BaseTool):
                         "recursively) and cannot report whether a file exists "
                         f"| name:<dir> matches file and directory NAMES under <dir> to "
                         f"depth {NAME_SEARCH_MAX_DEPTH}, reading no content "
-                        "| job:<id> | web:<query> | url:<https URL> reads a known documentation/release page"
+                        + (
+                            "| job:<id> | web:<query> | url:<https URL> reads a known documentation/release page"
+                            if self.web_access
+                            else "| job:<id>"
+                        )
                     ),
                 },
                 "pattern": {
@@ -592,7 +631,8 @@ class SearchTool(BaseTool):
                         "file: does not support inline PCRE flags such as (?i). "
                         "name: -> shell globs separated by "
                         f"'{_NAME_GLOB_SEPARATOR}' (e.g. 'pom.xml|build.gradle|gradlew') "
-                        "matched against the name alone; ignored for web"
+                        "matched against the name alone"
+                        + ("; ignored for web" if self.web_access else "")
                     ),
                 },
                 "ignore_case": {
