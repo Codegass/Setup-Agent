@@ -574,6 +574,39 @@ def _write_report_into_container(
         logger.warning(f"Could not write the setup report into the container at {where}")
 
 
+def _copy_from_container(
+    orchestrator, source: str, destination_dir, cli_destination: str | None = None
+) -> tuple[bool, str]:
+    """Copy ``source`` out of the container into ``destination_dir``, as `docker cp` would.
+
+    A container SAG created is copied with the `docker` CLI, as before. An
+    adopted one is read through the Docker API's archive call on that one
+    container: the CLI would make its own calls, through its own endpoint
+    settings, that the benchmark framework does not see SAG make.
+    """
+
+    if not getattr(orchestrator, "adopted", False):
+        target = cli_destination or f"{destination_dir}/"
+        copy_cmd = f"docker cp {orchestrator.container_name}:{source} {target}"
+        result = subprocess.run(copy_cmd, shell=True, capture_output=True, text=True)
+        return result.returncode == 0, result.stderr
+    import io
+    import tarfile
+
+    try:
+        container = orchestrator.client.containers.get(orchestrator.container_name)
+        stream, _stat = container.get_archive(source)
+        buffer = io.BytesIO()
+        for chunk in stream:
+            buffer.write(chunk)
+        buffer.seek(0)
+        with tarfile.open(fileobj=buffer, mode="r") as archive:
+            archive.extractall(destination_dir, filter="data")
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
+
 def _save_setup_artifacts(orchestrator: DockerOrchestrator, project_name: str) -> str | None:
     """Copy setup artifacts from Docker container to local session logs.
 
@@ -606,19 +639,16 @@ def _save_setup_artifacts(orchestrator: DockerOrchestrator, project_name: str) -
         )
 
         if check_result.get("output", "").strip() == "EXISTS":
-            # Copy .setup_agent folder
-            copy_cmd = (
-                f"docker cp {orchestrator.container_name}:/workspace/.setup_agent {session_dir}/"
+            # Copy .setup_agent folder. (`subprocess` is imported at module
+            # scope: a second import inside this function once made the name
+            # local to it and lost every report copy below.)
+            copied, error = _copy_from_container(
+                orchestrator, "/workspace/.setup_agent", session_dir
             )
-            # `subprocess` is imported at module scope. A second import here
-            # made the name local to this whole function, so a container with
-            # no `.setup_agent` folder left the report copy below reading an
-            # unbound local and losing every report it was asked to save.
-            result = subprocess.run(copy_cmd, shell=True, capture_output=True, text=True)
-            if result.returncode == 0:
+            if copied:
                 logger.info("✅ Copied .setup_agent folder from container")
             else:
-                logger.warning(f"Failed to copy .setup_agent folder: {result.stderr}")
+                logger.warning(f"Failed to copy .setup_agent folder: {error}")
         else:
             logger.info(".setup_agent folder not found in container, skipping")
 
@@ -636,13 +666,14 @@ def _save_setup_artifacts(orchestrator: DockerOrchestrator, project_name: str) -
                 if report_file:
                     # Extract filename from full path
                     filename = report_file.split("/")[-1]
-                    copy_cmd = f"docker cp {orchestrator.container_name}:{report_file} {session_dir}/{filename}"
-                    result = subprocess.run(copy_cmd, shell=True, capture_output=True, text=True)
-                    if result.returncode == 0:
+                    copied, error = _copy_from_container(
+                        orchestrator, report_file, session_dir, f"{session_dir}/{filename}"
+                    )
+                    if copied:
                         logger.info(f"✅ Copied {filename} from container")
                         copied_report = str(session_dir / filename)
                     else:
-                        logger.warning(f"Failed to copy {filename}: {result.stderr}")
+                        logger.warning(f"Failed to copy {filename}: {error}")
         else:
             logger.info("No setup report files found in container")
 
@@ -1050,7 +1081,16 @@ def project(
 
         # Check if project already exists (using docker_label for container naming)
         orchestrator = DockerOrchestrator(project_name=docker_label)
-        if orchestrator.container_exists():
+        if getattr(config, "adopt_existing_container", False):
+            # The container was made for this run by someone else (the
+            # benchmark framework): use it as it is, or fail. Never fall back
+            # to creating one.
+            adoption = orchestrator.adopt_existing_container()
+            if not adoption.adopted:
+                console.print(f"[bold red]❌ {adoption.message}[/bold red]")
+                sys.exit(1)
+            console.print(f"[dim]{adoption.message}[/dim]")
+        elif orchestrator.container_exists():
             console.print(
                 f"[bold yellow]⚠️ Container '{docker_name}' already exists![/bold yellow]"
             )

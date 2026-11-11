@@ -26,13 +26,32 @@ DEFAULT_BUILD_COVERAGE_THRESHOLD = 1.0
 # rate is named by the band table — never by a configured cut-off.
 
 
+_ENV_YES = ("true", "1", "yes", "on")
+_ENV_NO = ("false", "0", "no", "off")
+
+
 def _env_flag(name: str, *, default: bool) -> bool:
-    """A yes/no setting from the environment: true/1/yes or false/0/no."""
+    """A yes/no setting from the environment.
+
+    true/1/yes/on or false/0/no/off, in any case; unset or empty keeps the
+    default. Any other word is an error naming the variable: a typo must not
+    quietly turn web search off or leave adoption off.
+    """
 
     value = os.getenv(name)
     if value is None or not value.strip():
         return default
-    return value.strip().lower() in ("true", "1", "yes")
+    word = value.strip().lower()
+    if word in _ENV_YES:
+        return True
+    if word in _ENV_NO:
+        return False
+    raise ValueError(
+        f"{name}={value.strip()!r} is not a yes/no value; use one of "
+        + "/".join(_ENV_YES)
+        + " or "
+        + "/".join(_ENV_NO)
+    )
 
 
 class Config(BaseModel):
@@ -90,6 +109,10 @@ class Config(BaseModel):
     # a page reader). False removes them from the model's tools and prompt for
     # the whole run: the repo-only benchmark gives no agent a web tool.
     web_search_enabled: bool = True
+    # `sag project` works inside the container already named for the project
+    # (it must be running) instead of creating one, and never starts, stops,
+    # recreates or removes it. False keeps today's "already exists" answer.
+    adopt_existing_container: bool = False
 
     # Agent configuration
     max_iterations: int = Field(default=50)
@@ -225,6 +248,7 @@ class Config(BaseModel):
             ),
             project_user=os.getenv("SAG_PROJECT_USER") or None,
             web_search_enabled=_env_flag("SAG_WEB_SEARCH_ENABLED", default=True),
+            adopt_existing_container=_env_flag("SAG_ADOPT_EXISTING_CONTAINER", default=False),
             max_iterations=int(os.getenv("SAG_MAX_ITERATIONS", "50")),
             code_mode=os.getenv("SAG_CODE_MODE", "false").lower() == "true",
             max_logical_tool_calls=int(os.getenv("SAG_MAX_LOGICAL_TOOL_CALLS", "150")),

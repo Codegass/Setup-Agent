@@ -8,17 +8,57 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### `sag project` can adopt a running container (2026-11-12)
+
+- **`SAG_ADOPT_EXISTING_CONTAINER`** (`adopt_existing_container`, default
+  off). On, `sag project` works inside the container already named for the
+  project instead of answering "already exists". It must be running; a
+  stopped or missing container, one whose inspect fails, and one built from
+  another image than `SAG_DOCKER_BASE_IMAGE` (when that names an image id)
+  exit 1 with what was found. SAG creates, pulls, starts, stops and removes
+  nothing, and does not replace the container if it disappears mid-run. Its
+  Docker calls are ping/version, inspect of that container, exec
+  create/start/inspect in it and archive reads from it; `--record` copies
+  the run's files out through the archive call instead of `docker cp`. The
+  CPU monitor's statistics call and every image inspect are skipped. A
+  container whose image was removed after it was made is still adopted: its
+  recorded image id goes into the run pin (telling the two apart needs an
+  image inspect). The image, memory and CPU settings are not applied to an
+  adopted container; it runs as it was made.
+- **What creation set up is checked, not redone.** One exec checks the
+  commands SAG's steps and advice use (git, grep, rg, curl, tar, python3,
+  setsid, ps, pkill, sha256sum, timeout, base64), the executables its execs
+  name, the workspace, and with `SAG_PROJECT_USER` the account, its home,
+  `setpriv` and root's git access to a checkout that account owns. Anything
+  missing stops the run before the model starts and is named on the console.
+  Every exec carries `DEBIAN_FRONTEND=noninteractive` and `TERM`, which
+  creation puts in the container's own environment.
+- **The framework's checkout is used as it is.** In an adopted container,
+  cloning into a directory that already holds the repository answers with
+  the commit it is at and whether that is the requested ref, read locally;
+  nothing is fetched, reset, cleaned or checked out, and the pinned-task
+  provision reads it as done. The run pin keeps the first commit recorded, so
+  a later repeated clone cannot move it. Without adoption the answer is the
+  one it was.
+
 ### Web search can be turned off for a run (2026-11-12)
 
 - **`SAG_WEB_SEARCH_ENABLED`** (`web_search_enabled`, default on). Off, the
   search tool is built without its web backend: the `web:` (DuckDuckGo) and
-  `url:` (page reader) targets are refused with "Web access is turned off for
-  this run" and no request is made, and the tool description, parameter help,
-  suggestions, system prompt and unknown-tool hints no longer mention the web.
-  On, every one of those texts is byte-for-byte what it was. The run pin's
-  recorded config shows the value. The repo-only benchmark runs every agent
-  without a web tool; SAG's own fixed downloads (JDK, Maven, the repository
-  clone) and the shell inside the container are unchanged.
+  `url:` (page reader) targets, and the legacy `web_search` name, are refused
+  with "Web access is turned off for this run" and no request is made, and the
+  tool description, parameter help, suggestions, system prompt and
+  unknown-tool hints no longer mention the web. Clone fetches only this run's
+  repository (any other URL is refused, `CLONE_NOT_RUN_REPOSITORY`). On, every
+  one of those texts is byte-for-byte what it was and clone takes any URL as
+  before. The run pin's recorded config shows the value. The repo-only
+  benchmark runs every agent without a web tool; SAG's own fixed downloads
+  (JDK, GraalVM, Maven, the uv installer, apt) and the shell inside the
+  container are unchanged.
+- **Yes/no settings read strictly.** `SAG_WEB_SEARCH_ENABLED` and
+  `SAG_ADOPT_EXISTING_CONTAINER` take true/1/yes/on or false/0/no/off in any
+  case; any other value stops SAG with an error naming the variable, so a
+  typo can neither turn the web off nor leave adoption off unnoticed.
 
 ### The verdict says what happened, in measured terms (2026-10-22)
 

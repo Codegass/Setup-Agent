@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from loguru import logger
 
@@ -68,10 +69,38 @@ def detect_jvm_binding_dir(project_type: Dict[str, Any], directory: str) -> Opti
     return None
 
 
+def repository_identity(url: Optional[str]) -> Optional[str]:
+    """Host and path of a git URL, lower-cased, without `.git`; None if it is not one.
+
+    `https://github.com/Apache/commons-cli.git/`, `https://github.com/apache/commons-cli`
+    and `git@github.com:apache/commons-cli.git` are one repository.
+    """
+
+    text = str(url or "").strip()
+    match = re.fullmatch(r"[\w.-]+@([\w.-]+):(.+)", text)
+    if match:
+        host, path = match.group(1), match.group(2)
+    else:
+        parsed = urlparse(text)
+        if parsed.scheme.lower() not in {"http", "https", "ssh", "git"} or not parsed.hostname:
+            return None
+        host, path = parsed.hostname, parsed.path
+    path = path.strip("/").removesuffix(".git").strip("/")
+    if not path:
+        return None
+    return f"{host}/{path}".lower()
+
+
 class ProjectSetupTool(BaseTool):
     """Tool for project setup tasks like cloning repositories and installing dependencies."""
 
-    def __init__(self, orchestrator):
+    def __init__(
+        self,
+        orchestrator,
+        *,
+        web_access: bool = True,
+        run_repository_url: Optional[str] = None,
+    ):
         super().__init__(
             name="project_setup",
             description="Handle project setup tasks including repository cloning, dependency detection, "
@@ -80,6 +109,11 @@ class ProjectSetupTool(BaseTool):
             "plugin detection and parent POM analysis for accurate Java version setup.",
         )
         self.orchestrator = orchestrator
+        # With web access off for the run, clone fetches this run's
+        # repository and nothing else: a model-named URL would make SAG's
+        # clone a way to read the web.
+        self.web_access = web_access
+        self.run_repository_url = run_repository_url
 
     def _extract_key_info(self, output: str, tool_name: str) -> str:
         """Override to use project-setup-specific extraction."""
@@ -372,6 +406,11 @@ class ProjectSetupTool(BaseTool):
                 error_code="MISSING_REPOSITORY_URL",
             )
 
+        if not self.web_access:
+            refusal = self._refuse_other_repository(repository_url)
+            if refusal is not None:
+                return refusal
+
         # Generate target directory if not provided
         if not target_directory:
             target_directory = repository_url.split("/")[-1].replace(".git", "")
@@ -403,7 +442,13 @@ class ProjectSetupTool(BaseTool):
 
         if result["exit_code"] != 0:
             return self._handle_clone_error(
-                result["output"], repository_url, target_directory, clone_cmd
+                result["output"],
+                repository_url,
+                target_directory,
+                clone_cmd,
+                requested_ref=requested_ref,
+                clone_path=os.path.join(working_directory, target_directory),
+                working_directory=working_directory,
             )
 
         # Verify clone was successful
@@ -1633,8 +1678,40 @@ class ProjectSetupTool(BaseTool):
             logger.warning(f"Failed to setup Java environment: {e}")
             return None
 
+    def _refuse_other_repository(self, repository_url: str) -> Optional[ToolResult]:
+        """None when `repository_url` is this run's repository; otherwise the refusal."""
+
+        wanted = repository_identity(self.run_repository_url)
+        if wanted is not None and repository_identity(repository_url) == wanted:
+            return None
+        if wanted is None:
+            error = (
+                "Web access is turned off for this run, and this run names no repository "
+                "to clone, so clone fetches nothing."
+            )
+        else:
+            error = (
+                "Web access is turned off for this run: clone fetches only this run's "
+                f"repository, {self.run_repository_url}."
+            )
+        return ToolResult.completed_failure(
+            output="",
+            error=error,
+            error_code="CLONE_NOT_RUN_REPOSITORY",
+            suggestions=["Work with the checkout this run already has under /workspace"],
+            metadata={"repository_url": repository_url, "run_repository_url": self.run_repository_url},
+        )
+
     def _handle_clone_error(
-        self, output: str, repository_url: str, target_directory: str, command: str
+        self,
+        output: str,
+        repository_url: str,
+        target_directory: str,
+        command: str,
+        *,
+        requested_ref: Optional[str] = None,
+        clone_path: Optional[str] = None,
+        working_directory: str = "/workspace",
     ) -> ToolResult:
         """Handle git clone errors with specific suggestions."""
 
@@ -1651,15 +1728,26 @@ class ProjectSetupTool(BaseTool):
                 logger.info(f"✅ Clone succeeded despite 'already exists' warning")
                 logger.info(f"✅ Verified git repository at: {target_directory}")
 
-                # Return success with the verification info
-                return ToolResult.completed_success(
-                    output=f"Repository cloned successfully to {target_directory}",
-                    metadata={
-                        "repository_url": repository_url,
-                        "target_directory": target_directory,
-                        "verification_details": verification_result["details"],
-                        "clone_warning": "Directory already existed but clone succeeded",
-                    },
+                if not getattr(self.orchestrator, "adopted", False):
+                    # Return success with the verification info
+                    return ToolResult.completed_success(
+                        output=f"Repository cloned successfully to {target_directory}",
+                        metadata={
+                            "repository_url": repository_url,
+                            "target_directory": target_directory,
+                            "verification_details": verification_result["details"],
+                            "clone_warning": "Directory already existed but clone succeeded",
+                        },
+                    )
+                # In a container this run was given, the checkout is the
+                # framework's: say which commit it is at.
+                return self._existing_checkout_result(
+                    repository_url=repository_url,
+                    target_directory=target_directory,
+                    clone_path=clone_path or os.path.join(working_directory, target_directory),
+                    working_directory=working_directory,
+                    requested_ref=requested_ref,
+                    verification_details=verification_result["details"],
                 )
             else:
                 # Actually failed due to directory conflict
@@ -1717,6 +1805,63 @@ class ProjectSetupTool(BaseTool):
                 "command": command,
             },
         )
+
+    def _existing_checkout_result(
+        self,
+        *,
+        repository_url: str,
+        target_directory: str,
+        clone_path: str,
+        working_directory: str,
+        requested_ref: Optional[str],
+        verification_details: str,
+    ) -> ToolResult:
+        """The checkout that was already in the target directory, used as it is.
+
+        Nothing is fetched, reset, cleaned or checked out: a checkout someone
+        else made (the benchmark framework's, at its frozen commit) stays
+        exactly as it was. The result states which commit it is at, read
+        locally, and whether that is the requested ref, so a pinned task can
+        tell whether the checkout is the one it asked for.
+        """
+
+        resolved_commit = self._resolve_commit(clone_path, working_directory)
+        output = f"Repository cloned successfully to {target_directory}\n"
+        output += (
+            f"The directory {clone_path} already held a checkout of the repository; "
+            "it was used as it is (nothing fetched or checked out).\n"
+        )
+        if resolved_commit:
+            output += f"Commit: {resolved_commit}\n"
+        metadata: Dict[str, Any] = {
+            "repository_url": repository_url,
+            "target_directory": target_directory,
+            "clone_path": clone_path,
+            "verification_details": verification_details,
+            "clone_warning": "Directory already existed but clone succeeded",
+            "resolved_commit": resolved_commit,
+            "existing_checkout": True,
+        }
+        if requested_ref:
+            metadata["ref"] = requested_ref
+            ref_spec = shlex.quote(f"{requested_ref}^{{commit}}")
+            ref_result = self.orchestrator.execute_command(
+                f"git -C {shlex.quote(clone_path)} rev-parse --verify --quiet {ref_spec}",
+                workdir=working_directory,
+            )
+            ref_commit = (
+                str(ref_result.get("output") or "").strip()
+                if ref_result.get("exit_code") == 0
+                else ""
+            )
+            ref_matches = bool(resolved_commit) and ref_commit == resolved_commit
+            metadata["ref_matches"] = ref_matches
+            if not ref_matches:
+                output += (
+                    f"The existing checkout is at {resolved_commit or 'an unreadable commit'}, "
+                    f"not at {requested_ref}; it was left as it is.\n"
+                )
+        return ToolResult.completed_success(output=output, metadata=metadata)
 
     def _verify_clone_success(self, target_directory: str) -> Dict[str, Any]:
         """

@@ -335,3 +335,307 @@ def test_with_web_access_on_unknown_tool_feedback_is_unchanged():
     feedback = _unknown_tool_feedback(SearchTool(None, web_search=ForbiddenWebBackend()))
 
     assert "search: Search stored outputs, container files, job logs, or the web" in feedback
+
+
+# --- what the engine actually sends ----------------------------------------
+
+# Pinned from main (af7ade5b) for the prompt the engine builds with these
+# coordinates: with the setting on the model must receive exactly these bytes.
+SYSTEM_PROMPT_SHA256 = {
+    ("setup", False): "3477b142e2e8ab96b1869247cf3cc3998354c0368c6beee6d425a63709a50286",
+    ("setup", True): "1c9512ba91cdace9669336a8b4e0448a0fd554e68a9d4889a157b4b663a1238d",
+    ("run_task", False): "51c1f3f5b8d128cdb3f88e78326c035e267f1b02ab00e526793a51f727bad003",
+    ("run_task", True): "51c1f3f5b8d128cdb3f88e78326c035e267f1b02ab00e526793a51f727bad003",
+}
+
+
+@pytest.mark.parametrize("workflow", ["setup", "run_task"])
+@pytest.mark.parametrize("compact", [False, True])
+def test_with_web_access_on_the_system_prompt_is_main_byte_for_byte(workflow, compact):
+    prompt = _prompt({"search": SearchTool(None, web_search=ForbiddenWebBackend())}, workflow, compact)
+
+    assert _sha256(prompt) == SYSTEM_PROMPT_SHA256[(workflow, compact)]
+
+
+class _EngineContextManager(_ContextManager):
+    contexts_dir = "/workspace/.setup_agent/contexts"
+    orchestrator = None
+
+
+def _engine_for(monkeypatch, workflow, *, web_search_enabled, code_mode=True):
+    """The engine a run builds: the agent's own tools from a real Config."""
+
+    import sag.config as config_module
+    from sag.agent.react_engine import ReActEngine
+    from sag.agent.react_llm import ReactLLMClient
+
+    config = Config(web_search_enabled=web_search_enabled, code_mode=code_mode)
+    monkeypatch.setattr(config_module, "_config", config)
+    monkeypatch.setattr(ReactLLMClient, "setup", lambda self: None)
+    agent = _registration_agent(web_search_enabled)
+    agent.config = config
+    if workflow == "run_task":
+        agent.phase_machine = None
+    tools = agent._initialize_tools(workflow_mode=workflow)
+    engine = ReActEngine(
+        _EngineContextManager(),
+        tools,
+        repository_url="https://github.com/apache/commons-cli.git",
+        repository_ref="abc123",
+    )
+    return agent, engine
+
+
+@pytest.mark.parametrize("workflow", ["setup", "run_task"])
+@pytest.mark.parametrize("tool_call_format", ["anthropic", "openai"])
+def test_with_the_setting_off_the_engine_tool_schema_has_no_web_wording(
+    monkeypatch, workflow, tool_call_format
+):
+    from sag.agent.react_types import ReactModelCapabilities, ReactModelMode
+
+    _agent, engine = _engine_for(monkeypatch, workflow, web_search_enabled=False)
+    monkeypatch.setattr(
+        engine.llm_client,
+        "capabilities_for",
+        lambda mode: ReactModelCapabilities(
+            mode=mode,
+            model="test-model",
+            supports_function_calling=True,
+            supports_parallel_function_calling=False,
+            tool_call_format=tool_call_format,
+        ),
+    )
+
+    schema = engine.llm_client.build_tools_schema(ReactModelMode.ACTION)
+
+    names = {entry.get("name") or entry["function"]["name"] for entry in schema}
+    assert {"search", "project", "bash", "code"} <= names
+    assert WEB_WORDING.findall(json.dumps(schema, sort_keys=True)) == []
+
+
+def _setup_kickoff(agent, project_name, goal):
+    """The kickoff text `_run_unified_setup` hands the engine, captured as it is sent."""
+
+    from rich.console import Console
+    import io
+
+    sent = []
+    engine = SimpleNamespace(
+        run_setup_loop=lambda initial_prompt, max_iterations: sent.append(initial_prompt)
+    )
+    caller = SimpleNamespace(
+        react_engine=engine, console=Console(file=io.StringIO()), max_iterations=1
+    )
+    from sag.agent.agent import SetupAgent
+
+    try:
+        SetupAgent._run_unified_setup(caller, "https://example.test/x.git", project_name, goal)
+    except Exception:
+        pass  # whatever follows the loop needs a real agent; the kickoff was sent
+    assert len(sent) == 1
+    return sent[0]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_with_the_setting_off_the_engine_system_message_has_no_web_wording(monkeypatch, compact):
+    """The base prompt, the kickoff text and the phase additions the engine sends."""
+
+    from sag.agent import project_execution_plan
+
+    for workflow in ("setup", "run_task"):
+        agent, engine = _engine_for(monkeypatch, workflow, web_search_enabled=False)
+        base = engine.prompt_builder.build_initial_system_prompt(
+            repository_url=engine.repository_url,
+            repository_ref=engine.repository_ref,
+            workflow_mode=workflow,
+            compact_setup_prompt=compact,
+        )
+        if workflow == "setup":
+            kickoff = _setup_kickoff(
+                agent, "commons-cli", "Setup and configure the commons-cli project to be runnable"
+            )
+        else:
+            kickoff = agent._build_run_task_prompt("commons-cli", "run the unit tests")
+        system = base + "\n\n" + kickoff
+        assert WEB_WORDING.findall(system) == [], workflow
+
+    # The setup engine's per-phase additions: the sealed-evidence notice and
+    # the wrapper around the model's own Analyze plan.
+    _agent, engine = _engine_for(monkeypatch, "setup", web_search_enabled=False)
+    engine.phase_machine = SimpleNamespace(current_phase="build")
+    monkeypatch.setattr(engine, "_evidence_is_sealed", lambda: True)
+    monkeypatch.setattr(engine, "_read_sealed_execution_plan", lambda: object())
+    monkeypatch.setattr(project_execution_plan, "render_plan_system_prompt", lambda artifact: "PLAN")
+
+    added = engine._system_prompt_for_current_phase("BASE")
+
+    assert "PLAN" in added and "EVIDENCE SEALED" in added
+    assert WEB_WORDING.findall(added) == []
+
+
+def test_with_the_setting_off_the_engine_prompt_builder_sees_the_tool_without_the_web(monkeypatch):
+    _agent, engine = _engine_for(monkeypatch, "setup", web_search_enabled=False)
+
+    assert engine.prompt_builder._web_access() is False
+    _agent, engine = _engine_for(monkeypatch, "setup", web_search_enabled=True)
+    assert engine.prompt_builder._web_access() is True
+
+
+def test_with_web_access_off_the_legacy_web_search_name_is_refused_without_a_request(no_http):
+    """`web_search(query=...)` maps to `search(target='web:...')` and is refused."""
+
+    from sag.agent.tool_orchestration import ToolCall, ToolOrchestrator
+
+    backend = ForbiddenWebBackend()
+    orchestration = ToolOrchestrator(
+        tools={"search": SearchTool(None, web_search=backend, web_access=False)},
+        context_manager=None,
+        recent_tool_executions=[],
+        successful_states={"working_directory": "/workspace", "cloned_repos": set()},
+        repository_url=None,
+        track_tool_execution=lambda signature, result: None,
+        update_successful_states=lambda tool_name, params, result: None,
+        add_system_guidance=lambda message, priority=5: None,
+        get_timestamp=lambda: "ts",
+        event_sink=lambda event: None,
+    )
+
+    execution = orchestration.execute(
+        ToolCall(name="web_search", raw_params={"query": "maven surefire fork count"})
+    )
+
+    assert execution.result.error_code == "WEB_ACCESS_OFF"
+    assert backend.calls == []
+
+
+# --- clone is SAG's fetch of the run's repository only ---------------------
+
+RUN_REPOSITORY = "https://github.com/apache/commons-cli.git"
+
+
+class _CloneOrchestrator:
+    def __init__(self):
+        self.commands = []
+
+    def execute_command(self, command, workdir=None, **kwargs):
+        self.commands.append(command)
+        if command == "which git":
+            return {"success": True, "output": "/usr/bin/git\n", "exit_code": 0}
+        return {"success": True, "output": "", "exit_code": 0}
+
+
+def _clone_tool(orchestrator, *, web_access, run_repository_url=RUN_REPOSITORY):
+    from sag.tools.internal.project_setup_tool import ProjectSetupTool
+    from sag.tools.project_tool import ProjectTool
+
+    setup = ProjectSetupTool(
+        orchestrator, web_access=web_access, run_repository_url=run_repository_url
+    )
+    return ProjectTool(setup_tool=setup)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://github.com/apache/maven-surefire.git",
+        "https://example.com/apache/commons-cli.git",
+        "file:///etc",
+    ],
+)
+def test_with_web_access_off_clone_of_another_url_is_refused_without_a_fetch(url):
+    orchestrator = _CloneOrchestrator()
+
+    result = _clone_tool(orchestrator, web_access=False).execute(action="clone", repo_url=url)
+
+    assert not result.succeeded
+    assert result.error_code == "CLONE_NOT_RUN_REPOSITORY"
+    assert "web access is turned off for this run" in result.error.lower()
+    assert RUN_REPOSITORY in result.error
+    assert orchestrator.commands == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        RUN_REPOSITORY,
+        "https://github.com/apache/commons-cli",
+        "https://github.com/Apache/commons-cli.git/",
+        "git@github.com:apache/commons-cli.git",
+    ],
+)
+def test_with_web_access_off_clone_of_the_run_repository_runs(url):
+    orchestrator = _CloneOrchestrator()
+
+    _clone_tool(orchestrator, web_access=False).execute(action="clone", repo_url=url)
+
+    assert any(command.startswith("git clone ") for command in orchestrator.commands)
+
+
+def test_with_web_access_off_and_no_run_repository_clone_is_refused():
+    orchestrator = _CloneOrchestrator()
+
+    result = _clone_tool(orchestrator, web_access=False, run_repository_url=None).execute(
+        action="clone", repo_url=RUN_REPOSITORY
+    )
+
+    assert result.error_code == "CLONE_NOT_RUN_REPOSITORY"
+    assert orchestrator.commands == []
+
+
+def test_with_web_access_on_clone_takes_any_url_as_before():
+    orchestrator = _CloneOrchestrator()
+
+    _clone_tool(orchestrator, web_access=True).execute(
+        action="clone", repo_url="https://github.com/apache/maven-surefire.git"
+    )
+
+    assert "git clone https://github.com/apache/maven-surefire.git maven-surefire" in (
+        orchestrator.commands
+    )
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_the_agent_builds_clone_with_the_run_repository_when_the_web_is_off(enabled):
+    agent = _registration_agent(enabled)
+    agent.orchestrator.acceptance_task_repository = RUN_REPOSITORY
+
+    project = next(
+        tool for tool in agent._initialize_tools(workflow_mode="setup") if tool.name == "project"
+    )
+
+    assert project.setup_tool.web_access is enabled
+    assert project.setup_tool.run_repository_url == RUN_REPOSITORY
+
+
+# --- how the yes/no settings read ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [("true", True), ("1", True), ("yes", True), ("on", True), ("ON", True),
+     ("false", False), ("0", False), ("no", False), ("off", False)],
+)
+@pytest.mark.parametrize(
+    "variable, field",
+    [
+        ("SAG_WEB_SEARCH_ENABLED", "web_search_enabled"),
+        ("SAG_ADOPT_EXISTING_CONTAINER", "adopt_existing_container"),
+    ],
+)
+def test_the_yes_no_settings_read_these_words(monkeypatch, tmp_path, value, expected, variable, field):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(variable, value)
+
+    assert getattr(Config.from_env(), field) is expected
+
+
+@pytest.mark.parametrize("variable", ["SAG_WEB_SEARCH_ENABLED", "SAG_ADOPT_EXISTING_CONTAINER"])
+@pytest.mark.parametrize("value", ["enabled", "y", "ture"])
+def test_an_unrecognised_yes_no_value_is_an_error_naming_the_setting(
+    monkeypatch, tmp_path, variable, value
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(variable, value)
+
+    with pytest.raises(ValueError, match=variable):
+        Config.from_env()

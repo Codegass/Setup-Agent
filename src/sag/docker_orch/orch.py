@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -31,6 +32,43 @@ DETACHED_TERMINAL_AUTHORITY = "docker_exec_inspect_v1"
 DETACHED_POLL_TAIL_MAX_BYTES = 6144
 DETACHED_INLINE_OUTPUT_MAX_CHARS = 10000
 
+# What SAG's own steps run inside the container. Container creation installs
+# the commands (apt) and SAG's execs name the absolute paths; an adopted
+# container must already have them, since SAG installs nothing into it.
+# `rg` is the search command SAG's tool descriptions tell the model to use;
+# `tar` unpacks SAG's JDK and Maven downloads; `pkill` is how SAG stops a
+# stuck build. Creation also installs wget, unzip, nano, vim, less, nodejs,
+# npm, build-essential, python3-pip and iproute2: no SAG step needs them (wget
+# is only curl's fallback), so an adopted container need not have them.
+ADOPTED_CONTAINER_COMMANDS = (
+    "git",
+    "grep",
+    "rg",
+    "curl",
+    "tar",
+    "python3",
+    "setsid",
+    "ps",
+    "pkill",
+    "sha256sum",
+    "timeout",
+    "base64",
+)
+ADOPTED_CONTAINER_EXECUTABLES = ("/bin/bash", "/usr/bin/env", "/usr/bin/timeout", "/usr/bin/setsid")
+REFUSED_LIFECYCLE = "SAG does not start, stop, recreate or remove a container it did not create"
+# Container creation puts these in the container's own environment, and every
+# exec inherits them (SAG's apt installs rely on the non-interactive
+# frontend). An adopted container was not made by SAG, so its execs carry them.
+ADOPTED_EXEC_ENVIRONMENT = {"DEBIAN_FRONTEND": "noninteractive", "TERM": "xterm-256color"}
+
+
+@dataclass(frozen=True)
+class AdoptionCheck:
+    """Whether `sag project` may work inside the existing container, and why not."""
+
+    adopted: bool
+    message: str
+
 
 class DockerOrchestrator:
     """Orchestrates Docker containers for project setup."""
@@ -39,6 +77,11 @@ class DockerOrchestrator:
         self.config = get_config()
         self.base_image = base_image or self.config.docker_base_image
         self.project_name = project_name
+        # True once `adopt_existing_container` accepted a running container
+        # SAG did not create: from then on nothing here creates, starts,
+        # stops or removes a container, or pulls an image.
+        self.adopted = False
+        self.adoption_problem: Optional[str] = None
 
         # Docker client
         try:
@@ -73,8 +116,148 @@ class DockerOrchestrator:
             raise RuntimeError("container has no immutable Docker id")
         return f"docker:{container_id}"
 
+    def adopt_existing_container(self) -> AdoptionCheck:
+        """Accept the container named for this project, as it is, if it is running.
+
+        One inspect of that container. A missing container, one that is not
+        running, or one that records no image is refused with what was found:
+        SAG does not start, recreate or remove a container it did not create.
+        """
+
+        name = self.container_name
+        try:
+            container = self.client.containers.get(name)
+        except NotFound:
+            return AdoptionCheck(
+                False,
+                f"No container named '{name}' exists. With SAG_ADOPT_EXISTING_CONTAINER on, "
+                "SAG works only in a running container it was given; it does not create one.",
+            )
+        except Exception as exc:
+            return AdoptionCheck(False, f"Could not inspect container '{name}': {exc}")
+        attrs = getattr(container, "attrs", None) or {}
+        state = attrs.get("State") if isinstance(attrs.get("State"), dict) else {}
+        status = str(state.get("Status") or getattr(container, "status", "") or "unknown")
+        if status != "running":
+            return AdoptionCheck(
+                False,
+                f"Container '{name}' exists but is {status}, not running. {REFUSED_LIFECYCLE}.",
+            )
+        recorded_image = str(attrs.get("Image") or "").strip()
+        if not recorded_image:
+            return AdoptionCheck(
+                False,
+                f"Container '{name}' is running but records no image, so the run could not "
+                f"say what it ran in. {REFUSED_LIFECYCLE}.",
+            )
+        # The image the run was told to expect, when it is named by id: the
+        # inspect above already carries the container's own, so no image
+        # inspect is needed. A tag cannot be compared without one.
+        expected_image = str(self.base_image or "").strip().lower()
+        if re.fullmatch(r"sha256:[0-9a-f]{64}", expected_image) and (
+            recorded_image.lower() != expected_image
+        ):
+            return AdoptionCheck(
+                False,
+                f"Container '{name}' runs image {recorded_image}, not the expected "
+                f"{expected_image} (SAG_DOCKER_BASE_IMAGE). {REFUSED_LIFECYCLE}.",
+            )
+        self.adopted = True
+        return AdoptionCheck(
+            True,
+            f"Using the running container '{name}' as it is: SAG did not create it and "
+            "will not start, stop or remove it.",
+        )
+
+    def prepare_adopted_container(self) -> bool:
+        """Check, with one exec, that the adopted container has what SAG relies on.
+
+        This stands in for what container creation sets up, which an adopted
+        container never gets. Nothing is installed or rewritten here. Each
+        item of creation, and what stands in for it:
+
+        - container config: working directory /workspace (SAG's execs `cd`
+          to their directory, so not relied on); DEBIAN_FRONTEND and TERM
+          (supplied on every adopted exec, ADOPTED_EXEC_ENVIRONMENT); the
+          UTF-8 locale (every exec already sets it); image, memory and CPU
+          limits (not applied: the container is as it was made);
+        - apt packages: the commands SAG's steps and advice name
+          (ADOPTED_CONTAINER_COMMANDS) and the executables its execs name
+          (ADOPTED_CONTAINER_EXECUTABLES) are checked;
+        - the workspace directory: checked;
+        - workspace ownership reset and marker file, profile script
+          /etc/profile.d/sag_env.sh: not read by any later step (no SAG exec
+          sources a profile file), so not written;
+        - the project user (an image layer, not creation): the account, its
+          home /home/<user>, /usr/bin/setpriv, and root's git access to a
+          checkout that user owns (safe.directory) are checked.
+        """
+
+        workspace = self.config.workspace_path
+        user = configured_project_user(self)
+        lines = [": SAG_ADOPT_CHECK"]
+        lines += [
+            f"command -v {name} >/dev/null 2>&1 || echo 'MISSING: {name}'"
+            for name in ADOPTED_CONTAINER_COMMANDS
+        ]
+        lines += [
+            f"test -x {path} || echo 'MISSING: {path}'" for path in ADOPTED_CONTAINER_EXECUTABLES
+        ]
+        lines.append(
+            f"test -d {shlex.quote(workspace)} || echo 'MISSING: the {workspace} directory'"
+        )
+        if user:
+            lines.append(f"id -u {user} >/dev/null 2>&1 || echo 'MISSING: the user {user}'")
+            lines.append(f"test -d /home/{user} || echo 'MISSING: the /home/{user} directory'")
+            lines.append("test -x /usr/bin/setpriv || echo 'MISSING: /usr/bin/setpriv'")
+        # Root runs SAG's own git calls (the clone step's check among them);
+        # git refuses a checkout another account owns unless safe.directory
+        # allows it, and the clone step would then call a valid checkout a
+        # conflict.
+        lines.append(
+            f"for sag_git in {shlex.quote(workspace)}/*/.git; do "
+            '[ -e "$sag_git" ] || continue; sag_repo="${sag_git%/.git}"; '
+            'git -C "$sag_repo" rev-parse --is-inside-work-tree >/dev/null 2>&1 || '
+            'echo "MISSING: root\'s git access to $sag_repo (git config --system safe.directory)"; '
+            "done"
+        )
+        lines.append("exit 0")
+        result = self.execute_control_command("\n".join(lines), workdir=None)
+        output = str(result.get("output") or "")
+        if result.get("exit_code") != 0:
+            self.adoption_problem = (
+                f"SAG could not run its check inside container '{self.container_name}' "
+                f"(exit {result.get('exit_code')}): {output.strip()[:300]}"
+            )
+            logger.error(self.adoption_problem)
+            return False
+        missing = [
+            line[len("MISSING: ") :].strip()
+            for line in output.splitlines()
+            if line.startswith("MISSING: ")
+        ]
+        if missing:
+            self.adoption_problem = (
+                f"Container '{self.container_name}' lacks what SAG needs inside it: "
+                + ", ".join(missing)
+            )
+            logger.error(self.adoption_problem)
+            return False
+        logger.info(f"Adopted container {self.container_name} has what SAG relies on")
+        return True
+
     def create_and_start_container(self) -> bool:
         """Create and start a new container for the project."""
+
+        if getattr(self, "adopted", False):
+            # Never create next to, or instead of, the container given to us.
+            if not self.is_container_running():
+                logger.error(
+                    f"Container {self.container_name} is no longer running and is not "
+                    f"replaced: {REFUSED_LIFECYCLE}"
+                )
+                return False
+            return self.prepare_adopted_container()
 
         if not self.project_name:
             raise ValueError("Project name is required to create container")
@@ -130,6 +313,10 @@ class DockerOrchestrator:
     def start_container(self) -> bool:
         """Start an existing container."""
 
+        if getattr(self, "adopted", False):
+            logger.error(f"Container {self.container_name} is not started: {REFUSED_LIFECYCLE}")
+            return False
+
         try:
             container = self.client.containers.get(self.container_name)
 
@@ -157,6 +344,10 @@ class DockerOrchestrator:
     def stop_container(self) -> bool:
         """Stop the container."""
 
+        if getattr(self, "adopted", False):
+            logger.error(f"Container {self.container_name} is not stopped: {REFUSED_LIFECYCLE}")
+            return False
+
         try:
             container = self.client.containers.get(self.container_name)
 
@@ -179,6 +370,10 @@ class DockerOrchestrator:
 
     def remove_project(self) -> bool:
         """Remove the project container and volume."""
+
+        if getattr(self, "adopted", False):
+            logger.error(f"Container {self.container_name} is not removed: {REFUSED_LIFECYCLE}")
+            return False
 
         try:
             success = True
@@ -293,6 +488,7 @@ class DockerOrchestrator:
 
         return {
             **default_utf8_environment(),
+            **(ADOPTED_EXEC_ENVIRONMENT if getattr(self, "adopted", False) else {}),
             "PATH": CONTROL_EXEC_PATH,
             "BASH_ENV": "",
             "ENV": "",
@@ -610,6 +806,11 @@ class DockerOrchestrator:
         """
         # Ensure container is running and get container object
         if not self.is_container_running():
+            if getattr(self, "adopted", False):
+                raise RuntimeError(
+                    f"Container {self.container_name} is no longer running, and SAG does "
+                    "not start a container it did not create."
+                )
             if not self.container_exists():
                 raise RuntimeError(
                     f"Container {self.container_name} does not exist. Create it first."
@@ -982,7 +1183,9 @@ class DockerOrchestrator:
 
             # Start CPU monitoring thread if enabled
             cpu_monitor_thread = None
-            if enable_cpu_monitoring:
+            # The CPU monitor reads the container's statistics through the
+            # Docker API; an adopted container is only inspected and exec'd.
+            if enable_cpu_monitoring and not getattr(self, "adopted", False):
                 cpu_monitor_thread = threading.Thread(
                     target=self._monitor_cpu_usage,
                     args=(
@@ -2633,11 +2836,16 @@ class DockerOrchestrator:
                 return None
 
             container = self.client.containers.get(self.container_name)
+            if getattr(self, "adopted", False):
+                # The image name as the container records it: no image inspect.
+                image = (container.attrs.get("Config") or {}).get("Image") or "unknown"
+            else:
+                image = container.image.tags[0] if container.image.tags else "unknown"
 
             return {
                 "name": container.name,
                 "status": container.status,
-                "image": container.image.tags[0] if container.image.tags else "unknown",
+                "image": image,
                 "created": container.attrs["Created"],
                 "ports": container.ports,
                 "mounts": [
