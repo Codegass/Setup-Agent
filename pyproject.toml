@@ -11,7 +11,10 @@ dependencies = [
     "click>=8.1.8",
     "docker>=7.1.0",
     "fastapi>=0.115.0",
-    "litellm==1.106.2",
+    # The `mcp` extra is required, not optional: litellm's completion() imports
+    # its MCP handler (and with it the `mcp` package) whenever `tools` is passed,
+    # so without it every native executor turn fails with "No module named 'mcp'".
+    "litellm[mcp]==1.106.2",
     "requests>=2.32.5",
     "pydantic>=2.11.9",
     "rich>=14.1.0",

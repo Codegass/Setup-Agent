@@ -109,6 +109,17 @@ three cannot describe the same run differently.
 
 - litellm 1.83.7 → 1.106.2 (the October 2026 advisories); the gateway imports
   litellm's Anthropic adapters from their new module path.
+- The dependency is `litellm[mcp]==1.106.2` (2026-11-10). litellm 1.106.2's
+  `completion()` imports its MCP handler whenever `tools` is passed, and that
+  handler imports the `mcp` package, which litellm declares only under its
+  `mcp` and `proxy` extras. With plain `litellm`, an environment built from
+  SAG's own lock had no `mcp`, and every native executor turn aborted with
+  `No module named 'mcp'` before a request was sent. The extra adds `mcp`
+  2.3.0, `mcp-types`, `httpx2`, `httpcore2` and their dependencies, and changes
+  no other locked version. A test now makes a real tool-carrying `litellm.completion` call
+  against a refused local port and requires a connection error, not an import
+  error. The other litellm tests replace `completion` with a fake, which is why
+  none of them caught this.
 
 ### The record and its derivations
 
