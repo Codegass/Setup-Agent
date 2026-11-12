@@ -471,8 +471,14 @@ class ReactLLMClient:
 
         is_gpt5 = self.config.is_gpt5_model(model_type)
         use_traditional_tool_params = is_gpt5 and bool(tools_schema)
+        tool_effort = getattr(self.config, "action_tool_reasoning_effort", None)
 
-        if is_gpt5 and not use_traditional_tool_params:
+        if use_traditional_tool_params and tool_effort is not None:
+            # litellm sends a GPT-5.4+ call with function tools and an effort to
+            # the Responses API. No max_tokens: the reasoning would spend it.
+            params["reasoning_effort"] = tool_effort
+            params["drop_params"] = True
+        elif is_gpt5 and not use_traditional_tool_params:
             params["reasoning_effort"] = self.config.gpt5_reasoning_effort
             params["drop_params"] = True
         else:

@@ -156,6 +156,13 @@ class Config(BaseModel):
     advisor_reasoning_effort: Optional[Literal["none", "low", "medium", "high", "xhigh", "max"]] = (
         Field(default=None)
     )
+    # Reasoning effort for the executor's tool-carrying calls on a GPT-5 action
+    # model. None keeps today's request (temperature and max_tokens, no effort).
+    # Set, those calls send this effort instead of temperature and max_tokens,
+    # which litellm takes to the provider's Responses API for GPT-5.4 and later.
+    action_tool_reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = Field(
+        default=None
+    )
     # Hard output cap on one consult. Advice is strategy, not a transcript.
     advisor_max_tokens: int = Field(default=2048)
     # Optional total window for an advisor deployment/alias. The local model
@@ -265,6 +272,7 @@ class Config(BaseModel):
             advisor_mode=os.getenv("SAG_ADVISOR_MODE", "same-model"),
             advisor_actor_access=os.getenv("SAG_ADVISOR_ACTOR_ACCESS", "true").lower() == "true",
             advisor_reasoning_effort=os.getenv("SAG_ADVISOR_REASONING_EFFORT") or None,
+            action_tool_reasoning_effort=os.getenv("SAG_ACTION_TOOL_REASONING_EFFORT") or None,
             advisor_max_tokens=int(os.getenv("SAG_ADVISOR_MAX_TOKENS", "2048")),
             advisor_context_window=os.getenv("SAG_ADVISOR_CONTEXT_WINDOW", "65536") or None,
             advisor_context_compression=os.getenv("SAG_ADVISOR_CONTEXT_COMPRESSION", "extractive"),

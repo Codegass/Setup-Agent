@@ -41,6 +41,23 @@ three cannot describe the same run differently.
   a later repeated clone cannot move it. Without adoption the answer is the
   one it was.
 
+### The executor's tool calls can reason (2026-11-12)
+
+- **`SAG_ACTION_TOOL_REASONING_EFFORT`** (`action_tool_reasoning_effort`:
+  none, low, medium or high; default unset). Set, every executor call that
+  carries tools on a GPT-5 action model sends that reasoning effort with
+  `drop_params`, and no longer sends temperature or max tokens (a 2000-token
+  cap would be spent by the reasoning itself). The provider refuses function
+  tools with a reasoning effort on chat completions for GPT-5.4 and later, so
+  litellm sends these calls to its Responses API and returns the reply in the
+  usual shape: the tool calls, finish reason, and prompt, completion, cached
+  and reasoning tokens read as before. Calls without tools still send
+  `SAG_GPT5_REASONING_EFFORT`; the advisor keeps
+  `SAG_ADVISOR_REASONING_EFFORT`; a model that is not GPT-5 is unaffected.
+  Unset, every request is byte-for-byte what it was. The run pin's recorded
+  config shows the value. The repo-only benchmark runs every agent's model
+  calls at medium effort.
+
 ### Web search can be turned off for a run (2026-11-12)
 
 - **`SAG_WEB_SEARCH_ENABLED`** (`web_search_enabled`, default on). Off, the
