@@ -23,6 +23,14 @@ from sag.tools.base import BaseTool
 from .react_types import ReactModelCapabilities, ReactModelMode
 from .repair_contexts import repair_context_reference_set
 
+# litellm's Responses bridge raises this (as an APIConnectionError) for a completed
+# reply whose output holds no message and no tool call, e.g. reasoning only.
+_ITEMLESS_BRIDGED_REPLY = "Unknown items in responses API response"
+
+
+class _ItemlessBridgedReply(Exception):
+    """A bridged actor reply came back with nothing SAG can read."""
+
 
 @dataclass(frozen=True)
 class NativeToolCall:
@@ -74,6 +82,7 @@ class ReactLLMClient:
         self.last_advisor_receipt: dict[str, Any] = {}
         self.last_actor_receipt: dict[str, Any] = {}
         self._capability_cache: dict[ReactModelMode, ReactModelCapabilities] = {}
+        self._action_tool_effort_checked = False
 
     def setup(self) -> None:
         """Setup LiteLLM configuration."""
@@ -97,6 +106,8 @@ class ReactLLMClient:
                 "falling back to prompt-based approach"
             )
             litellm.add_function_to_prompt = True
+
+        self._check_action_tool_effort()
 
         if action_capabilities.supports_parallel_function_calling:
             self.logger.info(
@@ -279,6 +290,15 @@ class ReactLLMClient:
         params = self._build_native_request_params(messages, capabilities, include_tools)
         try:
             response = self._completion(params, role="actor")
+        except _ItemlessBridgedReply:
+            # The chat-completions answer to the same model state is an empty
+            # message; the loop answers that with its no-tool cue.
+            self.logger.warning(
+                "Executor reply held no message and no tool call; treating it as an empty turn"
+            )
+            turn = NativeTurn(text="", tool_calls=(), model_used=capabilities.model)
+            self._log_agent_response_length(capabilities.model, turn)
+            return turn
         except Exception as exc:
             # Logged, never swallowed: the loop turns a provider failure into a
             # typed abort, which a None return could not express.
@@ -422,6 +442,30 @@ class ReactLLMClient:
             }
         try:
             response = litellm.completion(**params)
+        except Exception as error:
+            if role == "actor" and self._is_itemless_bridged_reply(params, error):
+                self.last_actor_receipt.update(
+                    status="returned", reply="no_message_or_tool_call",
+                    error_type=type(error).__name__,
+                )
+                if ledger is not None:
+                    try:
+                        ledger.finish(request_id, unreadable=error)
+                    except Exception as exc:
+                        self.logger.warning(
+                            f"Request response accounting unavailable: {type(exc).__name__}"
+                        )
+                raise _ItemlessBridgedReply() from error
+            if role == "actor":
+                self.last_actor_receipt.update(status="error", error_type=type(error).__name__)
+            if ledger is not None:
+                try:
+                    ledger.finish(request_id, error=error)
+                except Exception as exc:
+                    self.logger.warning(
+                        f"Request error accounting unavailable: {type(exc).__name__}"
+                    )
+            raise
         except BaseException as error:
             if role == "actor":
                 self.last_actor_receipt.update(status="error", error_type=type(error).__name__)
@@ -476,8 +520,12 @@ class ReactLLMClient:
         if use_traditional_tool_params and tool_effort is not None:
             # litellm sends a GPT-5.4+ call with function tools and an effort to
             # the Responses API. No max_tokens: the reasoning would spend it.
+            self._check_action_tool_effort()
             params["reasoning_effort"] = tool_effort
             params["drop_params"] = True
+            # The Responses API documents strict as on by default; SAG's schemas
+            # have optional parameters, so say non-strict instead of sending null.
+            tools_schema = [_non_strict(tool) for tool in tools_schema]
         elif is_gpt5 and not use_traditional_tool_params:
             params["reasoning_effort"] = self.config.gpt5_reasoning_effort
             params["drop_params"] = True
@@ -496,6 +544,50 @@ class ReactLLMClient:
             )
 
         return params
+
+    def _check_action_tool_effort(self) -> None:
+        """Refuse an effort litellm would silently drop from a tool-carrying call.
+
+        With drop_params, litellm removes an effort the model's map row does not
+        allow (gpt-5 with none, gpt-5-chat-latest with any), which would leave
+        neither today's request nor the requested one.
+        """
+        effort = getattr(self.config, "action_tool_reasoning_effort", None)
+        if self._action_tool_effort_checked or effort is None:
+            return
+        if not self.config.is_gpt5_model(self._model_type_for(ReactModelMode.ACTION)):
+            self._action_tool_effort_checked = True
+            return
+        from litellm.utils import get_optional_params
+
+        model = self.config.get_litellm_model_name("action")
+        bare_model, provider, _, _ = litellm.get_llm_provider(model)
+        probe_tool = {
+            "type": "function",
+            "function": {"name": "probe", "parameters": {"type": "object", "properties": {}}},
+        }
+        kept = get_optional_params(
+            model=bare_model,
+            custom_llm_provider=provider,
+            reasoning_effort=effort,
+            tools=[probe_tool],
+            drop_params=True,
+        ).get("reasoning_effort")
+        if kept != effort:
+            raise ValueError(
+                f"SAG_ACTION_TOOL_REASONING_EFFORT={effort!r} cannot take effect for action "
+                f"model {model}: litellm would drop that effort from its tool-carrying calls. "
+                "Choose an effort the model supports or leave the setting unset."
+            )
+        self._action_tool_effort_checked = True
+
+    @staticmethod
+    def _is_itemless_bridged_reply(params: dict[str, Any], error: Exception) -> bool:
+        return (
+            "reasoning_effort" in params
+            and bool(params.get("tools"))
+            and _ITEMLESS_BRIDGED_REPLY in str(error)
+        )
 
     def _track_native_usage(self, response: Any, model: str) -> None:
         if self.token_tracker is None:
@@ -696,3 +788,10 @@ class ReactLLMClient:
             "timestamp": trace_context.get("timestamp"),
         }
         verbose_logger.error(f"LLM ERROR: {json.dumps(error_entry, indent=2)}")
+
+
+def _non_strict(tool: dict[str, Any]) -> dict[str, Any]:
+    function = tool.get("function")
+    if tool.get("type") != "function" or not isinstance(function, dict):
+        return tool
+    return {**tool, "function": {**function, "strict": False}}

@@ -161,7 +161,7 @@ def test_set_sends_the_effort_on_a_tool_carrying_gpt5_call(function_calling, eff
         "messages": MESSAGES,
         "reasoning_effort": effort,
         "drop_params": True,
-        "tools": [ECHO_SCHEMA],
+        "tools": [{**ECHO_SCHEMA, "function": {**ECHO_SCHEMA["function"], "strict": False}}],
         "tool_choice": "auto",
     }
     assert "temperature" not in params
@@ -439,3 +439,399 @@ def test_the_bridged_reply_keeps_cached_tokens_and_a_tool_finish_reason(
     assert usage.completion_tokens_details.reasoning_tokens == 256
     assert response.choices[0].finish_reason == "tool_calls"
     assert response.id == "resp_turn_1"
+
+
+# --- review follow-ups -------------------------------------------------------
+
+
+def _responses_reply(response_id, output, *, usage=None, status="completed"):
+    return {
+        "id": response_id,
+        "object": "response",
+        "created_at": 1762900020,
+        "status": status,
+        "model": "gpt-5.4-mini-2026-03-17",
+        "output": output,
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "reasoning": {"effort": "medium", "summary": None},
+        "usage": usage
+        or {
+            "input_tokens": 900,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 120,
+            "output_tokens_details": {"reasoning_tokens": 120},
+            "total_tokens": 1020,
+        },
+    }
+
+
+def _function_call(call_id, name, arguments):
+    return {
+        "type": "function_call",
+        "id": "fc_" + call_id,
+        "call_id": call_id,
+        "name": name,
+        "arguments": json.dumps(arguments),
+        "status": "completed",
+    }
+
+
+def _chat_reply(model):
+    return {
+        "id": "chatcmpl_1",
+        "object": "chat.completion",
+        "created": 1762900030,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "done"},
+            }
+        ],
+        "usage": {"prompt_tokens": 50, "completion_tokens": 5, "total_tokens": 55},
+    }
+
+
+@pytest.fixture
+def local_server(monkeypatch):
+    """A recorder that answers each POST with the next queued reply, whatever its path."""
+
+    class Server:
+        recorded: list = []
+        queue: list = []
+
+    state = Server()
+    state.recorded, state.queue = [], []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            state.recorded.append((self.path, json.loads(self.rfile.read(length) or b"{}")))
+            if state.queue:
+                self.send_response(200)
+                body = json.dumps(state.queue.pop(0)).encode()
+            else:
+                self.send_response(500)
+                body = b'{"error": {"message": "unexpected request"}}'
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}/v1"
+    monkeypatch.setenv("OPENAI_API_BASE", base)
+    monkeypatch.setenv("OPENAI_BASE_URL", base)
+    monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
+    try:
+        yield state
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _ledger_ends(ledger):
+    ledger.close()
+    return [json.loads(p.read_text()) for p in sorted(ledger.directory.glob("*.end.json"))]
+
+
+# A completed reply that holds only reasoning (sag-paths-1, sag-tests-3).
+
+
+def test_a_reasoning_only_bridged_reply_is_an_empty_turn_not_a_provider_error(
+    tmp_path, function_calling, local_server
+):
+    local_server.queue.append(
+        _responses_reply("resp_empty", [{"type": "reasoning", "id": "rs_e", "summary": []}])
+    )
+    tracker = TokenTracker()
+    ledger = ModelRequestLedger(tmp_path, "run-empty-reply")
+    client = make_client(
+        make_config(action_tool_reasoning_effort="medium"),
+        token_tracker=tracker,
+        request_ledger=ledger,
+    )
+
+    turn = client.get_native_turn(list(MESSAGES))
+
+    assert (turn.text, turn.tool_calls, turn.model_used) == ("", (), "gpt-5.4-mini")
+    assert len(local_server.recorded) == 1  # one request, no hidden retry
+    assert client.last_actor_receipt["status"] == "returned"
+    assert client.last_actor_receipt["reply"] == "no_message_or_tool_call"
+    (end,) = _ledger_ends(ledger)
+    assert end["status"] == "returned"
+    assert end["usage"] == {"status": "missing", "reason": "bridged_reply_without_items"}
+    assert end["error_type"] == "APIConnectionError"
+    assert tracker.token_records == []
+
+
+def test_a_real_provider_error_on_the_bridged_path_still_raises(
+    tmp_path, function_calling, local_server
+):
+    ledger = ModelRequestLedger(tmp_path, "run-bridged-error")
+    client = make_client(make_config(action_tool_reasoning_effort="medium"), request_ledger=ledger)
+
+    with pytest.raises(Exception) as caught:
+        client.get_native_turn(list(MESSAGES))  # the queue is empty: HTTP 500
+
+    assert "Unknown items" not in str(caught.value)
+    (end,) = _ledger_ends(ledger)
+    assert end["status"] == "error"
+    assert end["usage"]["reason"] == "provider_error_usage_unavailable"
+
+
+# Model/effort pairs litellm would drop the effort for (sag-tests-2).
+
+
+@pytest.mark.parametrize(
+    "model, effort",
+    [("gpt-5", "none"), ("gpt-5-mini", "none"), ("gpt-5-chat-latest", "medium"),
+     ("gpt-5-chat-latest", "none")],
+)
+def test_a_pair_litellm_would_drop_is_refused_at_setup(function_calling, model, effort):
+    client = make_client(make_config(action_model=model, action_tool_reasoning_effort=effort))
+
+    with pytest.raises(ValueError) as caught:
+        client.setup()
+
+    message = str(caught.value)
+    assert "SAG_ACTION_TOOL_REASONING_EFFORT" in message
+    assert model in message and repr(effort) in message
+
+
+def test_a_pair_litellm_would_drop_is_refused_when_building_a_request(function_calling):
+    client = make_client(make_config(action_model="gpt-5", action_tool_reasoning_effort="none"))
+
+    with pytest.raises(ValueError):
+        request_params(client)
+    # The tool-less call is not the setting's business and still builds.
+    assert request_params(client, include_tools=False)["reasoning_effort"] == "medium"
+
+
+def test_unset_or_non_gpt5_never_runs_the_refusal(function_calling):
+    make_client(make_config(action_model="gpt-5-chat-latest")).setup()
+    make_client(
+        make_config(action_model="gpt-4o-mini", action_tool_reasoning_effort="none")
+    ).setup()
+
+
+@pytest.mark.parametrize(
+    "model, effort, path",
+    [
+        ("gpt-5", "low", "/v1/chat/completions"),
+        ("gpt-5-mini", "high", "/v1/chat/completions"),
+        ("gpt-5.1", "none", "/v1/chat/completions"),
+        ("gpt-5.4-mini", "none", "/v1/chat/completions"),
+        ("gpt-5.4-mini", "low", "/v1/responses"),
+        ("gpt-5.4", "high", "/v1/responses"),
+    ],
+)
+def test_a_supported_pair_puts_the_effort_in_the_outgoing_body(
+    function_calling, local_server, model, effort, path
+):
+    if path.endswith("/responses"):
+        local_server.queue.append(
+            _responses_reply("resp_p", [_function_call("call_p", "echo", {"word": "ok"})])
+        )
+    else:
+        local_server.queue.append(_chat_reply(model))
+    client = make_client(make_config(action_model=model, action_tool_reasoning_effort=effort))
+    client.setup()
+
+    client.get_native_turn(list(MESSAGES))
+
+    ((sent_path, body),) = local_server.recorded
+    assert sent_path == path
+    sent_effort = body["reasoning"]["effort"] if path.endswith("/responses") else body["reasoning_effort"]
+    assert sent_effort == effort
+    assert body["tools"]
+    assert "temperature" not in body
+    assert not {"max_tokens", "max_completion_tokens", "max_output_tokens"} & set(body)
+
+
+# Real SAG tool schemas through the bridge (sag-tests-1).
+
+
+def test_real_tool_schemas_go_out_non_strict_through_the_bridge(
+    function_calling, local_server, monkeypatch
+):
+    from sag.tools.bash import BashTool
+    from sag.tools.internal.maven_tool import MavenTool
+
+    local_server.queue.append(
+        _responses_reply("resp_s", [_function_call("call_s", "bash", {"command": "ls"})])
+    )
+    tools = {"bash": BashTool(), "maven": MavenTool(None)}
+    client = ReactLLMClient(
+        config=make_config(action_tool_reasoning_effort="medium"),
+        tools=tools,
+        token_tracker=None,
+    )
+    expected = client.build_tools_schema(ReactModelMode.ACTION)
+    assert any(
+        set(t["function"]["parameters"].get("properties", {}))
+        - set(t["function"]["parameters"].get("required", []))
+        for t in expected
+    ), "the probe needs a schema with optional parameters"
+
+    turn = client.get_native_turn(list(MESSAGES))
+
+    ((path, body),) = local_server.recorded
+    assert path == "/v1/responses"
+    assert body["tools"] == [
+        {
+            "type": "function",
+            "name": t["function"]["name"],
+            "description": t["function"]["description"],
+            "parameters": t["function"]["parameters"],
+            "strict": False,
+        }
+        for t in expected
+    ]
+    assert [(c.name, c.arguments) for c in turn.tool_calls] == [("bash", {"command": "ls"})]
+
+
+def test_unset_sends_the_tool_schema_without_a_strict_key(function_calling):
+    (tool,) = request_params(make_client(make_config()))["tools"]
+    assert "strict" not in tool["function"]
+
+
+# SAG's own message array and richer replies (sag-paths-4, sag-tests-4).
+
+
+def _step_action(tool, params, call_id, text=""):
+    from sag.agent.react_types import ReActStep, StepType
+
+    step = ReActStep(step_type=StepType.ACTION, content=tool, tool_name=tool, timestamp="ts")
+    step.tool_params = params
+    step.tool_call_id = call_id
+    step.native_text = text
+    return step
+
+
+def _step_observation(content, call_id):
+    from sag.agent.react_types import ReActStep, StepType
+
+    step = ReActStep(step_type=StepType.OBSERVATION, content=content, timestamp="ts")
+    step.tool_call_id = call_id
+    return step
+
+
+def test_the_engines_rendered_turn_goes_out_as_instructions_and_paired_items(
+    function_calling, local_server
+):
+    from sag.agent.native_messages import render_messages
+
+    local_server.queue.append(
+        _responses_reply(
+            "resp_r",
+            [{"type": "message", "id": "m_r", "role": "assistant", "status": "completed",
+              "content": [{"type": "output_text", "text": "Both said ok.", "annotations": []}]}],
+        )
+    )
+    messages = render_messages(
+        "SYSTEM PROMPT",
+        [
+            _step_action("echo", {"word": "a"}, "call_a"),
+            _step_action("echo", {"word": "b"}, "call_b"),
+            _step_observation("a", "call_a"),
+            _step_observation("b", "call_b"),
+        ],
+    )
+    assert messages[0] == {"role": "system", "content": "SYSTEM PROMPT"}
+    assert messages[1]["content"] is None and len(messages[1]["tool_calls"]) == 2
+
+    turn = make_client(make_config(action_tool_reasoning_effort="medium")).get_native_turn(messages)
+
+    ((path, body),) = local_server.recorded
+    assert path == "/v1/responses"
+    assert body["instructions"] == "SYSTEM PROMPT"
+
+    def text_of(output):
+        if isinstance(output, str):
+            return output
+        return "".join(part["text"] for part in output if part.get("type") == "input_text")
+
+    shape = [
+        (item["type"], item.get("call_id"), item.get("name"),
+         json.loads(item["arguments"]) if "arguments" in item else text_of(item.get("output")))
+        for item in body["input"]
+    ]
+    assert shape == [
+        ("function_call", "call_a", "echo", {"word": "a"}),
+        ("function_call", "call_b", "echo", {"word": "b"}),
+        ("function_call_output", "call_a", None, "a"),
+        ("function_call_output", "call_b", None, "b"),
+    ]
+    assert turn.text == "Both said ok." and turn.tool_calls == ()
+
+
+def test_a_reply_with_text_and_two_calls_keeps_the_text_and_both_calls_in_order(
+    function_calling, local_server
+):
+    local_server.queue.append(
+        _responses_reply(
+            "resp_t",
+            [
+                {"type": "reasoning", "id": "rs_t", "summary": []},
+                {"type": "message", "id": "m_t", "role": "assistant", "status": "completed",
+                 "content": [{"type": "output_text", "text": "Checking two things.",
+                              "annotations": []}]},
+                _function_call("call_one", "echo", {"word": "one"}),
+                _function_call("call_two", "echo", {"word": "two"}),
+            ],
+        )
+    )
+
+    turn = make_client(make_config(action_tool_reasoning_effort="medium")).get_native_turn(
+        list(MESSAGES)
+    )
+
+    assert turn.text == "Checking two things."
+    assert [(c.id, c.name, c.arguments) for c in turn.tool_calls] == [
+        ("call_one", "echo", {"word": "one"}),
+        ("call_two", "echo", {"word": "two"}),
+    ]
+
+
+# The model a bridged reply names (sag-paths-3): litellm echoes the request.
+
+
+def test_a_bridged_reply_names_the_requested_model_not_the_served_snapshot(
+    tmp_path, function_calling, local_server
+):
+    local_server.queue.append(
+        _responses_reply("resp_m", [_function_call("call_m", "echo", {"word": "ok"})])
+    )
+    ledger = ModelRequestLedger(tmp_path, "run-model-name")
+    client = make_client(make_config(action_tool_reasoning_effort="medium"), request_ledger=ledger)
+
+    turn = client.get_native_turn(list(MESSAGES))
+
+    assert turn.model_used == "gpt-5.4-mini"  # the canned reply said gpt-5.4-mini-2026-03-17
+    (end,) = _ledger_ends(ledger)
+    assert end["returned_model"] == "gpt-5.4-mini"
+
+
+def test_the_ledger_reader_counts_an_unreadable_reply_as_returned_with_unknown_usage(tmp_path):
+    from sag.agent.model_request_ledger import read_model_request_ledger
+
+    ledger = ModelRequestLedger(tmp_path, "run-unreadable")
+    request_id = ledger.begin(role="actor", model="gpt-5.4-mini", iteration=1,
+                              request_phase=None, messages_sha256="0" * 64)
+    ledger.finish(request_id, unreadable=ValueError("no items"))
+    ledger.close()
+
+    read = read_model_request_ledger(tmp_path, "run-unreadable")
+    assert read["request_counts"]["returned"] == 1
+    assert read["request_counts"]["error"] == 0
+    assert read["request_counts"]["usage_unknown"] == 1
+    assert read["model_calls"] == []

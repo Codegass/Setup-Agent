@@ -49,14 +49,35 @@ three cannot describe the same run differently.
   `drop_params`, and no longer sends temperature or max tokens (a 2000-token
   cap would be spent by the reasoning itself). The provider refuses function
   tools with a reasoning effort on chat completions for GPT-5.4 and later, so
+  for low, medium and high on GPT-5.4 and later (openai or azure provider)
   litellm sends these calls to its Responses API and returns the reply in the
   usual shape: the tool calls, finish reason, and prompt, completion, cached
-  and reasoning tokens read as before. Calls without tools still send
-  `SAG_GPT5_REASONING_EFFORT`; the advisor keeps
-  `SAG_ADVISOR_REASONING_EFFORT`; a model that is not GPT-5 is unaffected.
+  and reasoning tokens read as before. `none` stays on chat completions with
+  reasoning off, and earlier GPT-5 names (gpt-5, gpt-5.1, gpt-5.2) stay on
+  chat completions with the effort in the request. Calls without tools still
+  send `SAG_GPT5_REASONING_EFFORT`; a model that is not GPT-5 is unaffected.
   Unset, every request is byte-for-byte what it was. The run pin's recorded
   config shows the value. The repo-only benchmark runs every agent's model
   calls at medium effort.
+- An effort litellm would silently drop for the action model (`none` on
+  gpt-5 or gpt-5-mini, any value on gpt-5-chat-latest) stops the run at
+  setup with an error naming the setting and the model.
+- On these calls each tool is sent with `"strict": false`, because the
+  Responses API documents strict as on by default and SAG's tools have
+  optional parameters.
+- A Responses reply that holds no message and no tool call (only reasoning)
+  is an empty turn, as on chat completions, not a provider error that is
+  retried and then aborts the run. Its tokens cannot be read back: the
+  request ledger records it as returned with usage missing
+  (`bridged_reply_without_items`), and the token tracker records nothing.
+- Through the bridge, a reply's model (`returned_model` in the request
+  ledger, `model_used` on each step) is the requested name, not the
+  snapshot that served it; litellm does not pass that on.
+- The setting covers the executor's calls only. The advisor keeps
+  `SAG_ADVISOR_REASONING_EFFORT` and `SAG_ADVISOR_MAX_TOKENS`; with
+  `SAG_ADVISOR_CONTEXT_SELECTION=on-demand` its tool-carrying calls reach
+  the action model with that cap, which reasoning counts against, so raise
+  `SAG_ADVISOR_MAX_TOKENS` when giving the advisor an effort there.
 
 ### Web search can be turned off for a run (2026-11-12)
 

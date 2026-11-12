@@ -54,7 +54,7 @@ Settings are read from environment variables and the repository's `.env` file.
 | Setting | Purpose |
 |---|---|
 | `SAG_ACTION_MODEL` / `SAG_ACTION_PROVIDER` | The model that runs the setup and its provider. The loop uses one executing model; retained `SAG_THINKING_*` fields do not create a second execution loop. |
-| `SAG_ACTION_TOOL_REASONING_EFFORT` | `none`, `low`, `medium` or `high`: the reasoning effort a GPT-5 action model's tool-carrying calls send, in place of temperature and max tokens. Blank (default) keeps those calls as they were. |
+| `SAG_ACTION_TOOL_REASONING_EFFORT` | `none`, `low`, `medium` or `high`: the reasoning effort a GPT-5 action model's tool-carrying calls send, in place of temperature and max tokens. Only `low`, `medium` and `high` on GPT-5.4 and later go through the Responses API; `none` stays on chat completions with reasoning off, and earlier GPT-5 names stay on chat completions. An effort the model does not take stops the run at setup. Executor calls only. Blank (default) keeps those calls as they were. |
 | `SAG_ADVISOR_MODE` | `same-model` (default), another model name, or `off`. |
 | `SAG_ADVISOR_REASONING_EFFORT` | Independent advisor reasoning setting; blank keeps the provider default. |
 | `SAG_ADVISOR_CONTEXT_WINDOW` | Advisor deployment window, default `65536` tokens. Budgeting also respects known model limits and reserves space for output and safety. |

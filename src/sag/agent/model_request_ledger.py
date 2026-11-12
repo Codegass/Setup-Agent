@@ -147,7 +147,9 @@ class ModelRequestLedger:
                 self._failure("begin", exc)
                 return None
 
-    def finish(self, request_id, *, response=None, error=None):
+    def finish(self, request_id, *, response=None, error=None, unreadable=None):
+        """`unreadable` is a reply the provider returned that litellm could not
+        turn into a message (its usage is lost with it): returned, usage missing."""
         with self._lock:
             pending = self._pending.pop(request_id, None)
             if pending is None:
@@ -160,19 +162,23 @@ class ModelRequestLedger:
                     if error is None
                     else "error" if isinstance(error, Exception) else "interrupted"
                 )
+                if unreadable is not None:
+                    usage = {"status": "missing", "reason": "bridged_reply_without_items"}
+                elif error is None:
+                    usage = _usage(response)
+                else:
+                    usage = {"status": "missing", "reason": "provider_error_usage_unavailable"}
                 record = {
                     **record,
                     "event": "end",
                     "finished_at": _now(),
                     "elapsed_seconds": max(0.0, time.monotonic() - started),
                     "status": status,
-                    "usage": (
-                        _usage(response)
-                        if error is None
-                        else {"status": "missing", "reason": "provider_error_usage_unavailable"}
-                    ),
+                    "usage": usage,
                 }
-                if error is not None:
+                if unreadable is not None:
+                    record["error_type"] = type(unreadable).__name__
+                elif error is not None:
                     record["error_type"] = type(error).__name__
                 else:
                     response_id = _field(response, "id")
