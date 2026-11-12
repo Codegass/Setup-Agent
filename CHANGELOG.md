@@ -67,9 +67,11 @@ three cannot describe the same run differently.
   optional parameters.
 - A Responses reply that holds no message and no tool call (only reasoning)
   is an empty turn, as on chat completions, not a provider error that is
-  retried and then aborts the run. Its tokens cannot be read back: the
+  retried and then aborts the run. Its tokens are not read back: the
   request ledger records it as returned with usage missing
-  (`bridged_reply_without_items`), and the token tracker records nothing.
+  (`bridged_reply_without_items`), and the token tracker records nothing,
+  so SAG's own totals miss that reply (litellm's logging callbacks do see
+  its usage; reading it from there is not built).
 - Through the bridge, a reply's model (`returned_model` in the request
   ledger, `model_used` on each step) is the requested name, not the
   snapshot that served it; litellm does not pass that on.
