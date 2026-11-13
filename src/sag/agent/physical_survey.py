@@ -877,13 +877,25 @@ _CI_LISTING_GLOBS = (
     ".tool-versions",
 )
 
+# The repository root the CI files live under: the git top level of the
+# surveyed path (a project below the repository root still has the
+# repository's .github), else the path itself.
+_CI_ROOT_SHELL = (
+    "top=$(git -c safe.directory='*' rev-parse --show-toplevel 2>/dev/null) "
+    '&& [ -n "$top" ] && cd "$top"'
+)
+_CI_ROOT_LINE = "SAG-CI-ROOT"
+
 
 def read_ci_java_versions_from_checkout(orch, project_path: str):
     """The repository's CI JDK facts, read from the checkout in two execs.
 
-    One exec lists the CI and version files with their sizes; one more reads
-    every file within the bounds, untruncated (these texts are parsed here,
-    never shown to the model). Never raises: a failed read names nothing.
+    One exec finds the repository root (the git top level of ``project_path``,
+    else ``project_path``) and lists the CI and version files there with their
+    sizes; one more reads every file within the bounds, untruncated (these
+    texts are parsed here, never shown to the model). The parse does not rely
+    on leading or trailing whitespace, which the container orchestrator
+    strips. Never raises: a failed read names nothing.
     """
     from sag.tools.internal.ci_java_versions import (
         CiJavaVersions,
@@ -894,16 +906,22 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
     try:
         root = shlex.quote(project_path)
         listing = orch.execute_command(
-            f"cd {root} 2>/dev/null || exit 0; for f in {' '.join(_CI_LISTING_GLOBS)}; do "
+            f"cd {root} 2>/dev/null || exit 0; {_CI_ROOT_SHELL}; "
+            f"printf '{_CI_ROOT_LINE}\\t%s\\n' \"$(pwd)\"; "
+            f"for f in {' '.join(_CI_LISTING_GLOBS)}; do "
             '[ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
             "done; exit 0",
             truncate_output=False,
         )
         entries = []
+        ci_root = project_path
         for line in str((listing or {}).get("output") or "").splitlines():
             size, sep, path = line.partition("\t")
-            if sep and size.strip().isdigit() and path.strip():
+            if sep and size.strip() == _CI_ROOT_LINE and path.strip():
+                ci_root = path.strip()
+            elif sep and size.strip().isdigit() and path.strip():
                 entries.append((path.strip(), int(size.strip())))
+        root = shlex.quote(ci_root)
         paths, skipped = ci_candidate_paths(entries)
         files: Dict[str, Optional[str]] = {}
         if paths:
@@ -915,7 +933,9 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
                 truncate_output=False,
             )
             text = str((read or {}).get("output") or "")
-            for chunk in text.split(f"\n{marker} ")[1:]:
+            # Each file opens with a marker line; the first one may have lost
+            # its leading newline to the orchestrator's strip.
+            for chunk in re.split(rf"(?:^|\n){re.escape(marker)} ", text)[1:]:
                 path, _sep, body = chunk.partition("\n")
                 files[path.strip()] = body
             for path in paths:
@@ -2561,6 +2581,10 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
       ``{root}/../{parent_artifact}/pom.xml`` for parent-POM properties);
     * test sources (java/groovy/scala/kotlin under src/test — the
       annotation counts on the trunk derive from their content);
+    * the repository's CI files and Java version files (``.github`` workflows
+      and local actions, ``.java-version``, ``.sdkmanrc``, ``.tool-versions``)
+      at the git top level of the root, else the root — the JDK choice and
+      the CI JDK facts derive from them;
     * the module-layout dir LISTING as text (source/test scans key off dir
       existence: a new src/main/java changes island facts with no file
       content change);
@@ -2597,7 +2621,11 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
         f"{{ find . \\( {prunes} \\) -prune -o -type f \\( {names} \\) -print ; "
         f"find . -maxdepth 2 -type f -name 'README*' -print ; "
         f"find .. -maxdepth 2 -type f -name pom.xml -print ; "
-        f"find . \\( {prunes} \\) -prune -o -type f \\( {test_dirs} \\) -print ; }} "
+        f"find . \\( {prunes} \\) -prune -o -type f \\( {test_dirs} \\) -print ; "
+        f"( {_CI_ROOT_SHELL}; find \"$(pwd)/.github\" -maxdepth 3 -type f "
+        f"\\( -name '*.yml' -o -name '*.yaml' \\) -print ; "
+        f"for f in .java-version .sdkmanrc .tool-versions; do "
+        f"[ -f \"$f\" ] && echo \"$(pwd)/$f\"; done ) ; }} "
         f"| sort -u | xargs -r cksum ; "
         f"find . \\( {prunes} \\) -prune -o -type d \\( {module_dirs} \\) -print | sort ; "
         f"find . \\( {prunes} \\) -prune -o -type f "

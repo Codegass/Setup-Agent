@@ -13,6 +13,7 @@ from pathlib import Path
 from sag.agent.physical_survey import analyze_build_configuration
 from sag.agent.project_fact_projection import render_project_fact_sheet
 from sag.agent.survey_brief import render_survey_brief
+from sag.project_fact_sheet import project_fact_sheet_metadata
 from sag.tools.internal.build_preflight import JdkPreflight, validate_build_requirements_v1
 from sag.tools.internal.project_analyzer import compact_survey_facts
 from sag.tools.internal.project_setup_tool import ProjectSetupTool
@@ -45,6 +46,22 @@ class HostShellOrch:
             "output": done.stdout,
             "exit_code": done.returncode,
         }
+
+
+class DockerLikeOrch(HostShellOrch):
+    """Returns output the way `DockerOrchestrator.execute_command` does.
+
+    The real orchestrator strips stdout (`orch.py`: `.decode(...).strip()`), and
+    its default read is cut to about 100 lines / 10,000 characters unless the
+    caller passes `truncate_output=False`.
+    """
+
+    def execute_command(self, command, **kwargs):
+        result = super().execute_command(command, **kwargs)
+        output = result["output"].strip()
+        if kwargs.get("truncate_output", True) is not False:
+            output = "\n".join(output.splitlines()[:100])[:10_000]
+        return {**result, "output": output}
 
 
 def _checkout(tmp_path: Path, *, pom=None, gradle=None, workflows=True) -> Path:
@@ -82,6 +99,62 @@ def test_survey_records_the_ci_majors_and_chooses_the_newest_lts_they_build_on(t
     # One listing plus one read of all CI files.
     ci_execs = [command for command in orch.commands if ".github" in command]
     assert len(ci_execs) == 2
+
+
+def test_survey_reads_the_first_ci_file_through_an_orchestrator_that_strips_output(tmp_path):
+    # A repository with one workflow: the first file read is the only one.
+    root = _checkout(tmp_path, pom=POM_RELEASE_8, workflows=False)
+    target = root / ".github" / "workflows"
+    target.mkdir(parents=True)
+    (target / "maven.yml").write_text((CV_WORKFLOW / "workflows" / "maven.yml").read_text())
+    config = analyze_build_configuration(DockerLikeOrch(), str(root), "Java")
+    assert config["ci_java_versions"] == ["8", "11", "17", "21", "25", "26"]
+    assert config["java_version_basis"] == "ci-workflow"
+
+
+def test_survey_reads_every_ci_file_untruncated_through_a_docker_like_orchestrator(tmp_path):
+    # The three commons-validator files are about 200 lines together, past
+    # the default read's 100-line cut; the last one sorted is maven.yml.
+    root = _checkout(tmp_path, pom=POM_RELEASE_8)
+    from sag.agent.physical_survey import read_ci_java_versions_from_checkout
+
+    ci = read_ci_java_versions_from_checkout(DockerLikeOrch(), str(root))
+    assert sorted(ci.files_read) == sorted(
+        f".github/workflows/{path.name}" for path in (CV_WORKFLOW / "workflows").iterdir()
+    )
+    assert ci.majors == (8, 11, 17, 21, 25, 26)
+    assert not any("could not be read" in reason for reason in ci.skipped)
+
+
+def test_survey_reads_the_ci_at_the_repository_root_when_the_project_is_a_subdirectory(tmp_path):
+    repo = tmp_path / "repo"
+    project = repo / "java"
+    project.mkdir(parents=True)
+    (project / "pom.xml").write_text(POM_RELEASE_8)
+    target = repo / ".github" / "workflows"
+    target.mkdir(parents=True)
+    (target / "maven.yml").write_text((CV_WORKFLOW / "workflows" / "maven.yml").read_text())
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    config = analyze_build_configuration(DockerLikeOrch(), str(project), "Java")
+    assert config["ci_java_versions"] == ["8", "11", "17", "21", "25", "26"]
+    assert config["java_version"] == "25"
+    assert config["java_version_basis"] == "ci-workflow"
+
+
+def test_the_config_fingerprint_changes_when_a_workflow_or_a_version_file_changes(tmp_path):
+    from sag.agent.physical_survey import config_fingerprint
+
+    root = _checkout(tmp_path, pom=POM_RELEASE_8)
+    orch = HostShellOrch()
+    before = config_fingerprint(orch, str(root))
+    assert before
+    workflow = root / ".github" / "workflows" / "maven.yml"
+    workflow.write_text(workflow.read_text().replace("java: [ 8, 11, 17, 21, 25, 26 ]", "java: [ 17 ]"))
+    after_workflow = config_fingerprint(orch, str(root))
+    assert after_workflow != before
+    (root / ".java-version").write_text("21\n")
+    after_version_file = config_fingerprint(orch, str(root))
+    assert after_version_file != after_workflow
 
 
 def test_survey_without_ci_takes_the_newest_lts_in_the_declared_range(tmp_path):
@@ -271,8 +344,11 @@ def test_gradle_brief_line_keeps_its_build_config_number_and_shows_the_ci():
     )
 
 
-def _analyze_java_line(metadata):
-    text = render_project_fact_sheet({"project_path": "/workspace/p", **metadata})
+def _analyze_java_line(analysis):
+    # The real path: the analyzer's state goes through the fact sheet's key
+    # whitelist before it is rendered.
+    metadata = project_fact_sheet_metadata({"project_path": "/workspace/p", **analysis})
+    text = render_project_fact_sheet(metadata)
     return next(line for line in text.splitlines() if "ava version" in line)
 
 
@@ -349,6 +425,85 @@ def test_the_repair_path_keeps_the_lowest_step_even_with_ci_majors():
     assert "[pre-flight] Required: Java 17" in outcome.narration
 
 
+def test_a_bare_enforcer_floor_without_requirements_is_read_as_that_version_or_newer(monkeypatch):
+    # The legacy branch (`run(version, source="maven-enforcer")` with no
+    # requirements dict) reads a bare value as an enforcer minimum, so the
+    # static choice is the newest LTS at or above it. When that JDK cannot be
+    # installed, nothing falls back to an older in-range LTS: the requirement
+    # is reported unmet and the active JDK is left as it was.
+    from test_java_provision_activation_domain import FakeJdkContainer
+
+    monkeypatch.setattr(JdkPreflight, "_provision", lambda self, version: None)
+    orch = FakeJdkContainer(installed=("11",), linked_major="11")
+    outcome = JdkPreflight(orch).run("17", source="maven-enforcer")
+    assert outcome.provisioned is False
+    assert outcome.mismatch is True
+    assert "[pre-flight] Required: Java 25" in outcome.narration
+    assert "could not provision JDK 25" in outcome.narration
+    assert outcome.active_version == "11"
+
+
+def test_a_tool_preflight_with_the_manifest_requirements_keeps_an_in_range_active_jdk():
+    # A survey manifest holds the CHOICE in java_version (25) and the declared
+    # range in java_requirements ([17,)). Passed with its requirements, an
+    # active JDK 21 inside the range is kept, not replaced by 25.
+    from test_java_provision_activation_domain import FakeJdkContainer
+
+    orch = FakeJdkContainer(installed=("21",), linked_major="21")
+    requirements = _requirements(
+        runtime=[{"constraint": "[17,)", "source": "pom.xml:requireJavaVersion"}],
+        compiler_release=None,
+        compiler_source=None,
+        ci_java_majors=[],
+    )
+    outcome = JdkPreflight(orch).run("25", source="maven-enforcer", requirements=requirements)
+    assert outcome.matched is True
+    assert outcome.provisioned is False
+
+
+def test_setup_routes_a_ci_only_choice_through_the_preflight_not_apt(monkeypatch):
+    from sag.tools.internal import project_setup_tool as setup_module
+    from sag.tools.internal.build_preflight import PreflightOutcome
+
+    calls = []
+
+    class RecordingPreflight:
+        def __init__(self, orchestrator):
+            pass
+
+        def run(self, required, source="unknown", **kwargs):
+            calls.append((required, kwargs.get("requirements")))
+            return PreflightOutcome(True, "24", "24", provisioned=True, narration="[pre-flight] ok")
+
+    class Orch:
+        def __init__(self):
+            self.commands = []
+
+        def execute_command(self, command, **kwargs):
+            self.commands.append(command)
+            return {"success": True, "output": "", "exit_code": 0}
+
+    monkeypatch.setattr(setup_module, "JdkPreflight", RecordingPreflight)
+    orch = Orch()
+    tool = ProjectSetupTool(orch)
+    monkeypatch.setattr(tool, "_register_maven_runtime_overlay", lambda: None)
+    monkeypatch.setattr(tool, "_provision_required_maven_if_needed", lambda directory: None)
+    requirements = {
+        "runtime": [],
+        "compiler_release": None,
+        "compiler_source": None,
+        "compiler_toolchain": False,
+        "unresolved": [],
+        "ci_java_majors": ["24"],
+        "java_version_file_major": None,
+    }
+    tool._detected_java_requirements = ("/workspace/demo", requirements)
+    result = tool._install_dependencies_for_project_type({"type": "maven"}, "/workspace/demo", "24")
+    assert calls and calls[0][1] is requirements
+    assert result["success"]
+    assert not any("openjdk-24" in command or "default-jdk" in command for command in orch.commands)
+
+
 # --- clone narration ---------------------------------------------------------
 
 
@@ -365,3 +520,43 @@ def test_clone_narration_shows_the_same_choice(tmp_path):
         "26",
     ]
     assert tool._detected_java_basis == "ci-workflow"
+
+
+# --- the invocation reader ---------------------------------------------------
+
+PROFILE_POM = """<project><properties><maven.compiler.release>8</maven.compiler.release></properties>
+<build><plugins><plugin><artifactId>maven-enforcer-plugin</artifactId><configuration>
+<rules><requireJavaVersion><version>[17,)</version></requireJavaVersion></rules>
+</configuration></plugin></plugins></build><profiles><profile><id>toolchain</id>
+<activation><property><name>!manual.compiler</name></property></activation>
+<build><plugins><plugin><artifactId>maven-toolchains-plugin</artifactId></plugin>
+</plugins></build></profile></profiles></project>"""
+
+
+def test_resolving_disabled_profiles_keeps_the_ci_facts(monkeypatch):
+    from sag.tools.internal.java_versions import (
+        maven_java_requirements,
+        resolve_maven_java_requirements,
+    )
+
+    root = "/workspace/proj"
+    requirements = maven_java_requirements([(PROFILE_POM, root + "/pom.xml")])
+    assert requirements["unresolved"]
+    requirements["ci_java_majors"] = ["17", "21"]
+    requirements["java_version_file_major"] = None
+    manifest = {
+        "java_requirements": requirements,
+        "survey": {"project_path": root, "config_fingerprint": "cfg-1", "target_sha": "abc"},
+    }
+    monkeypatch.setattr("sag.agent.physical_survey.config_fingerprint", lambda *a: "cfg-1")
+    monkeypatch.setattr(
+        "sag.runtime.container_io.read_container_text", lambda *a, **k: PROFILE_POM
+    )
+    resolved = resolve_maven_java_requirements(
+        object(), manifest, disabled_profiles=frozenset({"toolchain"})
+    )
+    assert resolved is not requirements
+    assert resolved["unresolved"] == []
+    assert resolved["compiler_toolchain"] is False
+    assert resolved["ci_java_majors"] == ["17", "21"]
+    assert resolved["java_version_file_major"] is None

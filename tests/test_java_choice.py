@@ -69,6 +69,14 @@ def test_the_lts_list_is_one_fixed_constant():
         # 3. The version file, when the CI names nothing.
         (_req(runtime=["[17,)"], version_file=21), None, "21", "version-file"),
         (_req(runtime=["[17,)"], version_file=11), None, "25", "newest-lts-in-range"),
+        # An upper bound inside a major: a current patch of that major lies
+        # outside the range, so the major is no candidate.
+        (_req(runtime=["[17,21.0.3)"], ci=[21]), None, "17", "newest-lts-in-range"),
+        (_req(runtime=["[17,21.0.3)"]), None, "17", "newest-lts-in-range"),
+        (_req(runtime=["[17,21]"], ci=[17, 21]), None, "17", "ci-workflow"),
+        (_req(runtime=["[17,21.0.3)"], version_file=21), None, "17", "newest-lts-in-range"),
+        # Only that major is allowed at all: the lowest version in it, as today.
+        (_req(runtime=["[21.0.1,21.0.5)"]), None, "21", "lowest-in-range"),
     ],
 )
 def test_choice_table(requirements, active, major, basis):

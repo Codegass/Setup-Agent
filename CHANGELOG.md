@@ -46,6 +46,26 @@ three cannot describe the same run differently.
   newer (source maven-compiler), enforced: no)`. With no choice the line says
   what is declared and invents no number. Gradle keeps its build-config
   number and its exact-major pre-flight; its line adds the CI's JDKs.
+- **Review fixes to the CI read.** The first CI file is no longer lost when
+  the container orchestrator strips its output (the parse needed a leading
+  newline the real orchestrator removes; gson, compile-testing, jimfs and six
+  others named no CI JDK in a real run). The CI files are read at the git top
+  level, so a project in a repository subdirectory still sees `.github`. A
+  version or help check (`mvn -v`, `./gradlew --help`) is not a build; builds
+  behind `then`, `do`, `( ... )`, `xvfb-run -a`, `timeout`, `sudo` or
+  `bash -c '...'` are; `-Dmaven.test.skip.exec`, a `-DskipTests` in
+  `MAVEN_ARGS` / `MAVEN_OPTS` and `--exclude-task=test` switch the tests off.
+  YAML alias bombs are bounded: a non-scalar value is never walked or printed,
+  at most 20,000 steps are evaluated per read and 2,000,000 bytes of CI files
+  are read in all. The CI and version files are part of the survey's config
+  fingerprint, so editing a workflow re-surveys.
+- **Review fixes to the choice.** A major the range's upper bound cuts into
+  (`[17,21.0.3)`, `[17,21]`) is no candidate, since its current patch would
+  fail the range: such a range now gets 17. The clone setup routes a choice
+  made from the CI or a version file through the pre-flight instead of
+  `apt-get install openjdk-<major>-jdk`, and the Gradle tool passes the
+  manifest's `java_requirements` to the pre-flight, so a Maven survey's
+  chosen `java_version` is no longer read there as a floor.
 
 ### `sag project` can adopt a running container (2026-11-12)
 

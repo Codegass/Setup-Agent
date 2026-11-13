@@ -6,6 +6,7 @@ projects' own workflow files at the commit named in each file's first line.
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,8 @@ import pytest
 from sag.tools.internal.ci_java_versions import (
     MAX_CI_FILE_BYTES,
     MAX_CI_FILES,
+    MAX_CI_TOTAL_BYTES,
+    ci_candidate_paths,
     java_major_from_ci_value,
     read_ci_java_versions,
     runs_tested_build,
@@ -148,6 +151,8 @@ def _setup_job(value: str, *, matrix: str = "", env: str = "", job_env: str = ""
         ("8.0.452", (8,)),
         ("21", (21,)),
         ("|\n            11\n            17\n            21", (21,)),
+        # The LAST listed version, not the newest one.
+        ("|\n            21\n            17\n            11", (11,)),
         ("21-ea", ()),
         ("latest", ()),
         ("lts", ()),
@@ -242,10 +247,93 @@ def test_inputs_expression_and_version_file_input_are_skipped_and_recorded():
         ('./mvnw -V --file pom.xml -Dv="${V}" ${HC_PROFILE_ARGS} -Pdocker', True),
         ("./gradlew $GRADLE_ARGS", True),
         ("mvn clean install -DskipTests\nmvn -P it clean test", True),
+        # A version or help check is not a build.
+        ("mvn -v", False),
+        ("mvn --version", False),
+        ("mvn -version", False),
+        ("mvn -h", False),
+        ("./mvnw --help", False),
+        ("gradle --version", False),
+        ("./gradlew -v", False),
+        ("./gradlew --help", False),
+        ("./gradlew -h", False),
+        # Capital -V shows the version and then builds.
+        ("mvn -V -B verify", True),
+        # Builds behind shell keywords, grouping and launchers.
+        ("if true; then mvn verify; fi", True),
+        ("for i in 1; do mvn verify; done", True),
+        ("if mvn -B verify; then echo ok; fi", True),
+        ("if [ -n x ]; then echo; else ./mvnw -B verify; fi", True),
+        ("(cd sub && mvn verify)", True),
+        ("{ mvn verify; }", True),
+        ("! mvn verify", True),
+        ("xvfb-run -a mvn verify", True),
+        ("xvfb-run --auto-servernum -s '-screen 0 1024x768x24' ./mvnw verify", True),
+        ("timeout 60m ./gradlew test", True),
+        ("sudo -E mvn verify", True),
+        ("bash -c 'mvn verify'", True),
+        ('sh -c "./gradlew check"', True),
+        ("bash -c 'mvn -DskipTests package'", False),
+        # Tests switched off in other spellings.
+        ("mvn -Dmaven.test.skip.exec=true verify", False),
+        ("MAVEN_OPTS=-DskipTests mvn verify", False),
+        ("MAVEN_ARGS='-B -DskipTests' mvn verify", False),
+        ("MAVEN_OPTS=-Xmx1g mvn -DskipTests=false verify", True),
+        ("./gradlew build --exclude-task=test", False),
+        ("./gradlew build --exclude-task test", False),
     ],
 )
 def test_which_run_scripts_are_tested_builds(script, tested):
     assert runs_tested_build(script) is tested
+
+
+def test_a_version_check_beside_a_build_with_tests_off_is_not_a_tested_build():
+    text = (
+        "jobs:\n  release:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n"
+        "      - run: mvn -v\n"
+        "      - run: mvn -B -DskipTests package\n"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == ()
+    assert result.other_majors == (21,)
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "step",
+        "job",
+        "workflow",
+    ],
+)
+def test_tests_switched_off_through_maven_args_in_an_env_block(where):
+    env = "MAVEN_ARGS: -B -DskipTests\n"
+    workflow_env = f"env:\n  {env}" if where == "workflow" else ""
+    job_env = f"    env:\n      {env}" if where == "job" else ""
+    step_env = f"        env:\n          {env}" if where == "step" else ""
+    text = (
+        f"{workflow_env}"
+        "jobs:\n  build:\n"
+        f"{job_env}"
+        "    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        "      - run: mvn verify\n"
+        f"{step_env}"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == ()
+    assert result.other_majors == (17,)
+
+
+def test_maven_opts_without_a_skip_flag_still_counts():
+    text = (
+        "env:\n  MAVEN_OPTS: -Xmx2g\n"
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        "      - run: mvn verify\n"
+    )
+    assert read_ci_java_versions(_workflow(text)).majors == (17,)
 
 
 def test_a_job_with_tests_switched_off_names_other_majors_only():
@@ -326,6 +414,105 @@ def test_a_two_megabyte_file_never_raises():
     assert len(text) > 1_000_000
     result = read_ci_java_versions(_workflow(text))
     assert result.majors == ()
+
+
+def _alias_bomb(levels: int, name: str = "n") -> str:
+    """Nested YAML aliases: tiny text, a structure 10**levels leaves wide."""
+    lines = [f"  {name}0: &{name}0 [x, x, x, x, x, x, x, x, x, x]\n"]
+    for level in range(1, levels + 1):
+        refs = ", ".join([f"*{name}{level - 1}"] * 10)
+        lines.append(f"  {name}{level}: &{name}{level} [{refs}]\n")
+    return "".join(lines)
+
+
+def test_an_alias_bomb_in_an_env_value_is_skipped_quickly_with_a_short_reason():
+    # 9 levels: under 1 KB of text, 10**10 leaves if anything walks or prints it.
+    text = (
+        "env:\n" + _alias_bomb(9) + "  J: *n9\n"
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n"
+        "          java-version: ${{ env.J }}\n"
+        "      - run: mvn verify\n"
+    )
+    assert len(text) < 1024
+    started = time.monotonic()
+    result = read_ci_java_versions(_workflow(text))
+    assert time.monotonic() - started < 2.0
+    assert result.majors == ()
+    assert any("env value is not a literal" in reason for reason in result.skipped)
+    assert sum(len(reason) for reason in result.skipped) < 2000
+
+
+def test_alias_bombs_in_a_matrix_are_never_compared_or_printed():
+    text = (
+        "x:\n" + _alias_bomb(9, "a") + _alias_bomb(9, "b") + "jobs:\n  build:\n"
+        "    strategy:\n      matrix:\n        java: [17, *a9]\n"
+        "        include:\n          - java: *b9\n        exclude:\n          - java: *b9\n"
+        "    steps:\n      - uses: actions/setup-java@v4\n        with:\n"
+        "          java-version: ${{ matrix.java }}\n      - run: mvn verify\n"
+    )
+    started = time.monotonic()
+    result = read_ci_java_versions(_workflow(text))
+    assert time.monotonic() - started < 2.0
+    assert result.majors == (17,)
+    assert sum(len(reason) for reason in result.skipped) < 2000
+
+
+def test_alias_amplified_jobs_and_steps_stay_within_a_work_budget():
+    # One anchored pair of steps, aliased 500 times into a job, which is aliased
+    # 500 times: 250,000 steps from about 11 KB of text.
+    steps = ", ".join(["*s"] * 500)
+    jobs = "".join(f"  j{i}: *job\n" for i in range(1, 500))
+    text = (
+        "x:\n  s: &s {uses: actions/setup-java@v4, with: {java-version: 17}, run: mvn -B verify}\n"
+        f"jobs:\n  j0: &job\n    steps: [{steps}]\n{jobs}"
+    )
+    started = time.monotonic()
+    result = read_ci_java_versions(_workflow(text))
+    assert time.monotonic() - started < 2.0
+    assert result.majors == (17,)
+    assert any("work budget" in reason for reason in result.skipped)
+
+
+def test_files_past_the_total_byte_budget_are_skipped():
+    filler = "#" + "x" * 150_000 + "\n"
+    files = {
+        f".github/workflows/w{i:02d}.yml": _setup_job("17") + filler
+        for i in range(MAX_CI_TOTAL_BYTES // 150_000 + 2)
+    }
+    result = read_ci_java_versions(files)
+    assert result.majors == (17,)
+    assert sum(len(files[path]) for path in result.files_read) <= MAX_CI_TOTAL_BYTES
+    assert any("total" in reason for reason in result.skipped)
+
+
+def test_ci_candidate_paths_keeps_the_listing_within_the_bounds():
+    listing = [(f".github/workflows/w{i:02d}.yml", 100) for i in range(MAX_CI_FILES + 1)]
+    listing += [
+        (".github/workflows/zz-big.yml", MAX_CI_FILE_BYTES + 1),
+        (".java-version", 5000),
+        (".sdkmanrc", 20),
+        ("README.md", 10),
+    ]
+    paths, skipped = ci_candidate_paths(listing)
+    workflows = [path for path in paths if path.startswith(".github/")]
+    assert len(workflows) == MAX_CI_FILES
+    assert ".github/workflows/w60.yml" not in paths
+    assert ".github/workflows/zz-big.yml" not in paths
+    assert ".java-version" not in paths
+    assert ".sdkmanrc" in paths
+    assert "README.md" not in paths
+    for name in ("w60.yml", "zz-big.yml", ".java-version"):
+        assert any(name in reason for reason in skipped)
+
+
+def test_ci_candidate_paths_stops_at_the_total_byte_budget():
+    size = MAX_CI_FILE_BYTES
+    listing = [(f".github/workflows/w{i:02d}.yml", size) for i in range(MAX_CI_FILES)]
+    paths, skipped = ci_candidate_paths(listing)
+    assert len(paths) * size <= MAX_CI_TOTAL_BYTES
+    assert len(paths) == MAX_CI_TOTAL_BYTES // size
+    assert any("total" in reason for reason in skipped)
 
 
 def test_at_most_sixty_files_are_read():

@@ -1007,8 +1007,17 @@ class ProjectSetupTool(BaseTool):
             detected = getattr(self, "_detected_java_requirements", None)
             if detected and detected[0] == directory:
                 requirements = detected[1]
+                # The CI's majors and the version file count too: a choice made
+                # from them is installed by the pre-flight, never by apt below.
                 if any(
-                    requirements.get(key) for key in ("runtime", "compiler_release", "unresolved")
+                    requirements.get(key)
+                    for key in (
+                        "runtime",
+                        "compiler_release",
+                        "unresolved",
+                        "ci_java_majors",
+                        "java_version_file_major",
+                    )
                 ):
                     outcome = JdkPreflight(self.orchestrator).run(
                         java_version, requirements=requirements

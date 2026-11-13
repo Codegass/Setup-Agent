@@ -15,6 +15,7 @@ from sag.tools.internal.project_analyzer import (
     ProjectAnalyzerTool,
     _normalize_java_version,
 )
+from sag.tools.internal.java_versions import describe_declared_java
 from sag.tools.internal.project_setup_tool import ProjectSetupTool
 
 
@@ -168,6 +169,8 @@ def test_setup_tool_enforcer_legacy_range_normalizes():
     tool = ProjectSetupTool(_PomOrch(pom))
     assert tool._detect_maven_java_version("/workspace/p") == "25"
     assert tool._detected_java_requirements[1]["runtime"][0]["constraint"] == "[1.8,)"
+    # The legacy 1.8 is read as 8: the declared range is 8 or newer.
+    assert describe_declared_java(tool._detected_java_requirements[1]) == "8 or newer"
 
 
 def test_setup_tool_compiler_plugin_indirection_yields_none():

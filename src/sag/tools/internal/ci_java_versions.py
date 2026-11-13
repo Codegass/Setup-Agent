@@ -22,6 +22,28 @@ them off (``-DskipTests``, ``-Dmaven.test.skip``, ``-x test``, ``-x check``).
 JDKs that only analysis, release, publishing or documentation jobs set up are
 returned apart (``other_majors``) and are not candidates. Early-access and
 other not-yet-released versions name nothing.
+
+How a `run:` script is read:
+
+- The command word may follow shell keywords and grouping (`then`, `do`,
+  `else`, `if`, `!`, `(`, `{`), variable assignments, and launchers with their
+  options (`sudo`, `env`, `xvfb-run -a`, `timeout 60m`, `nice`). A
+  `bash -c '...'` or `sh -c "..."` string is read one level deep.
+- A version or help request (`mvn -v`, `mvn --version`, `./mvnw --help`,
+  `gradle --version`, `./gradlew -h`) is not a build. Maven's `-V` (show the
+  version, then build) is.
+- Tests are off with `-DskipTests`, `-Dmaven.test.skip` or
+  `-Dmaven.test.skip.exec` (`=false` keeps them on), also when the flag sits
+  in `MAVEN_ARGS` / `MAVEN_OPTS` (a leading assignment, or the step's, job's
+  or workflow's `env:`), and with Gradle's `-x test|check` or
+  `--exclude-task[=]test|check`.
+- Not recognised: commands built at run time (`$(...)`, `eval`), shell
+  functions and scripts the step calls (`./build.sh`), and `.mvn/maven.config`.
+
+Bounds: at most 60 files, each at most 200,000 bytes and 2,000,000 bytes
+together, and 20,000 steps evaluated in all (YAML aliases can repeat one step
+many times); what is past a bound is listed under ``skipped``. A value that is
+not a scalar is never walked or printed.
 """
 
 from __future__ import annotations
@@ -36,10 +58,16 @@ import yaml
 # Bounds on the work: never more files, nor larger ones, than these.
 MAX_CI_FILES = 60
 MAX_CI_FILE_BYTES = 200_000
+# All the CI files together: far above any real repository's .github folder
+# (the largest of the 32 development projects holds about 143 KB).
+MAX_CI_TOTAL_BYTES = 2_000_000
 # Bounds inside one file, so an aliased or generated workflow cannot blow up.
 _MAX_JOBS = 500
 _MAX_STEPS = 500
 _MAX_AXIS_VALUES = 256
+# Steps evaluated across all files of one read (the largest development
+# project evaluates a few hundred); aliases cannot multiply past this.
+_MAX_STEP_EVALUATIONS = 20_000
 
 VERSION_FILES = (".java-version", ".sdkmanrc", ".tool-versions")
 
@@ -97,7 +125,6 @@ _GRADLE_TEST_TASKS = frozenset({"test", "check", "build"})
 _GRADLE_TESTS_OFF = frozenset({"test", "check"})
 _MAVEN_LAUNCHERS = frozenset({"mvn", "mvnw", "mvn.cmd", "mvnw.cmd"})
 _GRADLE_LAUNCHERS = frozenset({"gradle", "gradlew", "gradle.bat", "gradlew.bat"})
-_COMMAND_PREFIXES = frozenset({"sudo", "time", "exec", "xvfb-run", "env"})
 
 
 @dataclass(frozen=True)
@@ -177,6 +204,61 @@ def _version_file_major(path: str, text: str) -> Optional[int]:
     return None
 
 
+# Shell words that start a command without being it (`then mvn verify`).
+_SHELL_KEYWORDS = frozenset(
+    {"then", "do", "else", "elif", "if", "while", "until", "!", "(", "{", "time", "exec"}
+)
+# Launchers that run the command after their own options, and the options of
+# each that take a value (`xvfb-run -s '-screen 0 ...' mvn verify`).
+_COMMAND_PREFIXES = {
+    "sudo": frozenset({"-u", "-g", "-C", "-h", "-p", "-U", "-r", "-t", "-D"}),
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}),
+    "xvfb-run": frozenset(
+        {
+            "-n",
+            "--server-num",
+            "-s",
+            "--server-args",
+            "-e",
+            "--error-file",
+            "-f",
+            "--auth-file",
+            "-p",
+            "--xauth-protocol",
+            "-w",
+            "--wait",
+        }
+    ),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "nohup": frozenset(),
+    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
+    "stdbuf": frozenset(),
+    "command": frozenset(),
+}
+# `timeout DURATION cmd`: one positional word before the command.
+_PREFIXES_WITH_ONE_ARGUMENT = frozenset({"timeout"})
+_SHELLS = frozenset({"bash", "sh", "dash", "zsh"})
+# A version or help request prints and exits; it is not a build.
+_MAVEN_INFO_OPTIONS = frozenset({"-v", "--version", "-version", "-h", "--help"})
+_GRADLE_INFO_OPTIONS = frozenset({"-v", "--version", "-h", "--help", "-?"})
+# Spellings that switch Maven's tests off beyond the shared reader's names.
+_EXTRA_MAVEN_SKIP_PROPERTIES = frozenset({"maven.test.skip.exec"})
+# Environment variables whose words Maven reads as its own arguments or JVM
+# options; a `-DskipTests` in them switches the tests off too.
+_MAVEN_ENV_ARGUMENTS = ("MAVEN_ARGS", "MAVEN_OPTS")
+_ASSIGNMENT_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+# At most this many characters of one value appear in a skip reason.
+_MAX_REASON_VALUE = 80
+
+
+def _short(value: Any) -> str:
+    """A bounded repr for a skip reason; only scalars are ever shown."""
+    if not isinstance(value, (str, int, float, bool)) and value is not None:
+        return f"<{type(value).__name__}>"
+    text = repr(value)
+    return text if len(text) <= _MAX_REASON_VALUE else text[: _MAX_REASON_VALUE - 3] + "..."
+
+
 def _command_segments(script: str) -> List[List[str]]:
     """Shell commands of a `run:` script, each as its words."""
     text = re.sub(r"\\\r?\n", " ", str(script or ""))
@@ -195,8 +277,17 @@ def _command_segments(script: str) -> List[List[str]]:
                 words = shlex.split(piece, comments=True)
             except ValueError:
                 words = piece.split()
-            if words:
-                segments.append(words)
+            # Grouping marks stuck to a word: `(cd`, `verify)`, `}`.
+            cleaned: List[str] = []
+            for word in words:
+                if word and word[0] in "({" and len(word) > 1 and not word.startswith("${"):
+                    cleaned.append(word[0])
+                    word = word[1:]
+                word = word.rstrip(")}") if not word.startswith("${") else word
+                if word:
+                    cleaned.append(word)
+            if cleaned:
+                segments.append(cleaned)
     return segments
 
 
@@ -214,12 +305,35 @@ def _not_a_goal(word: str) -> bool:
     return word.startswith(("-", "$")) or _EXPRESSION_WORD in word
 
 
-def _maven_runs_tests(args: Sequence[str]) -> bool:
-    # Reuse the one reader SAG already has for "this -D switches tests off".
-    from sag.tools.internal.build_utils import _maven_skips_tests
+def _env_words(env: Mapping[Any, Any]) -> List[str]:
+    """The words of MAVEN_ARGS / MAVEN_OPTS, from the assignments and env blocks."""
+    words: List[str] = []
+    for name in _MAVEN_ENV_ARGUMENTS:
+        value = env.get(name)
+        if isinstance(value, str):
+            try:
+                words.extend(shlex.split(value))
+            except ValueError:
+                words.extend(value.split())
+    return words
 
-    if _maven_skips_tests(args):
+
+def _maven_runs_tests(args: Sequence[str], env_words: Sequence[str] = ()) -> bool:
+    # Reuse the one reader SAG already has for "this -D switches tests off".
+    from sag.tools.internal.build_utils import _MAVEN_TRUTHY, _maven_skips_tests
+
+    every = [*env_words, *args]
+    if any(word in _MAVEN_INFO_OPTIONS for word in args):
         return False
+    if _maven_skips_tests(every):
+        return False
+    for word in every:
+        if word.startswith("-D"):
+            name, sep, value = word[2:].partition("=")
+            if name in _EXTRA_MAVEN_SKIP_PROPERTIES and (
+                not sep or value.strip().lower() in _MAVEN_TRUTHY
+            ):
+                return False
     goals: List[str] = []
     skip_next = False
     for word in args:
@@ -238,6 +352,8 @@ def _maven_runs_tests(args: Sequence[str]) -> bool:
 
 
 def _gradle_runs_tests(args: Sequence[str]) -> bool:
+    if any(word in _GRADLE_INFO_OPTIONS for word in args):
+        return False
     tasks: List[str] = []
     excluded: set[str] = set()
     skip_next = False
@@ -249,6 +365,9 @@ def _gradle_runs_tests(args: Sequence[str]) -> bool:
         if word in ("-x", "--exclude-task"):
             skip_next = True
             continue
+        if word.startswith("--exclude-task="):
+            excluded.add(word.partition("=")[2].lstrip(":"))
+            continue
         if _not_a_goal(word):
             continue
         tasks.append(word.rsplit(":", 1)[-1])
@@ -259,21 +378,64 @@ def _gradle_runs_tests(args: Sequence[str]) -> bool:
     return any(task in _GRADLE_TEST_TASKS or task.endswith(("test", "Test")) for task in tasks)
 
 
-def runs_tested_build(script: Any) -> bool:
-    """True when a `run:` script calls Maven or Gradle in a way that runs the tests."""
+def _command_start(words: Sequence[str]) -> Tuple[int, Dict[str, str]]:
+    """Where the command word is, past keywords, assignments and launchers."""
+    assignments: Dict[str, str] = {}
+    index = 0
+    while index < len(words):
+        word = words[index]
+        assignment = _ASSIGNMENT_RE.match(word)
+        if word in _SHELL_KEYWORDS:
+            index += 1
+        elif assignment:
+            assignments[assignment.group(1)] = assignment.group(2)
+            index += 1
+        elif word in _COMMAND_PREFIXES:
+            with_value = _COMMAND_PREFIXES[word]
+            index += 1
+            while index < len(words) and words[index].startswith("-"):
+                option = words[index]
+                index += 2 if option in with_value else 1
+            if word == "env":
+                while index < len(words) and _ASSIGNMENT_RE.match(words[index]):
+                    found = _ASSIGNMENT_RE.match(words[index])
+                    assignments[found.group(1)] = found.group(2)
+                    index += 1
+            if word in _PREFIXES_WITH_ONE_ARGUMENT and index < len(words):
+                index += 1
+        else:
+            break
+    return index, assignments
+
+
+def runs_tested_build(
+    script: Any, env: Optional[Mapping[Any, Any]] = None, *, _depth: int = 0
+) -> bool:
+    """True when a `run:` script calls Maven or Gradle in a way that runs the tests.
+
+    ``env`` is the step's environment (the step's, the job's and the
+    workflow's `env:` merged): `MAVEN_ARGS` / `MAVEN_OPTS` there can switch
+    the tests off too. A `bash -c '...'` string is read one level deep.
+    """
     if not isinstance(script, str):
         return False
+    base_env = dict(env or {})
     for words in _command_segments(script):
-        index = 0
-        while index < len(words) and (
-            re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[index]) or words[index] in _COMMAND_PREFIXES
-        ):
-            index += 1
+        index, assignments = _command_start(words)
         if index >= len(words):
             continue
-        tool = _launcher(words[index])
+        word = words[index]
         args = words[index + 1 :]
-        if tool == "maven" and _maven_runs_tests(args):
+        base = word.rsplit("/", 1)[-1]
+        if base in _SHELLS and _depth == 0 and "-c" in args:
+            position = args.index("-c")
+            if position + 1 < len(args) and runs_tested_build(
+                args[position + 1], {**base_env, **assignments}, _depth=1
+            ):
+                return True
+            continue
+        tool = _launcher(word)
+        if tool == "maven" and _maven_runs_tests(args, _env_words({**base_env, **assignments})):
             return True
         if tool == "gradle" and _gradle_runs_tests(args):
             return True
@@ -288,6 +450,10 @@ def _list(value: Any, cap: int) -> List[Any]:
     return list(value[:cap]) if isinstance(value, list) else []
 
 
+def _is_scalar(value: Any) -> bool:
+    return isinstance(value, (str, int, float)) and not isinstance(value, bool)
+
+
 def _axis_values(matrix: Any, axis: str) -> Tuple[Optional[List[Any]], Optional[str]]:
     """Every value of one matrix axis: the list, plus include, minus exclude."""
     if not isinstance(matrix, dict):
@@ -295,18 +461,19 @@ def _axis_values(matrix: Any, axis: str) -> Tuple[Optional[List[Any]], Optional[
     base = matrix.get(axis)
     values: List[Any] = []
     if isinstance(base, list):
-        values.extend(base[:_MAX_AXIS_VALUES])
+        # Only scalars: an aliased structure is never compared or printed.
+        values.extend(value for value in base[:_MAX_AXIS_VALUES] if _is_scalar(value))
     elif base is not None:
         return None, f"matrix axis {axis} is not a literal list"
     include = matrix.get("include")
     for entry in _list(include, _MAX_AXIS_VALUES):
-        if isinstance(entry, dict) and axis in entry:
+        if isinstance(entry, dict) and axis in entry and _is_scalar(entry[axis]):
             if entry.get("experimental") is True:
                 continue  # An experimental entry names nothing.
             if entry[axis] not in values:
                 values.append(entry[axis])
     for entry in _list(matrix.get("exclude"), _MAX_AXIS_VALUES):
-        if isinstance(entry, dict) and set(entry) == {axis}:
+        if isinstance(entry, dict) and set(entry) == {axis} and _is_scalar(entry[axis]):
             values = [value for value in values if value != entry[axis]]
     if not values:
         return None, f"matrix has no values for axis {axis}"
@@ -327,7 +494,7 @@ def _resolve_value(raw: Any, context: _JobContext) -> Tuple[List[Any], Optional[
         return [raw], None
     if not isinstance(raw, str):
         return [], "java-version is not a literal"
-    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    lines = [line.strip() for line in raw.splitlines()[-_MAX_AXIS_VALUES:] if line.strip()]
     if not lines:
         return [], "java-version is empty"
     text = lines[-1]  # setup-java puts the LAST listed version on JAVA_HOME.
@@ -335,12 +502,12 @@ def _resolve_value(raw: Any, context: _JobContext) -> Tuple[List[Any], Optional[
         return [text], None
     match = _EXPRESSION_RE.fullmatch(text)
     if not match:
-        return [], f"java-version expression {text!r} cannot be resolved"
+        return [], f"java-version expression {_short(text)} cannot be resolved"
     scope, name = match.groups()
     if scope == "matrix":
         values, why = _axis_values(context.matrix, name)
         if values is None:
-            return [], f"java-version {text!r}: {why}"
+            return [], f"java-version {_short(text)}: {why}"
         literals: List[Any] = []
         for value in values:
             if isinstance(value, (str, int, float)) and not isinstance(value, bool):
@@ -350,11 +517,14 @@ def _resolve_value(raw: Any, context: _JobContext) -> Tuple[List[Any], Optional[
         for layer in context.env_layers:
             if name in layer:
                 value = layer[name]
+                if not _is_scalar(value):
+                    # Never walked or printed: an aliased list can be huge.
+                    return [], f"java-version {_short(text)}: env value is not a literal"
                 if isinstance(value, str) and "${{" in value:
-                    return [], f"java-version {text!r}: env value is an expression"
+                    return [], f"java-version {_short(text)}: env value is an expression"
                 return [value], None
-        return [], f"java-version {text!r}: no such env entry"
-    return [], f"java-version {text!r} cannot be resolved"
+        return [], f"java-version {_short(text)}: no such env entry"
+    return [], f"java-version {_short(text)} cannot be resolved"
 
 
 def _setup_uses(uses: Any) -> bool:
@@ -376,6 +546,36 @@ class _Collector:
         self.tested: Dict[int, List[Tuple[str, str]]] = {}
         self.other: Dict[int, List[Tuple[str, str]]] = {}
         self.skipped: List[str] = []
+        # Steps evaluated in all files: aliases can repeat one step many times.
+        self.steps_left = _MAX_STEP_EVALUATIONS
+        self.budget_spent = False
+        self._tested_build: Dict[Tuple[str, Tuple[str, ...]], bool] = {}
+
+    def spend_step(self, path: str, job_id: str) -> bool:
+        """False once the work budget is spent; the first refusal is recorded."""
+        if self.steps_left <= 0:
+            if not self.budget_spent:
+                self.budget_spent = True
+                self.skip(
+                    path,
+                    job_id,
+                    f"work budget of {_MAX_STEP_EVALUATIONS} steps spent; the rest is not read",
+                )
+            return False
+        self.steps_left -= 1
+        return True
+
+    def runs_tested_build(self, script: Any, env: Mapping[Any, Any]) -> bool:
+        """`runs_tested_build`, read once per distinct script and environment."""
+        if not isinstance(script, str):
+            return False
+        words = tuple(
+            f"{name}={env[name]}" for name in _MAVEN_ENV_ARGUMENTS if isinstance(env.get(name), str)
+        )
+        key = (script, words)
+        if key not in self._tested_build:
+            self._tested_build[key] = runs_tested_build(script, env)
+        return self._tested_build[key]
 
     def skip(self, path: str, job_id: Optional[str], reason: str) -> None:
         where = f"{path} job {job_id}" if job_id else path
@@ -411,7 +611,7 @@ def _job_steps(
                 if _local_action_name(inner.get("uses")) is not None:
                     collector.skip(path, job_id, f"nested local action inside {local} not read")
                     continue
-                expanded.append((inner, _mapping(step.get("env"))))
+                expanded.append((inner, {**_mapping(step.get("env")), **_mapping(inner.get("env"))}))
     return expanded
 
 
@@ -432,6 +632,8 @@ def _read_workflow(
             break
         if not isinstance(job, dict):
             continue
+        if collector.budget_spent:
+            break
         job_id = str(job_id)
         context = _JobContext(
             path=path,
@@ -456,6 +658,8 @@ def _read_workflow(
             raw_steps = job.get("steps")
             steps = _list(raw_steps, _MAX_STEPS)
             for step, step_env in _job_steps(steps, actions, collector, path, job_id):
+                if not collector.spend_step(path, job_id):
+                    break
                 uses = step.get("uses")
                 if isinstance(uses, str) and uses.strip().lower().startswith(
                     _CODE_SCANNING_ACTIONS
@@ -475,27 +679,40 @@ def _read_workflow(
                         collector.skip(path, job_id, "java-version-file is not read")
                     else:
                         collector.skip(path, job_id, "setup step names no java-version")
-                if runs_tested_build(step.get("run")):
+                if not tested and collector.runs_tested_build(
+                    step.get("run"), {**workflow_env, **context.env_layers[0], **step_env}
+                ):
                     tested = True
         # A code-scanning job builds to analyse, not to test.
         target = collector.tested if tested and not scanning else collector.other
         for value in setup_values:
             major = java_major_from_ci_value(value)
             if major is None:
-                collector.skip(path, job_id, f"java-version {value!r} is not a released JDK")
+                collector.skip(path, job_id, f"java-version {_short(value)} is not a released JDK")
                 continue
             collector._add(target, major, (path, job_id))
 
 
-def _load(path: str, text: Any, collector: _Collector) -> Tuple[bool, Any]:
+# The C parser when PyYAML was built with it: the same safe loader, faster.
+_SAFE_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _load(
+    path: str, text: Any, collector: _Collector, budget: List[int]
+) -> Tuple[bool, Any]:
     if not isinstance(text, str):
         collector.skip(path, None, "could not be read")
         return False, None
-    if len(text.encode("utf-8", errors="replace")) > MAX_CI_FILE_BYTES:
+    size = len(text.encode("utf-8", errors="replace"))
+    if size > MAX_CI_FILE_BYTES:
         collector.skip(path, None, f"larger than {MAX_CI_FILE_BYTES} bytes")
         return False, None
+    if size > budget[0]:
+        collector.skip(path, None, f"past the {MAX_CI_TOTAL_BYTES}-byte total for all CI files")
+        return False, None
+    budget[0] -= size
     try:
-        return True, yaml.safe_load(text)
+        return True, yaml.load(text, Loader=_SAFE_LOADER)
     except Exception as exc:  # unparseable YAML names nothing
         collector.skip(path, None, f"YAML could not be parsed ({type(exc).__name__})")
         return False, None
@@ -520,8 +737,9 @@ def read_ci_java_versions(files: Mapping[str, Optional[str]]) -> CiJavaVersions:
         ci_paths = ci_paths[:MAX_CI_FILES]
         actions: Dict[str, Any] = {}
         workflows: List[Tuple[str, Any]] = []
+        budget = [MAX_CI_TOTAL_BYTES]
         for path in ci_paths:
-            loaded, document = _load(path, files[path], collector)
+            loaded, document = _load(path, files[path], collector, budget)
             if not loaded:
                 continue
             files_read.append(path)
@@ -580,12 +798,16 @@ def ci_candidate_paths(listing: Iterable[Tuple[str, int]]) -> Tuple[List[str], L
     ci = sorted(
         (path, size) for path, size in listing if _WORKFLOW_RE.match(path) or _ACTION_RE.match(path)
     )
+    total = 0
     for position, (path, size) in enumerate(ci):
         if position >= MAX_CI_FILES:
             skipped.append(f"{path}: more than {MAX_CI_FILES} CI files")
         elif size > MAX_CI_FILE_BYTES:
             skipped.append(f"{path}: larger than {MAX_CI_FILE_BYTES} bytes")
+        elif total + size > MAX_CI_TOTAL_BYTES:
+            skipped.append(f"{path}: past the {MAX_CI_TOTAL_BYTES}-byte total for all CI files")
         else:
+            total += size
             chosen.append(path)
     for path, size in listing:
         if path in VERSION_FILES:

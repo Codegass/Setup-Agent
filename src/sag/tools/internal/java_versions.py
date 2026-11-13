@@ -328,13 +328,16 @@ def describe_declared_java(requirements: Dict[str, Any]) -> str:
 
 
 def _range_admits_major(bound: _JavaRange, major: int) -> bool:
-    """True when some version of this major lies inside the range."""
+    """True when a current release of this major lies inside the range.
+
+    An install takes the newest patch of a major, so an upper bound inside the
+    major (`[17,21.0.3)`, or `[17,21]`, which admits 21.0.0 only) leaves that
+    major out: a JDK 21.0.5 would fail the range it was chosen for.
+    """
     if bound.lower is not None and major < bound.lower[0]:
         return False
-    if bound.upper is not None:
-        floor = (major, 0, 0, 0)
-        if floor > bound.upper or (floor == bound.upper and not bound.upper_closed):
-            return False
+    if bound.upper is not None and bound.upper[0] <= major:
+        return False
     return True
 
 

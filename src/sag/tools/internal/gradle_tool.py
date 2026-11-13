@@ -1062,9 +1062,13 @@ class GradleTool(BaseTool):
                     },
                 )
             requirements = dict(manifest_read.payload)
+            # A Maven survey's java_version is the CHOICE, not a floor: with
+            # its declared requirements the pre-flight keeps an in-range JDK,
+            # as the Maven tool does. A Gradle manifest carries none (None).
             outcome = JdkPreflight(self.orchestrator).run(
                 requirements.get("java_version"),
                 source=requirements.get("java_version_source") or "unknown",
+                requirements=requirements.get("java_requirements"),
             )
             if outcome.narration:
                 preamble_lines.append(outcome.narration)
