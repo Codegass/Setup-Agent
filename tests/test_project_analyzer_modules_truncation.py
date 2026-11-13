@@ -63,7 +63,8 @@ def test_analyzer_reads_pom_untruncated_and_parses_modules_and_jdk():
     assert config["is_multi_module"] is True
     # The enforcer requireJavaVersion lives past the truncation cap too — it only
     # survives because the whole pom is read (the general win beyond <modules>).
-    assert config.get("java_version") == "17"
+    assert config.get("java_declared") == "17 or newer"
+    assert config.get("java_version") == "25"
 
 
 def test_truncated_read_would_lose_the_modules_block():
@@ -85,4 +86,5 @@ def test_java_version_from_compiler_plugin_config():
     analyzer = ProjectAnalyzerTool(docker_orchestrator=orch)
     config = {}
     analyzer._analyze_maven_configuration("/workspace/p", config)
-    assert config.get("java_version") == "8"
+    assert config["java_requirements"]["compiler_release"] == "8"
+    assert config.get("java_version") == "25"

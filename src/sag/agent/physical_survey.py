@@ -867,6 +867,84 @@ def read_python_metadata(orch, project_path: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_CI_LISTING_GLOBS = (
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    ".github/actions/*/action.yml",
+    ".github/actions/*/action.yaml",
+    ".java-version",
+    ".sdkmanrc",
+    ".tool-versions",
+)
+
+
+def read_ci_java_versions_from_checkout(orch, project_path: str):
+    """The repository's CI JDK facts, read from the checkout in two execs.
+
+    One exec lists the CI and version files with their sizes; one more reads
+    every file within the bounds, untruncated (these texts are parsed here,
+    never shown to the model). Never raises: a failed read names nothing.
+    """
+    from sag.tools.internal.ci_java_versions import (
+        CiJavaVersions,
+        ci_candidate_paths,
+        read_ci_java_versions,
+    )
+
+    try:
+        root = shlex.quote(project_path)
+        listing = orch.execute_command(
+            f"cd {root} 2>/dev/null || exit 0; for f in {' '.join(_CI_LISTING_GLOBS)}; do "
+            '[ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
+            "done; exit 0",
+            truncate_output=False,
+        )
+        entries = []
+        for line in str((listing or {}).get("output") or "").splitlines():
+            size, sep, path = line.partition("\t")
+            if sep and size.strip().isdigit() and path.strip():
+                entries.append((path.strip(), int(size.strip())))
+        paths, skipped = ci_candidate_paths(entries)
+        files: Dict[str, Optional[str]] = {}
+        if paths:
+            marker = "SAG-CI-FILE-" + hashlib.sha256(project_path.encode()).hexdigest()[:16]
+            quoted = " ".join(shlex.quote(path) for path in paths)
+            read = orch.execute_command(
+                f"cd {root} && for f in {quoted}; do printf '\\n{marker} %s\\n' \"$f\"; "
+                'cat -- "$f" 2>/dev/null; done',
+                truncate_output=False,
+            )
+            text = str((read or {}).get("output") or "")
+            for chunk in text.split(f"\n{marker} ")[1:]:
+                path, _sep, body = chunk.partition("\n")
+                files[path.strip()] = body
+            for path in paths:
+                files.setdefault(path, None)
+        result = read_ci_java_versions(files)
+        if skipped:
+            result = CiJavaVersions(
+                majors=result.majors,
+                sources=result.sources,
+                other_majors=result.other_majors,
+                other_sources=result.other_sources,
+                skipped=(*skipped, *result.skipped),
+                files_read=result.files_read,
+                version_file_major=result.version_file_major,
+                version_file=result.version_file,
+            )
+        return result
+    except Exception as exc:  # the survey never fails on the CI read
+        logger.warning(f"CI configuration could not be read for the JDK facts: {exc}")
+        return CiJavaVersions(
+            skipped=(f"CI configuration could not be read ({type(exc).__name__})",)
+        )
+
+
+def _record_ci_java_facts(config: Dict[str, Any], ci) -> None:
+    config["ci_java_versions"] = [str(major) for major in ci.majors]
+    config["ci_java_version_files"] = list(ci.files)
+
+
 def analyze_maven_configuration(orch, project_path: str, config: Dict[str, Any]) -> None:
     """分析Maven配置（pom.xml）- 包括多模块项目和父POM"""
     # First, read the main pom.xml. Read it UNTRUNCATED: the default XML-aware
@@ -916,11 +994,31 @@ def analyze_maven_configuration(orch, project_path: str, config: Dict[str, Any])
                 break
 
     # Keep runtime constraints separate from the compiler's target level.
-    from sag.tools.internal.java_versions import java_requirement_candidate, maven_java_requirements
+    from sag.tools.internal.java_versions import (
+        choose_java_major,
+        describe_declared_java,
+        maven_java_requirements,
+    )
 
     java_requirements = maven_java_requirements(list(zip(all_pom_contents, pom_locations)))
+    ci = read_ci_java_versions_from_checkout(orch, project_path)
+    # The CI facts travel inside the persisted requirements, so every later
+    # caller holding them makes the same choice without reading files again.
+    java_requirements["ci_java_majors"] = [str(major) for major in ci.majors]
+    java_requirements["java_version_file_major"] = (
+        str(ci.version_file_major) if ci.version_file_major is not None else None
+    )
+    choice = choose_java_major(java_requirements)
     config["java_requirements"] = java_requirements
-    config["java_version"] = java_requirement_candidate(java_requirements)
+    config["java_version"] = choice.major
+    config["java_version_basis"] = choice.basis
+    config["java_declared"] = describe_declared_java(java_requirements)
+    config["java_unresolved"] = list(java_requirements.get("unresolved") or [])
+    if ci.version_file:
+        config["java_version_file"] = ci.version_file
+    _record_ci_java_facts(config, ci)
+    # java_version_source keeps meaning "what the build files declare"; the
+    # reason for the choice is java_version_basis.
     config["java_version_source"] = (
         "maven-enforcer"
         if java_requirements["runtime"]
@@ -979,6 +1077,10 @@ def analyze_gradle_configuration(orch, project_path: str, config: Dict[str, Any]
 
         # 提取插件信息
         extract_gradle_plugins(gradle_content, config)
+
+    # The CI's JDKs are recorded as facts for Gradle too; the Gradle
+    # java_version (and its exact-major pre-flight) is not changed by them.
+    _record_ci_java_facts(config, read_ci_java_versions_from_checkout(orch, project_path))
 
 
 def analyze_test_configuration(orch, project_path: str, project_type: str) -> Dict[str, Any]:

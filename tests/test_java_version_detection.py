@@ -95,7 +95,9 @@ def test_analyzer_rejected_property_falls_through_to_compiler_plugin_form():
         "</plugin></plugins></build></project>"
     )
     config = _analyze(pom)
-    assert config.get("java_version") == "8"
+    assert config["java_requirements"]["compiler_release"] == "8"
+    # The JDK to use is the newest LTS the declared level 8 allows, not 8 itself.
+    assert config.get("java_version") == "25"
     assert config.get("java_version_source") == "maven-compiler"
 
 
@@ -121,7 +123,8 @@ def test_analyzer_enforcer_legacy_range_normalizes():
         "</rules></configuration></plugin></plugins></build></project>"
     )
     config = _analyze(pom)
-    assert config.get("java_version") == "8"
+    assert config.get("java_declared") == "8 or newer"
+    assert config.get("java_version") == "25"
     assert config.get("java_version_source") == "maven-enforcer"
     assert config.get("java_version_enforced") is True
 
@@ -133,7 +136,9 @@ def test_analyzer_property_capture_normalizes_legacy_form():
         "</properties></project>"
     )
     config = _analyze(pom)
-    assert config.get("java_version") == "7"
+    assert config["java_requirements"]["compiler_release"] == "7"
+    # JDK 20 removed javac support for level 7, so 17 is the newest LTS that compiles it.
+    assert config.get("java_version") == "17"
 
 
 def test_setup_tool_rejected_property_falls_through_to_compiler_plugin_form():
@@ -148,7 +153,8 @@ def test_setup_tool_rejected_property_falls_through_to_compiler_plugin_form():
         "</plugin></plugins></build></project>"
     )
     tool = ProjectSetupTool(_PomOrch(pom))
-    assert tool._detect_maven_java_version("/workspace/p") == "8"
+    assert tool._detect_maven_java_version("/workspace/p") == "25"
+    assert tool._detected_java_requirements[1]["compiler_release"] == "8"
 
 
 def test_setup_tool_enforcer_legacy_range_normalizes():
@@ -160,7 +166,8 @@ def test_setup_tool_enforcer_legacy_range_normalizes():
         "</rules></configuration></plugin></plugins></build></project>"
     )
     tool = ProjectSetupTool(_PomOrch(pom))
-    assert tool._detect_maven_java_version("/workspace/p") == "8"
+    assert tool._detect_maven_java_version("/workspace/p") == "25"
+    assert tool._detected_java_requirements[1]["runtime"][0]["constraint"] == "[1.8,)"
 
 
 def test_setup_tool_compiler_plugin_indirection_yields_none():

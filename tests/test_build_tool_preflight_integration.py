@@ -979,7 +979,8 @@ def test_maven_tool_mismatch_narrated_in_observation(monkeypatch):
     result = _internal_maven_tool(orch).execute(
         command="compile", working_directory="/workspace/proj"
     )
-    assert "[pre-flight] Required: Java 17" in (result.output or "")
+    # An enforced floor of 17 with no CI facts: the newest LTS in [17,) is 25.
+    assert "[pre-flight] Required: Java 25" in (result.output or "")
 
 
 def test_maven_tool_version_error_triggers_single_retry(monkeypatch):

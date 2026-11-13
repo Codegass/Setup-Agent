@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from sag.agent.survey_brief import render_java_choice
 from sag.project_fact_sheet import is_project_analysis_error_metadata
 from sag.runtime.paths import BUILD_REQUIREMENTS_PATH
 
@@ -344,8 +345,17 @@ def render_project_fact_sheet(metadata: Mapping[str, Any]) -> str:
             "if build evidence exists (wrapper scripts, compiled artifacts), trust that instead.\n"
         )
 
-    if metadata.get("java_version"):
-        output += f"☕ Java Version: {_fact_atom(metadata['java_version'])}\n"
+    if metadata.get("java_version_basis") or metadata.get("java_declared"):
+        # The Maven survey's choice: what to use, why, and the alternatives.
+        output += f"☕ {render_java_choice(metadata)}\n"
+    else:
+        if metadata.get("java_version"):
+            output += f"☕ Java Version: {_fact_atom(metadata['java_version'])}\n"
+        ci = render_java_choice(
+            {key: metadata.get(key) for key in ("ci_java_versions", "ci_java_version_files")}
+        )
+        if ci:
+            output += f"☕ {ci}\n"
 
     dependencies = _scalar_items(metadata.get("dependencies"))
     if dependencies:

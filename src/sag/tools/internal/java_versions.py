@@ -253,6 +253,179 @@ def java_requirement_candidate(
     return str(candidate)
 
 
+# Keys the survey adds to the build files' requirements: what the CI names.
+_CI_REQUIREMENT_KEYS = ("ci_java_majors", "java_version_file_major")
+
+# The long-term-support JDK majors, newest last.
+LTS_JAVA_MAJORS = (8, 11, 17, 21, 25)
+
+# The newest JDK whose javac still accepts a declared -source/-target/--release
+# level. Read from javac's own `Source.MIN` in the OpenJDK sources (the policy
+# of JEP 182: a release keeps a few older levels, then drops the oldest):
+#   - JDK 8 still accepts 1.5 and older (no MIN; JDK1_2..JDK1_8 in
+#     jdk8u langtools Source.java); JDK 9 has MIN = JDK1_6, so 5 and older are gone.
+#   - JDK 11 has MIN = JDK6; JDK 12 has MIN = JDK7, so 6 is gone.
+#   - JDK 19 has MIN = JDK7; JDK 20 has MIN = JDK8, so 7 is gone.
+# A level of 8 or newer is accepted by every JDK today, so it caps nothing.
+_JAVAC_NEWEST_JDK_FOR_LEVEL = ((5, 8), (6, 11), (7, 19))
+
+JAVA_CHOICE_BASIS_TEXT = {
+    "active-jdk": "the active JDK lies inside the declared range",
+    "ci-workflow": "the newest LTS the project's CI builds and tests on",
+    "version-file": "the version the repository's Java version file names",
+    "newest-lts-in-range": "newest LTS in the declared range",
+    "lowest-in-range": "no LTS lies inside the declared range, so the lowest version it allows",
+    "upper-bound": "the highest version the declared range allows",
+}
+
+
+@dataclass(frozen=True)
+class JavaChoice:
+    """The JDK major to use, and why (`basis` is a short machine value)."""
+
+    major: Optional[str]
+    basis: Optional[str]
+
+    @property
+    def reason(self) -> Optional[str]:
+        return JAVA_CHOICE_BASIS_TEXT.get(self.basis) if self.basis else None
+
+
+def _version_text(version: tuple[int, ...]) -> str:
+    parts = list(version)
+    while len(parts) > 1 and parts[-1] == 0:
+        parts.pop()
+    return ".".join(str(part) for part in parts)
+
+
+def describe_declared_java(requirements: Dict[str, Any]) -> str:
+    """The declared Java range in plain words: `8 or newer`, `17 up to 26 (not 26)`."""
+    bound = java_requirements_range(requirements)
+    if bound is None:
+        return "a Java range SAG cannot read"
+    if bound.empty:
+        return "Java bounds that contradict each other"
+    lower, upper = bound.lower, bound.upper
+    if lower is None and upper is None:
+        return "no Java version"
+    if lower is not None and upper is not None:
+        if lower == upper:
+            return f"exactly {_version_text(lower)}"
+        low = _version_text(lower) + ("" if bound.lower_closed else " (not included)")
+        high = _version_text(upper)
+        return f"{low} up to {high}" + ("" if bound.upper_closed else f" (not {high})")
+    if lower is not None:
+        return (
+            f"{_version_text(lower)} or newer"
+            if bound.lower_closed
+            else (f"newer than {_version_text(lower)}")
+        )
+    return (
+        f"{_version_text(upper)} or older"
+        if bound.upper_closed
+        else (f"older than {_version_text(upper)}")
+    )
+
+
+def _range_admits_major(bound: _JavaRange, major: int) -> bool:
+    """True when some version of this major lies inside the range."""
+    if bound.lower is not None and major < bound.lower[0]:
+        return False
+    if bound.upper is not None:
+        floor = (major, 0, 0, 0)
+        if floor > bound.upper or (floor == bound.upper and not bound.upper_closed):
+            return False
+    return True
+
+
+def _majors(values: Any) -> list[int]:
+    majors: list[int] = []
+    for value in values or ():
+        major = java_major(str(value))
+        if major is not None and int(major) > 0 and int(major) not in majors:
+            majors.append(int(major))
+    return sorted(majors)
+
+
+def _newest_lts_else_newest(majors: list[int]) -> Optional[int]:
+    lts = [major for major in majors if major in LTS_JAVA_MAJORS]
+    if lts:
+        return max(lts)
+    return max(majors) if majors else None
+
+
+def _javac_cap(requirements: Dict[str, Any]) -> Optional[int]:
+    if requirements.get("compiler_toolchain"):
+        return None  # The compiler runs on its own JDK; the Maven JVM is not capped.
+    level = java_major(str(requirements.get("compiler_release") or ""))
+    if level is None:
+        return None
+    for highest_level, newest_jdk in _JAVAC_NEWEST_JDK_FOR_LEVEL:
+        if int(level) <= highest_level:
+            return newest_jdk
+    return None
+
+
+def choose_java_major(
+    requirements: Dict[str, Any],
+    *,
+    ci_majors: Optional[Any] = None,
+    version_file_major: Optional[Any] = None,
+    active_version: Optional[str] = None,
+    observed_major: Optional[str] = None,
+) -> JavaChoice:
+    """The JDK to use for a build: the CI's newest LTS, not the lowest allowed.
+
+    In order: an active JDK inside the declared range is kept; else the
+    newest LTS among the majors the project's CI builds and tests on that lie
+    inside the range (the newest of them when none is an LTS; every CI major
+    when the range is unknown or a declaration is unresolved); else the
+    version file's major when the range allows it; else, with a fully known
+    range that has a lower bound, the newest LTS inside it that the declared
+    compiler level still compiles with (the lowest version in the range when
+    no LTS lies inside it); else no choice. `ci_majors` and
+    `version_file_major` default to what the survey stored in `requirements`.
+
+    The repair path does not use this: a floor a build tool printed is met by
+    the smallest step (`java_requirement_candidate`).
+    """
+    if ci_majors is None:
+        ci_majors = requirements.get("ci_java_majors")
+    if version_file_major is None:
+        version_file_major = requirements.get("java_version_file_major")
+    bound = java_requirements_range(requirements, observed_major=observed_major)
+    if bound is not None and bound.empty:
+        return JavaChoice(None, None)
+    active = _java_version_tuple(active_version)
+    if bound is not None and active is not None and bound.contains(active):
+        return JavaChoice(str(active[0]), "active-jdk")
+    unresolved = bool(requirements.get("unresolved"))
+    ci = _majors(ci_majors)
+    if bound is not None and not unresolved:
+        ci = [major for major in ci if _range_admits_major(bound, major)]
+    chosen = _newest_lts_else_newest(ci)
+    if chosen is not None:
+        return JavaChoice(str(chosen), "ci-workflow")
+    version_file = _majors([version_file_major] if version_file_major is not None else [])
+    if version_file and (bound is None or _range_admits_major(bound, version_file[0])):
+        return JavaChoice(str(version_file[0]), "version-file")
+    if bound is None or unresolved:
+        return JavaChoice(None, None)
+    if bound.lower is None:
+        today = java_requirement_candidate(requirements, observed_major=observed_major)
+        return JavaChoice(today, "upper-bound" if today else None)
+    cap = _javac_cap(requirements)
+    lts = [
+        major
+        for major in LTS_JAVA_MAJORS
+        if _range_admits_major(bound, major) and (cap is None or major <= cap)
+    ]
+    if lts:
+        return JavaChoice(str(max(lts)), "newest-lts-in-range")
+    today = java_requirement_candidate(requirements, observed_major=observed_major)
+    return JavaChoice(today, "lowest-in-range" if today else None)
+
+
 def _compiler_args_may_select_java(element: ET.Element) -> bool:
     """Diagnostic switches alone do not declare a Java version or toolchain.
 
@@ -520,14 +693,19 @@ def resolve_maven_java_requirements(
     if content is None or len(content.encode("utf-8")) > 1024 * 1024:
         return requirements
     poms = [(content, path)]
+    # The CI facts ride along in the persisted dict; the POM reproduces the rest.
+    ci_facts = {key: requirements[key] for key in _CI_REQUIREMENT_KEYS if key in requirements}
+    declared = {key: value for key, value in requirements.items() if key not in ci_facts}
     if (
-        maven_java_requirements(poms) != requirements
+        maven_java_requirements(poms) != declared
         or config_fingerprint(orchestrator, root) != fingerprint
     ):
         return requirements
-    return maven_java_requirements(
+    resolved = maven_java_requirements(
         poms,
         runtime_version=runtime_version,
         disabled_profiles=disabled_profiles,
         enabled_profiles=enabled_profiles,
     )
+    resolved.update(ci_facts)
+    return resolved

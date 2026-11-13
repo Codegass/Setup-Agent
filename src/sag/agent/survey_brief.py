@@ -13,6 +13,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, List
 
+from sag.tools.internal.java_versions import JAVA_CHOICE_BASIS_TEXT
+
 SURVEY_LINE_PREFIX = "Survey: "
 MAX_SURVEY_BRIEF_CHARS = 900
 
@@ -103,9 +105,25 @@ def _structure_line(facts: Mapping[str, Any]) -> str:
     return "; ".join(parts)
 
 
-def _java_line(facts: Mapping[str, Any]) -> str:
-    parts = []
-    if _has(facts.get("java_version")):
+def _ci_part(facts: Mapping[str, Any]) -> str:
+    versions = _items(facts.get("ci_java_versions"), first=8, limit=12)
+    if not versions:
+        return ""
+    files = _items(facts.get("ci_java_version_files"), first=3, limit=100)
+    return f"CI builds on {', '.join(versions)}" + (f" in {', '.join(files)}" if files else "")
+
+
+def render_java_choice(facts: Mapping[str, Any]) -> str:
+    """One line: the JDK to use and why, with what the CI and the build files say.
+
+    The Maven survey records a choice basis and the declared range; a fact set
+    without them (Gradle, or an older survey) keeps the build-config number and
+    adds the CI's JDKs when known.
+    """
+    ci = _ci_part(facts)
+    if not (_has(facts.get("java_version_basis")) or _has(facts.get("java_declared"))):
+        if not _has(facts.get("java_version")):
+            return ci
         java = f"java version in build config: {_text(facts['java_version'], 40)}"
         meta = []
         if _has(facts.get("java_version_source")):
@@ -115,7 +133,45 @@ def _java_line(facts: Mapping[str, Any]) -> str:
             meta.append(f"enforced: {'yes' if enforced else 'no'}")
         if meta:
             java += f" ({'; '.join(meta)})"
-        parts.append(java)
+        return java + (f"; {ci}" if ci else "")
+    declared = _text(facts.get("java_declared") or "", 80)
+    if not declared or declared == "no Java version":
+        build = "the build config declares no Java version"
+    else:
+        build = f"build config declares {declared}"
+        if _has(facts.get("java_version_source")):
+            build += f" (source {_text(facts['java_version_source'], 40)})"
+        enforced = facts.get("java_version_enforced")
+        if isinstance(enforced, bool):
+            build += f", enforced: {'yes' if enforced else 'no'}"
+    unresolved = _items(facts.get("java_unresolved"), first=3, limit=80)
+    basis = facts.get("java_version_basis")
+    ci_shown = False
+    parts: List[str] = []
+    if _has(facts.get("java_version")) and _has(basis):
+        head = f"java version to use: {_text(facts['java_version'], 40)}"
+        reason = JAVA_CHOICE_BASIS_TEXT.get(str(basis), _text(basis, 60))
+        if basis == "version-file" and _has(facts.get("java_version_file")):
+            reason = f"the version {_text(facts['java_version_file'], 40)} names"
+        parts.append(reason)
+        if basis == "ci-workflow" and ci:
+            parts.append(ci)
+            ci_shown = True
+    else:
+        head = "java version to use: none chosen"
+    parts.append(build)
+    if unresolved:
+        parts.append(f"unresolved declarations: {', '.join(unresolved)}")
+    if not ci_shown:
+        parts.append(ci or "the CI configuration names no JDK")
+    return f"{head} ({'; '.join(parts)})"
+
+
+def _java_line(facts: Mapping[str, Any]) -> str:
+    parts = []
+    choice = render_java_choice(facts)
+    if choice:
+        parts.append(choice)
     documentation = facts.get("documentation")
     if isinstance(documentation, Mapping) and _has(documentation.get("java_version_requirement")):
         requirement = _text(documentation["java_version_requirement"], 60)

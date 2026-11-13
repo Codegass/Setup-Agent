@@ -8,6 +8,45 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The JDK to use is the one the project's own CI builds and tests on (2026-11-13)
+
+- **The survey reads the repository's CI configuration.** For a Java project
+  it lists `.github/workflows/*.yml|yaml`, the local composite actions
+  `.github/actions/*/action.yml|yaml` and the version files `.java-version`,
+  `.sdkmanrc` and `.tool-versions`, and reads them in one more exec,
+  untruncated (at most 60 CI files, each at most 200,000 bytes). A JDK counts
+  when a job that builds and runs the tests sets it up: setup-java (or
+  oracle-actions/setup-java, graalvm/setup-graalvm) with a literal, a matrix
+  axis, an `env` entry, or a reusable workflow's `java-version` input, in a
+  job whose `run:` step calls Maven or Gradle with a goal that runs the tests
+  and does not switch them off. Code-scanning jobs and jobs that only release,
+  publish or skip tests do not count. Early-access versions, `latest`, and
+  matrix entries marked `experimental: true` name nothing. Jenkinsfile,
+  Travis, Azure and CircleCI are not read.
+- **A Maven project's JDK is the newest LTS among them**, inside the declared
+  range (8, 11, 17, 21, 25 are the LTS majors; the newest CI major when none
+  is an LTS). When the CI names none: the version file's major, else the
+  newest LTS the declared range and compiler level allow (a level of 7
+  compiles up to JDK 19, so 17; 6 up to 11; 5 up to 8), else the lowest
+  version in the range when no LTS lies in it. An active JDK inside the range
+  is still kept. commons-validator (compiler level 8, CI on 8 to 26) now
+  gets JDK 25 instead of 8. The build pre-flight installs the same choice;
+  its "unresolved declarations" gate is unchanged, and the repair after a
+  build tool states a floor still takes the smallest step.
+- **The manifest records why**: `java_version_basis` (`ci-workflow`,
+  `version-file`, `newest-lts-in-range`, `active-jdk`, `lowest-in-range`,
+  `upper-bound`), `ci_java_versions`, `ci_java_version_files`, and
+  `java_requirements.ci_java_majors` / `java_version_file_major`.
+  `java_version_source` still names what the build files declare. Survey
+  facts are v15, so an older manifest is re-surveyed.
+- **The model reads the choice and the alternatives in one line**, in the
+  survey brief and the analyze output, for example `java version to use: 25
+  (the newest LTS the project's CI builds and tests on; CI builds on 8, 11,
+  17, 21, 25, 26 in .github/workflows/maven.yml; build config declares 8 or
+  newer (source maven-compiler), enforced: no)`. With no choice the line says
+  what is declared and invents no number. Gradle keeps its build-config
+  number and its exact-major pre-flight; its line adds the CI's JDKs.
+
 ### `sag project` can adopt a running container (2026-11-12)
 
 - **`SAG_ADOPT_EXISTING_CONTAINER`** (`adopt_existing_container`, default
