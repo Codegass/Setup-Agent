@@ -12,7 +12,8 @@ import re
 
 from sag.tools.internal.project_setup_tool import ProjectSetupTool
 
-MUTATING = re.compile(r"venv|\bpip\b|apt-get|apt install|update-alternatives|sdkman")
+# `.sdkmanrc` is a version file the survey reads, not an sdkman call.
+MUTATING = re.compile(r"venv|\bpip\b|apt-get|apt install|update-alternatives|sdkman(?!rc)")
 
 
 class CloneOrchestrator:
@@ -104,12 +105,16 @@ def test_clone_output_reports_checkout_facts_without_prescribing_next_actions():
 
 def test_maven_clone_output_reports_jdk_fact_without_prescribing_provisioning():
     orchestrator = CloneOrchestrator(marker="pom.xml")
-    result = _clone(orchestrator)
+    tool = ProjectSetupTool(orchestrator)
+    result = tool.execute(action="clone", repository_url="https://github.com/example/proj.git")
 
     # Java version detection is READ-ONLY and stays as an observed constraint;
     # clone neither installs a JDK nor selects the model's next action.
-    assert result.metadata["java_version_required"] == "17"
-    assert "Java Version Required: 17" in result.output
+    # Release 17 and no CI configuration: the newest LTS in [17,) is 25.
+    assert result.metadata["java_version_required"] == "25"
+    assert "Java Version Required: 25" in result.output
+    # The declared release 17 is what was read; 25 is the choice it allows.
+    assert tool._detected_java_requirements[1]["compiler_release"] == "17"
     assert "project(action=" not in result.output
     assert "build(action=" not in result.output
     assert "Installing dependencies automatically" not in result.output

@@ -8,6 +8,160 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The JDK to use is the one the project's own CI builds and tests on (2026-11-13)
+
+- **The survey reads the repository's CI configuration.** For a Java project
+  it lists `.github/workflows/*.yml|yaml`, the local composite actions
+  `.github/actions/*/action.yml|yaml` and the version files `.java-version`,
+  `.sdkmanrc` and `.tool-versions`, and reads them in one more exec,
+  untruncated (at most 60 CI files, each at most 200,000 bytes). A JDK counts
+  when a job that builds and runs the tests sets it up: setup-java (or
+  oracle-actions/setup-java, graalvm/setup-graalvm) with a literal, a matrix
+  axis, an `env` entry, or a reusable workflow's `java-version` input, in a
+  job whose `run:` step calls Maven or Gradle with a goal that runs the tests
+  and does not switch them off. Code-scanning jobs and jobs that only release,
+  publish or skip tests do not count. Early-access versions, `latest`, and
+  matrix entries marked `experimental: true` name nothing. Jenkinsfile,
+  Travis, Azure and CircleCI are not read.
+- **A Maven project's JDK is the newest LTS among them**, inside the declared
+  range (8, 11, 17, 21, 25 are the LTS majors; the newest CI major when none
+  is an LTS). When the CI names none: the version file's major, else the
+  newest LTS the declared range and compiler level allow (a level of 7
+  compiles up to JDK 19, so 17; 6 up to 11; 5 up to 8), else the lowest
+  version in the range when no LTS lies in it. An active JDK inside the range
+  is still kept. commons-validator (compiler level 8, CI on 8 to 26) now
+  gets JDK 25 instead of 8. The build pre-flight installs the same choice;
+  its "unresolved declarations" gate is unchanged, and the repair after a
+  build tool states a floor still takes the smallest step.
+- **The manifest records why**: `java_version_basis` (`ci-workflow`,
+  `version-file`, `newest-lts-in-range`, `active-jdk`, `lowest-in-range`,
+  `upper-bound`), `ci_java_versions`, `ci_java_version_files`, and
+  `java_requirements.ci_java_majors` / `java_version_file_major`.
+  `java_version_source` still names what the build files declare. Survey
+  facts are v15, so an older manifest is re-surveyed.
+- **The model reads the choice and the alternatives in one line**, in the
+  survey brief and the analyze output, for example `java version to use: 25
+  (the newest LTS the project's CI builds and tests on; CI builds on 8, 11,
+  17, 21, 25, 26 in .github/workflows/maven.yml; build config declares 8 or
+  newer (source maven-compiler), enforced: no)`. With no choice the line says
+  what is declared and invents no number. Gradle keeps its build-config
+  number and its exact-major pre-flight; its line adds the CI's JDKs.
+- **Review fixes to the CI read.** The first CI file is no longer lost when
+  the container orchestrator strips its output (the parse needed a leading
+  newline the real orchestrator removes; gson, compile-testing, jimfs and six
+  others named no CI JDK in a real run). The CI files are read at the git top
+  level, so a project in a repository subdirectory still sees `.github`. A
+  version or help check (`mvn -v`, `./gradlew --help`) is not a build; builds
+  behind `then`, `do`, `( ... )`, `xvfb-run -a`, `timeout`, `sudo` or
+  `bash -c '...'` are; `-Dmaven.test.skip.exec`, a `-DskipTests` in
+  `MAVEN_ARGS` / `MAVEN_OPTS` and `--exclude-task=test` switch the tests off.
+  YAML alias bombs are bounded: a non-scalar value is never walked or printed,
+  at most 20,000 steps are evaluated per read and 2,000,000 bytes of CI files
+  are read in all. The CI and version files are part of the survey's config
+  fingerprint, so editing a workflow re-surveys. A project in a repository
+  subdirectory still has its own `.java-version`, `.sdkmanrc` or
+  `.tool-versions` read, before the repository root's, and in the fingerprint.
+- **Review fixes to the choice.** A major the range's upper bound cuts into
+  (`[17,21.0.3)`, `[17,21]`) is no candidate, since its current patch would
+  fail the range: such a range now gets 17. The clone setup routes a choice
+  made from the CI or a version file through the pre-flight instead of
+  `apt-get install openjdk-<major>-jdk`, and the Gradle tool passes the
+  manifest's `java_requirements` to the pre-flight, so a Maven survey's
+  chosen `java_version` is no longer read there as a floor.
+
+### `sag project` can adopt a running container (2026-11-12)
+
+- **`SAG_ADOPT_EXISTING_CONTAINER`** (`adopt_existing_container`, default
+  off). On, `sag project` works inside the container already named for the
+  project instead of answering "already exists". It must be running; a
+  stopped or missing container, one whose inspect fails, and one built from
+  another image than `SAG_DOCKER_BASE_IMAGE` (when that names an image id)
+  exit 1 with what was found. SAG creates, pulls, starts, stops and removes
+  nothing, and does not replace the container if it disappears mid-run. Its
+  Docker calls are ping/version, inspect of that container, exec
+  create/start/inspect in it and archive reads from it; `--record` copies
+  the run's files out through the archive call instead of `docker cp`. The
+  CPU monitor's statistics call and every image inspect are skipped. A
+  container whose image was removed after it was made is still adopted: its
+  recorded image id goes into the run pin (telling the two apart needs an
+  image inspect). The image, memory and CPU settings are not applied to an
+  adopted container; it runs as it was made.
+- **What creation set up is checked, not redone.** One exec checks the
+  commands SAG's steps and advice use (git, grep, rg, curl, tar, python3,
+  setsid, ps, pkill, sha256sum, timeout, base64), the executables its execs
+  name, the workspace, and with `SAG_PROJECT_USER` the account, its home,
+  `setpriv` and root's git access to a checkout that account owns. Anything
+  missing stops the run before the model starts and is named on the console.
+  Every exec carries `DEBIAN_FRONTEND=noninteractive` and `TERM`, which
+  creation puts in the container's own environment.
+- **The framework's checkout is used as it is.** In an adopted container,
+  cloning into a directory that already holds the repository answers with
+  the commit it is at and whether that is the requested ref, read locally;
+  nothing is fetched, reset, cleaned or checked out, and the pinned-task
+  provision reads it as done. The run pin keeps the first commit recorded, so
+  a later repeated clone cannot move it. Without adoption the answer is the
+  one it was.
+
+### The executor's tool calls can reason (2026-11-12)
+
+- **`SAG_ACTION_TOOL_REASONING_EFFORT`** (`action_tool_reasoning_effort`:
+  none, low, medium or high; default unset). Set, every executor call that
+  carries tools on a GPT-5 action model sends that reasoning effort with
+  `drop_params`, and no longer sends temperature or max tokens (a 2000-token
+  cap would be spent by the reasoning itself). The provider refuses function
+  tools with a reasoning effort on chat completions for GPT-5.4 and later, so
+  for low, medium and high on GPT-5.4 and later (openai or azure provider)
+  litellm sends these calls to its Responses API and returns the reply in the
+  usual shape: the tool calls, finish reason, and prompt, completion, cached
+  and reasoning tokens read as before. `none` stays on chat completions with
+  reasoning off, and earlier GPT-5 names (gpt-5, gpt-5.1, gpt-5.2) stay on
+  chat completions with the effort in the request. Calls without tools still
+  send `SAG_GPT5_REASONING_EFFORT`; a model that is not GPT-5 is unaffected.
+  Unset, every request is byte-for-byte what it was. The run pin's recorded
+  config shows the value. The repo-only benchmark runs every agent's model
+  calls at medium effort.
+- An effort litellm would silently drop for the action model (`none` on
+  gpt-5 or gpt-5-mini, any value on gpt-5-chat-latest) stops the run at
+  setup with an error naming the setting and the model.
+- On these calls each tool is sent with `"strict": false`, because the
+  Responses API documents strict as on by default and SAG's tools have
+  optional parameters.
+- A Responses reply that holds no message and no tool call (only reasoning)
+  is an empty turn, as on chat completions, not a provider error that is
+  retried and then aborts the run. Its tokens are not read back: the
+  request ledger records it as returned with usage missing
+  (`bridged_reply_without_items`), and the token tracker records nothing,
+  so SAG's own totals miss that reply (litellm's logging callbacks do see
+  its usage; reading it from there is not built).
+- Through the bridge, a reply's model (`returned_model` in the request
+  ledger, `model_used` on each step) is the requested name, not the
+  snapshot that served it; litellm does not pass that on.
+- The setting covers the executor's calls only. The advisor keeps
+  `SAG_ADVISOR_REASONING_EFFORT` and `SAG_ADVISOR_MAX_TOKENS`; with
+  `SAG_ADVISOR_CONTEXT_SELECTION=on-demand` its tool-carrying calls reach
+  the action model with that cap, which reasoning counts against, so raise
+  `SAG_ADVISOR_MAX_TOKENS` when giving the advisor an effort there.
+
+### Web search can be turned off for a run (2026-11-12)
+
+- **`SAG_WEB_SEARCH_ENABLED`** (`web_search_enabled`, default on). Off, the
+  search tool is built without its web backend: the `web:` (DuckDuckGo) and
+  `url:` (page reader) targets, and the legacy `web_search` name, are refused
+  with "Web access is turned off for this run" and no request is made, and the
+  tool description, parameter help, suggestions, system prompt and
+  unknown-tool hints no longer mention the web. Clone fetches only this run's
+  repository, matched by host and path, or by its exact text for a local path
+  or `file://` URL (any other URL is refused, `CLONE_NOT_RUN_REPOSITORY`). On, every
+  one of those texts is byte-for-byte what it was and clone takes any URL as
+  before. The run pin's recorded config shows the value. The repo-only
+  benchmark runs every agent without a web tool; SAG's own fixed downloads
+  (JDK, GraalVM, Maven, the uv installer, apt) and the shell inside the
+  container are unchanged.
+- **Yes/no settings read strictly.** `SAG_WEB_SEARCH_ENABLED` and
+  `SAG_ADOPT_EXISTING_CONTAINER` take true/1/yes/on or false/0/no/off in any
+  case; any other value stops SAG with an error naming the variable, so a
+  typo can neither turn the web off nor leave adoption off unnoticed.
+
 ### The verdict says what happened, in measured terms (2026-10-22)
 
 - **The word follows the pinned command.** A grounded coding of every

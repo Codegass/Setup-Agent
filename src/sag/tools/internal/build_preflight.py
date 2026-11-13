@@ -38,6 +38,8 @@ from sag.runtime.container_io import ContainerFileReadError, read_container_text
 from sag.runtime.paths import BUILD_REQUIREMENTS_PATH
 from sag.runtime.project_user import project_user_kwargs
 from sag.tools.internal.java_versions import (
+    JAVA_CHOICE_BASIS_TEXT,
+    choose_java_major,
     java_constraint_matches,
     java_major,
     java_requirement_candidate,
@@ -156,6 +158,10 @@ _OPTIONAL_KEYS = (
             "domain_facts",
             "module_structure",
             "java_requirements",
+            # The JDK choice's reason and the CI's own JDKs (survey v15).
+            "java_version_basis",
+            "ci_java_versions",
+            "ci_java_version_files",
         }
     )
     | _PYTHON_KEYS
@@ -939,13 +945,37 @@ def validate_build_requirements_v1(
         choices=frozenset({"maven-compiler", "maven-enforcer"}),
     )
     _boolean(body["java_version_enforced"], "java_version_enforced")
+    if "java_version_basis" in body:
+        _text(
+            body["java_version_basis"],
+            "java_version_basis",
+            nullable=True,
+            choices=frozenset(JAVA_CHOICE_BASIS_TEXT),
+        )
+    for key in ("ci_java_versions", "ci_java_version_files"):
+        if key in body:
+            _string_list(body[key], key, item_max_bytes=1024)
     if "java_requirements" in body:
         java = _exact_keys(
             body["java_requirements"],
             required={"runtime", "compiler_release", "compiler_source", "compiler_toolchain"},
-            optional={"unresolved"},
+            optional={"unresolved", "ci_java_majors", "java_version_file_major"},
             field="java_requirements",
         )
+        if "ci_java_majors" in java:
+            _string_list(
+                java["ci_java_majors"],
+                "java_requirements.ci_java_majors",
+                pattern=re.compile(r"[1-9]\d{0,2}"),
+                item_max_bytes=8,
+            )
+        if "java_version_file_major" in java:
+            _text(
+                java["java_version_file_major"],
+                "java_requirements.java_version_file_major",
+                nullable=True,
+                pattern=re.compile(r"[1-9]\d{0,2}"),
+            )
         for index, raw in enumerate(
             _sequence(java["runtime"], "java_requirements.runtime", cap=64)
         ):
@@ -1436,11 +1466,22 @@ class JdkPreflight:
                 narration="[pre-flight] java_constraint_conflict: declared Maven JVM bounds and compiler "
                 "release have no common runtime; no automatic JDK change",
             )
-        candidate = java_requirement_candidate(
-            requirements,
-            active_version=active_runtime.get("version"),
-            observed_major=observed_major,
-        )
+        if observed:
+            # The static choice: the newest LTS the project's CI builds and
+            # tests on, else the newest LTS the declared range allows.
+            candidate = choose_java_major(
+                requirements,
+                active_version=active_runtime.get("version"),
+                observed_major=observed_major,
+            ).major
+        else:
+            # The repair path: a floor the build tool printed is met by the
+            # smallest step that satisfies it.
+            candidate = java_requirement_candidate(
+                requirements,
+                active_version=active_runtime.get("version"),
+                observed_major=observed_major,
+            )
         if candidate is None:
             outcome = PreflightOutcome(
                 False,

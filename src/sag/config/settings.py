@@ -26,6 +26,34 @@ DEFAULT_BUILD_COVERAGE_THRESHOLD = 1.0
 # rate is named by the band table — never by a configured cut-off.
 
 
+_ENV_YES = ("true", "1", "yes", "on")
+_ENV_NO = ("false", "0", "no", "off")
+
+
+def _env_flag(name: str, *, default: bool) -> bool:
+    """A yes/no setting from the environment.
+
+    true/1/yes/on or false/0/no/off, in any case; unset or empty keeps the
+    default. Any other word is an error naming the variable: a typo must not
+    quietly turn web search off or leave adoption off.
+    """
+
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    word = value.strip().lower()
+    if word in _ENV_YES:
+        return True
+    if word in _ENV_NO:
+        return False
+    raise ValueError(
+        f"{name}={value.strip()!r} is not a yes/no value; use one of "
+        + "/".join(_ENV_YES)
+        + " or "
+        + "/".join(_ENV_NO)
+    )
+
+
 class Config(BaseModel):
     """Main configuration class."""
 
@@ -77,6 +105,14 @@ class Config(BaseModel):
     # Opt-in account for the project's own commands (build, test, install and
     # the bash tool). None keeps every command as root, exactly as before.
     project_user: Optional[str] = Field(default=None, pattern=r"^[a-z_][a-z0-9_-]{0,31}$")
+    # The `web:` and `url:` targets of the search tool (DuckDuckGo search and
+    # a page reader). False removes them from the model's tools and prompt for
+    # the whole run: the repo-only benchmark gives no agent a web tool.
+    web_search_enabled: bool = True
+    # `sag project` works inside the container already named for the project
+    # (it must be running) instead of creating one, and never starts, stops,
+    # recreates or removes it. False keeps today's "already exists" answer.
+    adopt_existing_container: bool = False
 
     # Agent configuration
     max_iterations: int = Field(default=50)
@@ -119,6 +155,13 @@ class Config(BaseModel):
     # None preserves the provider default used by existing advisor runs.
     advisor_reasoning_effort: Optional[Literal["none", "low", "medium", "high", "xhigh", "max"]] = (
         Field(default=None)
+    )
+    # Reasoning effort for the executor's tool-carrying calls on a GPT-5 action
+    # model. None keeps today's request (temperature and max_tokens, no effort).
+    # Set, those calls send this effort instead of temperature and max_tokens,
+    # which litellm takes to the provider's Responses API for GPT-5.4 and later.
+    action_tool_reasoning_effort: Optional[Literal["none", "low", "medium", "high"]] = Field(
+        default=None
     )
     # Hard output cap on one consult. Advice is strategy, not a transcript.
     advisor_max_tokens: int = Field(default=2048)
@@ -211,6 +254,8 @@ class Config(BaseModel):
                 else None
             ),
             project_user=os.getenv("SAG_PROJECT_USER") or None,
+            web_search_enabled=_env_flag("SAG_WEB_SEARCH_ENABLED", default=True),
+            adopt_existing_container=_env_flag("SAG_ADOPT_EXISTING_CONTAINER", default=False),
             max_iterations=int(os.getenv("SAG_MAX_ITERATIONS", "50")),
             code_mode=os.getenv("SAG_CODE_MODE", "false").lower() == "true",
             max_logical_tool_calls=int(os.getenv("SAG_MAX_LOGICAL_TOOL_CALLS", "150")),
@@ -227,6 +272,7 @@ class Config(BaseModel):
             advisor_mode=os.getenv("SAG_ADVISOR_MODE", "same-model"),
             advisor_actor_access=os.getenv("SAG_ADVISOR_ACTOR_ACCESS", "true").lower() == "true",
             advisor_reasoning_effort=os.getenv("SAG_ADVISOR_REASONING_EFFORT") or None,
+            action_tool_reasoning_effort=os.getenv("SAG_ACTION_TOOL_REASONING_EFFORT") or None,
             advisor_max_tokens=int(os.getenv("SAG_ADVISOR_MAX_TOKENS", "2048")),
             advisor_context_window=os.getenv("SAG_ADVISOR_CONTEXT_WINDOW", "65536") or None,
             advisor_context_compression=os.getenv("SAG_ADVISOR_CONTEXT_COMPRESSION", "extractive"),

@@ -1,0 +1,61 @@
+# Fixture copied from github.com/microsoft/gctoolkit at commit 765a084b5f946bd5830395d0c19d0c4072ab9bdf, file .github/workflows/release_to_github.yml
+name: Release to GitHub
+
+on:
+  workflow_dispatch:
+
+jobs:
+  release:
+    permissions:
+      contents: write
+    
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout project
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Cache Maven
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository
+          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
+          restore-keys: ${{ runner.os }}-m2
+
+      - name: Setup Java JDK
+        uses: actions/setup-java@dd06d9cba3e5552c54d9f8ea23572deb30010f7c # v6.0.0
+        with:
+          java-version: '11'
+          distribution: 'microsoft'
+
+      - name: Version
+        id: version
+        run: |
+          release_tag=$( ./mvnw help:evaluate -Dexpression=project.version -q -DforceStdout )
+          release_tag=${release_tag%-*}
+          echo "release_tag=gctoolkit-${release_tag}" >> "$GITHUB_ENV"
+
+          previous_tag=$( git tag --sort=-taggerdate --list 'gctoolkit-*' | head -n1 )          
+          echo "previous_tag=${previous_tag}" >> "$GITHUB_ENV"
+
+      - name: Release Prepare
+        run: |
+          ./mvnw -B -Prelease release:clean release:prepare \
+            -Drepository.url=https://${{ github.actor }}:${{ secrets.RELEASE_TOKEN }}@github.com/${{ github.repository }}.git
+        env:
+          GIT_AUTHOR_NAME: 'Git'
+          GIT_AUTHOR_EMAIL: 'noreply@github.com'
+          GIT_COMMITTER_NAME: 'Git'
+          GIT_COMMITTER_EMAIL: 'noreply@github.com'
+
+      - name: Release to GitHub
+        run: |
+          git checkout "$release_tag"
+          ./mvnw -B -pl :gctoolkit -Pjreleaser jreleaser:release \
+            -Djreleaser.previous.tag.name="$previous_tag" \
+            -Djreleaser.tag.name="$release_tag"
+        env:
+          JRELEASER_GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN }}

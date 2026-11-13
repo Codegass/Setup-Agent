@@ -979,7 +979,21 @@ def test_maven_tool_mismatch_narrated_in_observation(monkeypatch):
     result = _internal_maven_tool(orch).execute(
         command="compile", working_directory="/workspace/proj"
     )
-    assert "[pre-flight] Required: Java 17" in (result.output or "")
+    # An enforced floor of 17 with no CI facts: the newest LTS in [17,) is 25.
+    assert "[pre-flight] Required: Java 25" in (result.output or "")
+    assert "(source: maven-enforcer)" in (result.output or "")
+
+
+def test_maven_tool_keeps_an_active_jdk_at_the_enforced_floor():
+    # The same manifest with JDK 17 active: 17 is inside the enforced [17,),
+    # so the floor read is 17 and nothing is installed.
+    orch = MavenScriptedOrch(
+        java="17", manifest={"java_version": "17", "java_version_source": "maven-enforcer"}
+    )
+    result = _internal_maven_tool(orch).execute(
+        command="compile", working_directory="/workspace/proj"
+    )
+    assert "[pre-flight] Required" not in (result.output or "")
 
 
 def test_maven_tool_version_error_triggers_single_retry(monkeypatch):
@@ -1047,6 +1061,27 @@ def test_maven_tool_unscoped_invocation_never_retargets_or_warns():
     result = _internal_maven_tool(orch).execute(command="test")  # default "/workspace"
     assert "defaulting to the recommended reactor root" not in (result.output or "")
     assert not any("/workspace/proj/pom.xml" in command for command in orch.commands)
+
+
+def test_gradle_tool_keeps_an_in_range_jdk_when_the_manifest_holds_the_choice(monkeypatch):
+    # The Maven survey stores the CHOICE (25) in java_version and the declared
+    # range ([17,)) in java_requirements. A direct Gradle run reads the same
+    # manifest: the active JDK 21 lies inside the range and is kept, as the
+    # Maven tool keeps it; java_version is not read as a floor of 25.
+    _patch_provision(monkeypatch)
+    orch = GradleScriptedOrch(
+        java="21",
+        manifest={
+            "java_version": "25",
+            "java_version_source": "maven-enforcer",
+            "java_requirements": _structured_java(runtime="[17,)", release=None),
+        },
+    )
+    result = _internal_gradle_tool(orch).execute(
+        command="build", working_directory="/workspace/proj"
+    )
+    assert "[pre-flight] Required: Java 25" not in (result.output or "")
+    assert orch.java == "21"
 
 
 def test_gradle_tool_unscoped_invocation_never_retargets_from_project_name():

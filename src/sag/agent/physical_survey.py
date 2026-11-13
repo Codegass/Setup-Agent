@@ -867,6 +867,118 @@ def read_python_metadata(orch, project_path: str) -> Optional[Dict[str, Any]]:
     }
 
 
+_CI_LISTING_GLOBS = (
+    ".github/workflows/*.yml",
+    ".github/workflows/*.yaml",
+    ".github/actions/*/action.yml",
+    ".github/actions/*/action.yaml",
+    ".java-version",
+    ".sdkmanrc",
+    ".tool-versions",
+)
+
+# The repository root the CI files live under: the git top level of the
+# surveyed path (a project below the repository root still has the
+# repository's .github), else the path itself.
+_CI_ROOT_SHELL = (
+    "top=$(git -c safe.directory='*' rev-parse --show-toplevel 2>/dev/null) "
+    '&& [ -n "$top" ] && cd "$top"'
+)
+_CI_ROOT_LINE = "SAG-CI-ROOT"
+
+# A project below the repository root keeps its own version files: list them
+# at their path relative to the root (``java/.java-version``), so the reader
+# can take them before the root's. Needs ``proj`` (the project's physical
+# path, taken before the cd to the root) and runs in the root.
+_PROJECT_VERSION_FILES_SHELL = (
+    'top_p=$(pwd -P); rel=""; '
+    'case "$proj/" in "$top_p"/*/) rel="${proj#"$top_p"/}/" ;; esac; '
+    'if [ -n "$rel" ]; then for n in .java-version .sdkmanrc .tool-versions; do '
+    'f="$rel$n"; [ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
+    "done; fi; "
+)
+
+
+def read_ci_java_versions_from_checkout(orch, project_path: str):
+    """The repository's CI JDK facts, read from the checkout in two execs.
+
+    One exec finds the repository root (the git top level of ``project_path``,
+    else ``project_path``) and lists the CI and version files there with their
+    sizes, plus the project's own version files when the project lies below
+    the root (read before the root's); one more reads every file within the bounds, untruncated (these
+    texts are parsed here, never shown to the model). The parse does not rely
+    on leading or trailing whitespace, which the container orchestrator
+    strips. Never raises: a failed read names nothing.
+    """
+    from sag.tools.internal.ci_java_versions import (
+        CiJavaVersions,
+        ci_candidate_paths,
+        read_ci_java_versions,
+    )
+
+    try:
+        root = shlex.quote(project_path)
+        listing = orch.execute_command(
+            f"cd {root} 2>/dev/null || exit 0; proj=$(pwd -P); {_CI_ROOT_SHELL}; "
+            f"printf '{_CI_ROOT_LINE}\\t%s\\n' \"$(pwd)\"; "
+            f"{_PROJECT_VERSION_FILES_SHELL}"
+            f"for f in {' '.join(_CI_LISTING_GLOBS)}; do "
+            '[ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
+            "done; exit 0",
+            truncate_output=False,
+        )
+        entries = []
+        ci_root = project_path
+        for line in str((listing or {}).get("output") or "").splitlines():
+            size, sep, path = line.partition("\t")
+            if sep and size.strip() == _CI_ROOT_LINE and path.strip():
+                ci_root = path.strip()
+            elif sep and size.strip().isdigit() and path.strip():
+                entries.append((path.strip(), int(size.strip())))
+        root = shlex.quote(ci_root)
+        paths, skipped = ci_candidate_paths(entries)
+        files: Dict[str, Optional[str]] = {}
+        if paths:
+            marker = "SAG-CI-FILE-" + hashlib.sha256(project_path.encode()).hexdigest()[:16]
+            quoted = " ".join(shlex.quote(path) for path in paths)
+            read = orch.execute_command(
+                f"cd {root} && for f in {quoted}; do printf '\\n{marker} %s\\n' \"$f\"; "
+                'cat -- "$f" 2>/dev/null; done',
+                truncate_output=False,
+            )
+            text = str((read or {}).get("output") or "")
+            # Each file opens with a marker line; the first one may have lost
+            # its leading newline to the orchestrator's strip.
+            for chunk in re.split(rf"(?:^|\n){re.escape(marker)} ", text)[1:]:
+                path, _sep, body = chunk.partition("\n")
+                files[path.strip()] = body
+            for path in paths:
+                files.setdefault(path, None)
+        result = read_ci_java_versions(files)
+        if skipped:
+            result = CiJavaVersions(
+                majors=result.majors,
+                sources=result.sources,
+                other_majors=result.other_majors,
+                other_sources=result.other_sources,
+                skipped=(*skipped, *result.skipped),
+                files_read=result.files_read,
+                version_file_major=result.version_file_major,
+                version_file=result.version_file,
+            )
+        return result
+    except Exception as exc:  # the survey never fails on the CI read
+        logger.warning(f"CI configuration could not be read for the JDK facts: {exc}")
+        return CiJavaVersions(
+            skipped=(f"CI configuration could not be read ({type(exc).__name__})",)
+        )
+
+
+def _record_ci_java_facts(config: Dict[str, Any], ci) -> None:
+    config["ci_java_versions"] = [str(major) for major in ci.majors]
+    config["ci_java_version_files"] = list(ci.files)
+
+
 def analyze_maven_configuration(orch, project_path: str, config: Dict[str, Any]) -> None:
     """分析Maven配置（pom.xml）- 包括多模块项目和父POM"""
     # First, read the main pom.xml. Read it UNTRUNCATED: the default XML-aware
@@ -916,11 +1028,31 @@ def analyze_maven_configuration(orch, project_path: str, config: Dict[str, Any])
                 break
 
     # Keep runtime constraints separate from the compiler's target level.
-    from sag.tools.internal.java_versions import java_requirement_candidate, maven_java_requirements
+    from sag.tools.internal.java_versions import (
+        choose_java_major,
+        describe_declared_java,
+        maven_java_requirements,
+    )
 
     java_requirements = maven_java_requirements(list(zip(all_pom_contents, pom_locations)))
+    ci = read_ci_java_versions_from_checkout(orch, project_path)
+    # The CI facts travel inside the persisted requirements, so every later
+    # caller holding them makes the same choice without reading files again.
+    java_requirements["ci_java_majors"] = [str(major) for major in ci.majors]
+    java_requirements["java_version_file_major"] = (
+        str(ci.version_file_major) if ci.version_file_major is not None else None
+    )
+    choice = choose_java_major(java_requirements)
     config["java_requirements"] = java_requirements
-    config["java_version"] = java_requirement_candidate(java_requirements)
+    config["java_version"] = choice.major
+    config["java_version_basis"] = choice.basis
+    config["java_declared"] = describe_declared_java(java_requirements)
+    config["java_unresolved"] = list(java_requirements.get("unresolved") or [])
+    if ci.version_file:
+        config["java_version_file"] = ci.version_file
+    _record_ci_java_facts(config, ci)
+    # java_version_source keeps meaning "what the build files declare"; the
+    # reason for the choice is java_version_basis.
     config["java_version_source"] = (
         "maven-enforcer"
         if java_requirements["runtime"]
@@ -979,6 +1111,10 @@ def analyze_gradle_configuration(orch, project_path: str, config: Dict[str, Any]
 
         # 提取插件信息
         extract_gradle_plugins(gradle_content, config)
+
+    # The CI's JDKs are recorded as facts for Gradle too; the Gradle
+    # java_version (and its exact-major pre-flight) is not changed by them.
+    _record_ci_java_facts(config, read_ci_java_versions_from_checkout(orch, project_path))
 
 
 def analyze_test_configuration(orch, project_path: str, project_type: str) -> Dict[str, Any]:
@@ -2459,6 +2595,11 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
       ``{root}/../{parent_artifact}/pom.xml`` for parent-POM properties);
     * test sources (java/groovy/scala/kotlin under src/test — the
       annotation counts on the trunk derive from their content);
+    * the repository's CI files and Java version files (``.github`` workflows
+      and local actions, ``.java-version``, ``.sdkmanrc``, ``.tool-versions``)
+      at the git top level of the root, else the root, and the root's own
+      version files when it lies below the top level — the JDK choice and
+      the CI JDK facts derive from them;
     * the module-layout dir LISTING as text (source/test scans key off dir
       existence: a new src/main/java changes island facts with no file
       content change);
@@ -2495,7 +2636,13 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
         f"{{ find . \\( {prunes} \\) -prune -o -type f \\( {names} \\) -print ; "
         f"find . -maxdepth 2 -type f -name 'README*' -print ; "
         f"find .. -maxdepth 2 -type f -name pom.xml -print ; "
-        f"find . \\( {prunes} \\) -prune -o -type f \\( {test_dirs} \\) -print ; }} "
+        f"find . \\( {prunes} \\) -prune -o -type f \\( {test_dirs} \\) -print ; "
+        f"for f in .java-version .sdkmanrc .tool-versions; do "
+        f"[ -f \"$f\" ] && echo \"$(pwd)/$f\"; done ; "
+        f"( {_CI_ROOT_SHELL}; find \"$(pwd)/.github\" -maxdepth 3 -type f "
+        f"\\( -name '*.yml' -o -name '*.yaml' \\) -print ; "
+        f"for f in .java-version .sdkmanrc .tool-versions; do "
+        f"[ -f \"$f\" ] && echo \"$(pwd)/$f\"; done ) ; }} "
         f"| sort -u | xargs -r cksum ; "
         f"find . \\( {prunes} \\) -prune -o -type d \\( {module_dirs} \\) -print | sort ; "
         f"find . \\( {prunes} \\) -prune -o -type f "

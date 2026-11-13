@@ -348,10 +348,11 @@ def test_mismatch_provisions_and_narrates(monkeypatch):
     from test_java_provision_activation_domain import FakeJdkContainer
 
     orch = FakeJdkContainer(installed=("11",), linked_major="11")
-    outcome = JdkPreflight(orch).run("17", source="maven-enforcer")
+    # The newest LTS inside the enforced range [17,22) is 21.
+    outcome = JdkPreflight(orch).run("[17,22)", source="maven-enforcer")
     assert outcome.provisioned is True
     assert outcome.mismatch is False
-    assert "[pre-flight] Required: Java 17" in outcome.narration
+    assert "[pre-flight] Required: Java 21" in outcome.narration
     assert "Active: Java 11" in outcome.narration
 
 

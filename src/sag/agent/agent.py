@@ -377,7 +377,12 @@ class SetupAgent:
     def _resolve_container_image_digest(self) -> str | None:
         try:
             container = self.orchestrator.client.containers.get(self.orchestrator.container_name)
-            digest = str(container.image.id).strip().lower()
+            if getattr(self.orchestrator, "adopted", False):
+                # The id the container records: an adopted container's image
+                # is not inspected.
+                digest = str(container.attrs.get("Image") or "").strip().lower()
+            else:
+                digest = str(container.image.id).strip().lower()
             if re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
                 return digest
         except Exception as exc:
@@ -563,6 +568,19 @@ class SetupAgent:
     def _record_target_repo_sha(self, target_repo_sha: str) -> None:
         # Rewrite the pin with the observed SHA (the startup write left it
         # None); the collector's current-run validation requires the real SHA.
+        if getattr(self.orchestrator, "adopted", False) and getattr(
+            self, "_observed_target_repo_sha", None
+        ):
+            # In a container this run was given, the first clone answer is
+            # the framework's checkout; a later clone of the same directory
+            # reports wherever the model has since moved HEAD, which is not
+            # the commit the run was set to work on.
+            if target_repo_sha != self._observed_target_repo_sha:
+                self.agent_logger.warning(
+                    f"Run pin keeps target commit {self._observed_target_repo_sha}; "
+                    f"a later clone answer reported {target_repo_sha}"
+                )
+            return
         self._observed_target_repo_sha = target_repo_sha
         self._write_run_pin(target_repo_sha=target_repo_sha)
         from sag.agent.worktree_evidence import record_worktree_boundary
@@ -659,7 +677,14 @@ class SetupAgent:
         maven_tool = MavenTool(self.orchestrator, command_tracker=self.command_tracker)
         gradle_tool = GradleTool(self.orchestrator)
         python_tool = PythonTool(self.orchestrator, command_tracker=self.command_tracker)
-        setup_tool = ProjectSetupTool(self.orchestrator)
+        web_access = getattr(self.config, "web_search_enabled", True) is not False
+        # With web access off, clone fetches only the repository this run was
+        # given (None outside `sag project`: then clone fetches nothing).
+        setup_tool = ProjectSetupTool(
+            self.orchestrator,
+            web_access=web_access,
+            run_repository_url=getattr(self.orchestrator, "acceptance_task_repository", None),
+        )
         system_tool = SystemTool(self.orchestrator)
         env_tool = EnvTool(self.orchestrator)
         analyzer_tool = ProjectAnalyzerTool(self.orchestrator, self.context_manager)
@@ -712,8 +737,11 @@ class SetupAgent:
             SearchTool(
                 self.orchestrator,
                 output_search=output_search,
-                web_search=WebSearchTool(),
+                # With web search off the tool has no web backend at all and
+                # does not mention one to the model.
+                web_search=WebSearchTool() if web_access else None,
                 command_tracker=self.command_tracker,
+                web_access=web_access,
             ),
             report_tool,
         ]
@@ -1279,8 +1307,12 @@ Do not generate a final setup report unless the TASK explicitly asks for one.
             task = progress.add_task("Setting up Docker environment...", total=None)
 
             try:
-                # Create and start container
-                success = self.orchestrator.create_and_start_container()
+                if getattr(self.orchestrator, "adopted", False):
+                    # The container was given to this run: check it, create nothing.
+                    success = self.orchestrator.prepare_adopted_container()
+                else:
+                    # Create and start container
+                    success = self.orchestrator.create_and_start_container()
 
                 if success:
                     progress.update(task, description="✅ Docker environment ready")
@@ -1289,6 +1321,11 @@ Do not generate a final setup report unless the TASK explicitly asks for one.
                 else:
                     progress.update(task, description="❌ Docker environment setup failed")
                     logger.error("Docker environment setup failed")
+                    problem = getattr(self.orchestrator, "adoption_problem", None)
+                    if isinstance(problem, str) and problem:
+                        # The adopted container's check says what is missing;
+                        # the log alone may not reach the person running it.
+                        self.console.print(f"[bold red]❌ {problem}[/bold red]")
                     return False
 
             except Exception as e:

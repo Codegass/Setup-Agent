@@ -54,6 +54,7 @@ Settings are read from environment variables and the repository's `.env` file.
 | Setting | Purpose |
 |---|---|
 | `SAG_ACTION_MODEL` / `SAG_ACTION_PROVIDER` | The model that runs the setup and its provider. The loop uses one executing model; retained `SAG_THINKING_*` fields do not create a second execution loop. |
+| `SAG_ACTION_TOOL_REASONING_EFFORT` | `none`, `low`, `medium` or `high`: the reasoning effort a GPT-5 action model's tool-carrying calls send, in place of temperature and max tokens. Only `low`, `medium` and `high` on GPT-5.4 and later go through the Responses API; `none` stays on chat completions with reasoning off, and earlier GPT-5 names stay on chat completions. An effort the model does not take stops the run at setup. Executor calls only. Blank (default) keeps those calls as they were. |
 | `SAG_ADVISOR_MODE` | `same-model` (default), another model name, or `off`. |
 | `SAG_ADVISOR_REASONING_EFFORT` | Independent advisor reasoning setting; blank keeps the provider default. |
 | `SAG_ADVISOR_CONTEXT_WINDOW` | Advisor deployment window, default `65536` tokens. Budgeting also respects known model limits and reserves space for output and safety. |
@@ -70,6 +71,8 @@ Settings are read from environment variables and the repository's `.env` file.
 | `SAG_DISPATCH_SOFT_TIMEOUT_SECONDS` | Time before a long command returns as a background job, default `900` seconds. This is not a command kill timeout. |
 | `SAG_PROJECT_USER` | An unprivileged account for the project's own commands (Maven, Gradle, pip, pytest, the bash tool), as official CI runs them; SAG's control work stays root. Unset keeps every command as root. The account must exist in the image; [`docker/project-user/`](docker/project-user/README.md) adds `sag` to the pinned benchmark image. |
 | `SAG_PROVISION_FROM_TASK` | With a pinned task, the harness checks out the pinned commit and installs the pinned JDK and Maven before the first model turn, and closes the provision phase itself when all of that succeeded. Default `true`. |
+| `SAG_WEB_SEARCH_ENABLED` | The search tool's `web:` (web search) and `url:` (page reader) targets. Default `true`. `false` removes them and every mention of them from the model's tools and prompt, refuses them without a request, and limits clone to the run's own repository. Takes true/1/yes/on or false/0/no/off; any other value is an error. |
+| `SAG_ADOPT_EXISTING_CONTAINER` | `sag project` works inside the running container already named for the project (made by someone else, such as a benchmark framework) instead of answering "already exists", and never creates, starts, stops or removes a container. Default `false`, which keeps that answer. A stopped or missing container is an error. Takes true/1/yes/on or false/0/no/off; any other value is an error. |
 | `SAG_REUSE_VERIFIED_TEST_PHASE` | At test-phase entry the harness grades a success claim through the real phase gate; when the gate accepts it green with the pinned task complete, the phase closes without a model turn. Default `true` (−27.6% tokens over 7 paired projects). |
 
 Set the advisor window for the deployment you actually use. A blank override uses the local model catalog, with a disclosed fallback for unknown models. `SAG_ADVISOR_SUMMARY_CONTEXT_WINDOW` can separately bound the summarizer's window.

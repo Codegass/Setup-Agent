@@ -27,6 +27,9 @@ _TOP_LEVEL_SCALAR_FACT_KEYS = (
     "java_version",
     "java_version_source",
     "java_version_enforced",
+    "java_version_basis",
+    "java_declared",
+    "java_version_file",
     "is_multi_module",
     "test_framework",
     "static_test_count",
@@ -47,6 +50,9 @@ _TOP_LEVEL_LIST_FACT_KEYS = (
     "test_directories",
     "test_patterns",
     "special_requirements",
+    "ci_java_versions",
+    "ci_java_version_files",
+    "java_unresolved",
 )
 
 _PARAMETERIZED_INFO_KEYS = (

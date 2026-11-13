@@ -83,7 +83,10 @@ PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
 # v14: the trunk env-summary also carries the compact ``survey_facts`` the
 # analyze brief renders. A v13 trunk has none, so it is re-surveyed once
 # instead of opening analyze with an empty brief.
-SURVEY_FACTS_VERSION = 14
+# v15: the survey reads the repository's CI configuration and chooses the JDK
+# from it (ci_java_versions, java_version_basis). A v14 manifest chose the
+# lowest declared version and carries no CI facts, so it is re-surveyed.
+SURVEY_FACTS_VERSION = 15
 
 
 def _project_recommendation_coordinates(rec):
@@ -175,9 +178,19 @@ def compact_survey_facts(analysis: Dict[str, Any]) -> Dict[str, Any]:
         facts["modules_total"] = len(modules)
     if _survey_fact_value(analysis.get("java_version")):
         facts["java_version"] = _survey_fact_text(analysis["java_version"], 64)
+    if _survey_fact_value(analysis.get("java_version")) or _survey_fact_value(
+        analysis.get("java_declared")
+    ):
         facts["java_version_source"] = analysis.get("java_version_source")
         if isinstance(analysis.get("java_version_enforced"), bool):
             facts["java_version_enforced"] = analysis["java_version_enforced"]
+    for key in ("java_version_basis", "java_declared", "java_version_file"):
+        if _survey_fact_value(analysis.get(key)):
+            facts[key] = _survey_fact_text(analysis[key], 128)
+    for key in ("ci_java_versions", "ci_java_version_files", "java_unresolved"):
+        values = _survey_fact_list(analysis.get(key), first=8, limit=160)
+        if values:
+            facts[key] = values
     for key in ("test_framework", "static_test_count", "method_count", "test_count_method"):
         facts[key] = analysis.get(key)
     if facts["test_framework"] is not None:
@@ -1361,6 +1374,11 @@ class ProjectAnalyzerTool(BaseTool):
             "java_version": analysis.get("java_version"),
             "java_version_source": analysis.get("java_version_source"),
             "java_version_enforced": bool(analysis.get("java_version_enforced")),
+            **{
+                key: analysis[key]
+                for key in ("java_version_basis", "ci_java_versions", "ci_java_version_files")
+                if key in analysis
+            },
             "root_shape": root_shape,
             "build_root": build_root,
             "fail_at_end": fail_at_end,
