@@ -9,7 +9,9 @@ What it reads:
 - GitHub Actions workflows, ``.github/workflows/*.yml`` and ``*.yaml``, and the
   repository's local composite actions, ``.github/actions/*/action.yml|yaml``.
 - Only when the workflows name no released JDK: the version files
-  ``.java-version``, ``.sdkmanrc`` and ``.tool-versions``.
+  ``.java-version``, ``.sdkmanrc`` and ``.tool-versions``. For a project below
+  the repository root, its own version files (``java/.java-version``) are read
+  before the root's.
 
 What it does NOT read: Jenkinsfile, ``.travis.yml``, Azure Pipelines, CircleCI,
 GitLab CI or any other CI system. A repository whose CI lives there names no
@@ -758,7 +760,7 @@ def read_ci_java_versions(files: Mapping[str, Optional[str]]) -> CiJavaVersions:
         version_file_major: Optional[int] = None
         version_file: Optional[str] = None
         if not collector.tested:
-            for name in VERSION_FILES:
+            for name in _version_file_paths(files):
                 text = files.get(name)
                 if text is None:
                     continue
@@ -791,6 +793,25 @@ def read_ci_java_versions(files: Mapping[str, Optional[str]]) -> CiJavaVersions:
         )
 
 
+def _is_version_file(path: str) -> bool:
+    """A `.java-version`, `.sdkmanrc` or `.tool-versions` outside `.github`."""
+    return path.rsplit("/", 1)[-1] in VERSION_FILES and not path.startswith(".github/")
+
+
+def _version_file_paths(files: Mapping[str, Any]) -> List[str]:
+    """The version files in the order they are read.
+
+    A project below the repository root has its own version files at its
+    relative path (``java/.java-version``); those come before the root's, and
+    within one directory the order is that of ``VERSION_FILES``.
+    """
+    paths = [str(path) for path in files if _is_version_file(str(path))]
+    return sorted(
+        paths,
+        key=lambda path: (-path.count("/"), VERSION_FILES.index(path.rsplit("/", 1)[-1]), path),
+    )
+
+
 def ci_candidate_paths(listing: Iterable[Tuple[str, int]]) -> Tuple[List[str], List[str]]:
     """Which listed files to read: (paths, skipped reasons), within the bounds."""
     chosen: List[str] = []
@@ -810,7 +831,7 @@ def ci_candidate_paths(listing: Iterable[Tuple[str, int]]) -> Tuple[List[str], L
             total += size
             chosen.append(path)
     for path, size in listing:
-        if path in VERSION_FILES:
+        if _is_version_file(path):
             if size > 4096:
                 skipped.append(f"{path}: larger than 4096 bytes")
             else:

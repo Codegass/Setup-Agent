@@ -141,6 +141,57 @@ def test_survey_reads_the_ci_at_the_repository_root_when_the_project_is_a_subdir
     assert config["java_version_basis"] == "ci-workflow"
 
 
+def _subdirectory_checkout(tmp_path, *, root_workflows=False):
+    repo = tmp_path / "repo"
+    project = repo / "java"
+    project.mkdir(parents=True)
+    (project / "pom.xml").write_text(POM_RELEASE_8)
+    if root_workflows:
+        target = repo / ".github" / "workflows"
+        target.mkdir(parents=True)
+        (target / "maven.yml").write_text((CV_WORKFLOW / "workflows" / "maven.yml").read_text())
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    return repo, project
+
+
+def test_survey_reads_the_project_subdirectory_version_file_below_the_repository_root(tmp_path):
+    repo, project = _subdirectory_checkout(tmp_path)
+    (project / ".java-version").write_text("17\n")
+    config = analyze_build_configuration(DockerLikeOrch(), str(project), "Java")
+    assert config["java_version"] == "17"
+    assert config["java_version_basis"] == "version-file"
+    assert config["java_version_file"] == "java/.java-version"
+    assert config["java_requirements"]["java_version_file_major"] == "17"
+
+
+def test_the_project_version_file_comes_before_the_repository_root_one(tmp_path):
+    repo, project = _subdirectory_checkout(tmp_path)
+    (project / ".sdkmanrc").write_text("java=17.0.2-tem\n")
+    (repo / ".java-version").write_text("21\n")
+    from sag.agent.physical_survey import read_ci_java_versions_from_checkout
+
+    ci = read_ci_java_versions_from_checkout(DockerLikeOrch(), str(project))
+    assert ci.version_file_major == 17
+    assert ci.version_file == "java/.sdkmanrc"
+    # Without the project's own file, the repository root's is read.
+    (project / ".sdkmanrc").unlink()
+    ci = read_ci_java_versions_from_checkout(DockerLikeOrch(), str(project))
+    assert ci.version_file_major == 21
+    assert ci.version_file == ".java-version"
+
+
+def test_the_config_fingerprint_sees_a_project_subdirectory_version_file(tmp_path):
+    from sag.agent.physical_survey import config_fingerprint
+
+    repo, project = _subdirectory_checkout(tmp_path, root_workflows=True)
+    orch = HostShellOrch()
+    before = config_fingerprint(orch, str(project))
+    assert before
+    (project / ".java-version").write_text("17\n")
+    after = config_fingerprint(orch, str(project))
+    assert after != before
+
+
 def test_the_config_fingerprint_changes_when_a_workflow_or_a_version_file_changes(tmp_path):
     from sag.agent.physical_survey import config_fingerprint
 

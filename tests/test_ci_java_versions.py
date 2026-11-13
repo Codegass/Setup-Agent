@@ -547,3 +547,23 @@ def test_version_files_are_not_used_when_workflows_name_a_major():
     result = read_ci_java_versions(files)
     assert result.majors == (17,)
     assert result.version_file_major is None
+
+
+def test_a_project_subdirectory_version_file_comes_before_the_repository_root_one():
+    # The project lives at java/ below the repository root; its own version
+    # file is read first, the root one only when the project has none.
+    files = {"java/.java-version": "17\n", ".java-version": "21\n"}
+    result = read_ci_java_versions(files)
+    assert result.version_file_major == 17
+    assert result.version_file == "java/.java-version"
+    result = read_ci_java_versions({".java-version": "21\n", "java/.sdkmanrc": "maven=3.9.6\n"})
+    assert result.version_file_major == 21
+    assert result.version_file == ".java-version"
+
+
+def test_ci_candidate_paths_keeps_a_project_subdirectory_version_file():
+    paths, skipped = ci_candidate_paths(
+        [("java/.java-version", 3), ("java/.sdkmanrc", 5000), ("java/README.md", 3)]
+    )
+    assert paths == ["java/.java-version"]
+    assert any("java/.sdkmanrc" in reason for reason in skipped)

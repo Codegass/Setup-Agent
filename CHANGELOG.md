@@ -58,7 +58,9 @@ three cannot describe the same run differently.
   YAML alias bombs are bounded: a non-scalar value is never walked or printed,
   at most 20,000 steps are evaluated per read and 2,000,000 bytes of CI files
   are read in all. The CI and version files are part of the survey's config
-  fingerprint, so editing a workflow re-surveys.
+  fingerprint, so editing a workflow re-surveys. A project in a repository
+  subdirectory still has its own `.java-version`, `.sdkmanrc` or
+  `.tool-versions` read, before the repository root's, and in the fingerprint.
 - **Review fixes to the choice.** A major the range's upper bound cuts into
   (`[17,21.0.3)`, `[17,21]`) is no candidate, since its current patch would
   fail the range: such a range now gets 17. The clone setup routes a choice

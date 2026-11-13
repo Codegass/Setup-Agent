@@ -886,13 +886,26 @@ _CI_ROOT_SHELL = (
 )
 _CI_ROOT_LINE = "SAG-CI-ROOT"
 
+# A project below the repository root keeps its own version files: list them
+# at their path relative to the root (``java/.java-version``), so the reader
+# can take them before the root's. Needs ``proj`` (the project's physical
+# path, taken before the cd to the root) and runs in the root.
+_PROJECT_VERSION_FILES_SHELL = (
+    'top_p=$(pwd -P); rel=""; '
+    'case "$proj/" in "$top_p"/*/) rel="${proj#"$top_p"/}/" ;; esac; '
+    'if [ -n "$rel" ]; then for n in .java-version .sdkmanrc .tool-versions; do '
+    'f="$rel$n"; [ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
+    "done; fi; "
+)
+
 
 def read_ci_java_versions_from_checkout(orch, project_path: str):
     """The repository's CI JDK facts, read from the checkout in two execs.
 
     One exec finds the repository root (the git top level of ``project_path``,
     else ``project_path``) and lists the CI and version files there with their
-    sizes; one more reads every file within the bounds, untruncated (these
+    sizes, plus the project's own version files when the project lies below
+    the root (read before the root's); one more reads every file within the bounds, untruncated (these
     texts are parsed here, never shown to the model). The parse does not rely
     on leading or trailing whitespace, which the container orchestrator
     strips. Never raises: a failed read names nothing.
@@ -906,8 +919,9 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
     try:
         root = shlex.quote(project_path)
         listing = orch.execute_command(
-            f"cd {root} 2>/dev/null || exit 0; {_CI_ROOT_SHELL}; "
+            f"cd {root} 2>/dev/null || exit 0; proj=$(pwd -P); {_CI_ROOT_SHELL}; "
             f"printf '{_CI_ROOT_LINE}\\t%s\\n' \"$(pwd)\"; "
+            f"{_PROJECT_VERSION_FILES_SHELL}"
             f"for f in {' '.join(_CI_LISTING_GLOBS)}; do "
             '[ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
             "done; exit 0",
@@ -2583,7 +2597,8 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
       annotation counts on the trunk derive from their content);
     * the repository's CI files and Java version files (``.github`` workflows
       and local actions, ``.java-version``, ``.sdkmanrc``, ``.tool-versions``)
-      at the git top level of the root, else the root — the JDK choice and
+      at the git top level of the root, else the root, and the root's own
+      version files when it lies below the top level — the JDK choice and
       the CI JDK facts derive from them;
     * the module-layout dir LISTING as text (source/test scans key off dir
       existence: a new src/main/java changes island facts with no file
@@ -2622,6 +2637,8 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
         f"find . -maxdepth 2 -type f -name 'README*' -print ; "
         f"find .. -maxdepth 2 -type f -name pom.xml -print ; "
         f"find . \\( {prunes} \\) -prune -o -type f \\( {test_dirs} \\) -print ; "
+        f"for f in .java-version .sdkmanrc .tool-versions; do "
+        f"[ -f \"$f\" ] && echo \"$(pwd)/$f\"; done ; "
         f"( {_CI_ROOT_SHELL}; find \"$(pwd)/.github\" -maxdepth 3 -type f "
         f"\\( -name '*.yml' -o -name '*.yaml' \\) -print ; "
         f"for f in .java-version .sdkmanrc .tool-versions; do "
