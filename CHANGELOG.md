@@ -8,6 +8,41 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The barrier's probes and kills, after the review check (2026-11-16)
+
+- **One carriage return no longer loses a log's whole module list.** The
+  scope lines kept from a log read in part were split wherever Python sees a
+  line end, so one `\r` (Maven's download progress without `-B`), form feed
+  or Unicode line separator inside a project header made the pass look
+  malformed and the module list was withheld. Lines are now split on `\n`
+  only, as `grep` split them.
+- **The whole-log pass runs only for the readers that parse module lists.**
+  Settlement's receipt and the collected result of a finished job ask for
+  it; the output hash, the benchmark export and the settled-output reader
+  keep only the head and tail text and no longer read the whole log again.
+- **The Maven analysis reads the same scope as the receipt.** The in-line
+  receipt already listed every module of a log read in part, while the same
+  call's analysis, which feeds the test summary and the report's module
+  metrics, still ran its scope check on the head and tail text and reported
+  `project_headers_span_builds`. It now reads the scope lines and the tail,
+  and says `job_log_truncated` when there are none.
+- **A Maven build whose ignored test failures could not be checked says
+  so.** Such a call is still not called a success. Its error is now
+  `TEST_OUTCOME_UNDECIDED`: Maven exited 0 with test failures ignored, and
+  with no test report counted and the log read in part, the tool could not
+  decide whether any test failed. It no longer reads "Maven build failed with
+  exit code 0".
+- **At the report reserve, one unanswered `kill -0` does not end the run.**
+  The group question is asked once more when it gets no answer. A job whose
+  log grew since the last sample and whose group still did not answer is
+  disclosed live, as before the group was asked; a job with no such growth
+  and no answer is still an integrity failure.
+- **Pinned by tests:** the collected result carries the scope when the pass
+  answers; the Maven and Gradle receipts take their modules from it; a
+  summary cut by the tail's start records no module list
+  (`maven_reactor_summary_boundaries_unavailable`); and the in-run test-scope
+  proof is refused for a log read in part.
+
 ### The barrier's probes and kills, after review (2026-11-16)
 
 - **A log read in part keeps its module list, or says why not.** The head and

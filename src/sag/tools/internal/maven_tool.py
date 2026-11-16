@@ -30,6 +30,7 @@ from sag.metrics.maven_reactor import parse_maven_reactor, reactor_scope_issues
 from sag.runtime.container_io import ContainerFileReadError, read_container_text
 from sag.runtime.env_overlay import EnvOverlayStore
 from sag.runtime.job_log import (
+    JOB_LOG_TRUNCATED,
     scope_of,
     truncated_log_note,
     truncated_scope_omission,
@@ -65,6 +66,9 @@ from .maven_versions import (
 from .toolchain_manager import ToolchainManager, ToolchainSpec, ToolVersionRequirement
 
 
+# The error code when Maven ignored test failures and the tool could not
+# decide from the counts whether any test failed.
+TEST_OUTCOME_UNDECIDED = "TEST_OUTCOME_UNDECIDED"
 # Counts taken from the console's `Tests run` sum; withheld with it when the
 # log was read in part.
 _DERIVED_COUNT_KEYS = ("test_failure_count", "test_error_count")
@@ -113,6 +117,54 @@ def _reactor_receipt_fields_for(result: Mapping[str, Any]) -> Dict[str, Any]:
     if scope is None:
         return {"module_outcomes": [], "declared_omissions": [truncated_scope_omission()]}
     return _reactor_receipt_fields(scope)
+
+
+def _reactor_analysis_fields(text: str, blocks: Optional[tuple] = None) -> Dict[str, Any]:
+    """The analysis's reactor scope check and summary blocks for one text."""
+
+    blocks = parse_maven_reactor(text) if blocks is None else blocks
+    return {
+        "reactor_scope_issues": list(reactor_scope_issues(text, blocks)),
+        "reactor_summary_blocks": [
+            {
+                "start_line": block.start_line,
+                "end_line": block.end_line,
+                "row_count": len(block.rows),
+                "result": block.result,
+                "duplicate_labels": list(block.duplicate_labels),
+                "unparsed_lines": list(block.unparsed_lines),
+            }
+            for block in blocks
+        ],
+        "reactor_ambiguous_labels": list(
+            dict.fromkeys(name for block in blocks for name in block.duplicate_labels)
+        ),
+    }
+
+
+def _apply_reactor_scope(analysis: Dict[str, Any], result: Mapping[str, Any]) -> None:
+    """The analysis's reactor fields read from what the receipt reads.
+
+    A log read whole was already analysed whole. For a truncated one the
+    head-and-tail text lost the project headers of the unread middle, so its
+    scope check would report a reason that does not say why; the scope lines
+    and the tail are read instead, the same text the receipt reads. Without
+    them the scope check says the log was truncated.
+    """
+
+    if not result.get("log_truncated"):
+        return
+    scope = scope_of(result)
+    if scope is None:
+        analysis["reactor_scope_issues"] = [JOB_LOG_TRUNCATED]
+        return
+    blocks = parse_maven_reactor(scope)
+    analysis.update(_reactor_analysis_fields(scope, blocks))
+    analysis["reactor_summary"] = [
+        {"module": row.module, "status": row.status, "raw": row.raw}
+        for block in blocks
+        for row in block.rows
+    ]
 
 
 def acceptance_task_refusal(orchestrator: Any, code: str) -> ToolResult:
@@ -859,6 +911,7 @@ class MavenTool(BaseTool):
 
             # Analyze the output
             analysis = self._analyze_maven_output(full_output, result["exit_code"])
+            _apply_reactor_scope(analysis, result)
             self._prefer_current_report_counts(analysis)
             withhold_truncated_log_counts(
                 analysis, result, counts_key="tests_run", derived_keys=_DERIVED_COUNT_KEYS
@@ -924,6 +977,7 @@ class MavenTool(BaseTool):
                             str(full_output),
                             result["exit_code"],
                         )
+                        _apply_reactor_scope(detached_analysis, result)
                         self._prefer_current_report_counts(detached_analysis)
                         withhold_truncated_log_counts(
                             detached_analysis,
@@ -1312,7 +1366,8 @@ class MavenTool(BaseTool):
 
         When the counts were withheld (the log was read in part and no report
         XML counted the tests), the decision cannot be made, so the build is
-        not called a success.
+        not called a success, and the error says that this decision is what
+        could not be made (`TEST_OUTCOME_UNDECIDED`).
         """
 
         if not auto_ignore_test_failures:
@@ -1320,6 +1375,7 @@ class MavenTool(BaseTool):
         failures = analysis.get("test_failure_count")
         if failures is None and analysis.get("test_stats_basis") == "truncated_log_summary":
             analysis["build_success"] = False
+            analysis["error_type"] = analysis.get("error_type") or TEST_OUTCOME_UNDECIDED
             analysis["ignored_test_failures_undecided"] = True
             return
         if (failures or 0) > 0:
@@ -2664,22 +2720,8 @@ class MavenTool(BaseTool):
         }
 
         reactor_blocks = parse_maven_reactor(output)
-        analysis["reactor_scope_issues"] = list(reactor_scope_issues(output, reactor_blocks))
+        analysis.update(_reactor_analysis_fields(output, reactor_blocks))
         reactor_rows = {row.line_number: row for block in reactor_blocks for row in block.rows}
-        analysis["reactor_summary_blocks"] = [
-            {
-                "start_line": block.start_line,
-                "end_line": block.end_line,
-                "row_count": len(block.rows),
-                "result": block.result,
-                "duplicate_labels": list(block.duplicate_labels),
-                "unparsed_lines": list(block.unparsed_lines),
-            }
-            for block in reactor_blocks
-        ]
-        analysis["reactor_ambiguous_labels"] = list(
-            dict.fromkeys(name for block in reactor_blocks for name in block.duplicate_labels)
-        )
 
         maven_version_requirement = self.extract_version_requirement_from_output(output)
         if maven_version_requirement:
@@ -3402,6 +3444,21 @@ class MavenTool(BaseTool):
                 ]
             )
 
+        undecided = bool(analysis.get("ignored_test_failures_undecided"))
+        if undecided:
+            # Maven was told to ignore test failures and ended 0; whether any
+            # test failed is the one thing the tool could not read.
+            error_code = TEST_OUTCOME_UNDECIDED
+            error_suggestions.extend(
+                [
+                    "Maven ended this build itself; nothing says the build failed",
+                    "A test failure may be printed in the unread middle of the job log; "
+                    "the test report XML of this call would decide it",
+                    "Counting every test needs the reports or a whole log; the partial "
+                    "console totals are not the build's",
+                ]
+            )
+
         # Default suggestions if no specific error type identified
         if not error_suggestions:
             error_suggestions = [
@@ -3411,6 +3468,14 @@ class MavenTool(BaseTool):
             ]
 
         error_message = f"Maven build failed with exit code {exit_code}"
+        if undecided:
+            error_message = (
+                f"Maven exited with code {exit_code} with test failures ignored "
+                "(maven.test.failure.ignore, set for fail_at_end), so its exit code "
+                "does not say whether tests passed; the tool could not decide whether "
+                "any test failed, because no test report XML of this call was counted "
+                "and the job log was read only in part. This call is not a success."
+            )
 
         if analysis.get("compilation_errors"):
             error_message += f"\nCompilation errors found: {len(analysis['compilation_errors'])}"

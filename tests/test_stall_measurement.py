@@ -1405,6 +1405,58 @@ def test_at_the_deadline_log_growth_without_a_process_list_asks_the_group(monkey
     assert _live_rows(events) == []
 
 
+def _growth_then_blind(deadline_box):
+    def probe_at(t):
+        if deadline_box and t >= deadline_box[0]:
+            return _blind_process(t, log_size=10 + int(t))
+        return _growing(t)
+
+    return probe_at
+
+
+def test_at_the_deadline_log_growth_with_no_group_answer_is_live_not_the_end(monkeypatch):
+    # The log grew since the last sample; the process list was not read and
+    # the group question went unanswered twice. Nothing says the job is gone,
+    # and its log says it is working: it is disclosed live, the run goes on.
+    deadline_box = []
+    engine, events, group, clock = _deadline_engine(
+        monkeypatch, _growth_then_blind(deadline_box), kill0_exit=2
+    )
+    deadline_box.append(engine._hold_deadline())
+
+    status = engine._drain_job_barrier(now=clock.now, sleep=clock.sleep)
+
+    assert status == "live_at_deadline"
+    assert group.commands.count("kill -0 -- -4711") == 2
+    assert len(_live_rows(events)) == 1
+    assert not any(kind == "job_barrier_integrity_failure" for kind, _payload in events)
+
+
+def test_at_the_deadline_a_group_question_that_failed_once_is_asked_again(monkeypatch):
+    deadline_box = []
+    engine, events, group, clock = _deadline_engine(
+        monkeypatch, _growth_then_blind(deadline_box), kill0_exit=2
+    )
+    deadline_box.append(engine._hold_deadline())
+    answers = iter([2, 1])
+    original = group.__call__
+
+    def kill0_once_unanswered(command, **kwargs):
+        if command == "kill -0 -- -4711":
+            group.kill0_exit = next(answers, 1)
+            if group.kill0_exit == 1:
+                group.on_gone = lambda: _finish(engine.orchestrator)
+        return original(command, **kwargs)
+
+    monkeypatch.setattr("sag.runtime.container_io.resolve_control_execute", lambda _o: kill0_once_unanswered)
+
+    status = engine._drain_job_barrier(now=clock.now, sleep=clock.sleep)
+
+    assert status == "cleared"
+    assert group.commands.count("kill -0 -- -4711") >= 2
+    assert _live_rows(events) == []
+
+
 # --- kill waits: a `kill -0` that did not answer is not "gone" ----------------
 
 

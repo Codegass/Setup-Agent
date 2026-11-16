@@ -1661,7 +1661,7 @@ def _settle_one(
     tool = _text(obligation.get("tool"))
     before = dict(obligation.get("before") or {})
     after = snapshot_reports(execute, [working_directory])
-    job_log = _read_job_log(orchestrator, obligation.get("log_path"))
+    job_log = _read_job_log(orchestrator, obligation.get("log_path"), with_scope=True)
     log = job_log.text if job_log is not None else None
     # What the module-list parsers read: the whole log, or for a truncated
     # one its scope lines and tail (`job_log.JobLog.scope_text`). When that
@@ -2125,11 +2125,15 @@ def _read_complete_log(orchestrator: Any, log_path: Any) -> Optional[str]:
     return job_log.text if job_log is not None else None
 
 
-def _read_job_log(orchestrator: Any, log_path: Any) -> Optional[JobLog]:
+def _read_job_log(
+    orchestrator: Any, log_path: Any, *, with_scope: bool = False
+) -> Optional[JobLog]:
     """The job's log as `read_job_log` reads it; None when it cannot be read.
 
     The same bytes every time for the same file, so a receipt's output hash
-    and a later `read_settled_job_output` agree.
+    and a later `read_settled_job_output` agree. ``with_scope`` is for the one
+    reader here that parses module lists (settlement); the scope pass reads
+    the whole log again, so no other reader pays for it.
     """
     path = _text(log_path)
     if not path:
@@ -2137,7 +2141,7 @@ def _read_job_log(orchestrator: Any, log_path: Any) -> Optional[JobLog]:
     execute = resolve_control_execute(orchestrator)
     if not callable(execute):
         return None
-    job_log = read_job_log(execute, path, succeeded=_succeeded)
+    job_log = read_job_log(execute, path, succeeded=_succeeded, with_scope=with_scope)
     if job_log is None:
         logger.debug(f"job log {path} unreadable")
     return job_log

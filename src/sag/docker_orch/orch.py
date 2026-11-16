@@ -2410,6 +2410,8 @@ class DockerOrchestrator:
                 and log_result.get("exit_code") == 0
                 and not log_result.get("dispatch_status")
             ),
+            # The build tools parse module lists from this result.
+            with_scope=True,
         )
         if job_log is None:
             tail = str(poll.get("tail") or "")

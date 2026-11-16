@@ -22,8 +22,9 @@ What the callers need from a log:
 So a log up to ``LIMIT_BYTES`` is read whole, exactly as before. A larger one is
 read as its first ``HEAD_BYTES`` and its last ``TAIL_BYTES`` with one line
 between them stating the size and what was not read. Beside that text, one
-more bounded pass (``scope_command``) keeps only the lines the module-list
-parsers read, from the whole log; the parsers run on those lines followed by
+more bounded pass (``scope_command``), run only for the callers that parse a
+module list, keeps only the lines the module-list parsers read, from the
+whole log; the parsers run on those lines followed by
 the tail (``JobLog.scope_text``). When that pass fails or its output is too
 large, there is no scope text and the module list is withheld with the reason
 ``job_log_truncated``. A count summed over the text read is not presented as
@@ -157,15 +158,22 @@ def scope_text(output: str, tail: str, size_bytes: int) -> Optional[str]:
         return None
     tail_start = size_bytes - TAIL_BYTES
     before = []
-    for line in output.splitlines():
+    # grep ends a line at "\n" only; a carriage return (Maven's download
+    # progress without -B) or any other character Python also treats as a
+    # line end stays inside the line it was printed in.
+    for line in output.split("\n"):
+        if not line:
+            continue
         offset, separator, text = line.partition(":")
         if not separator or not offset.isdigit():
             return None
         if int(offset) <= tail_start:
             before.append(text)
     _fragment, newline, rest = tail.partition("\n")
-    lines = [*before, *(rest.splitlines() if newline else [])]
-    return "\n".join(lines) + ("\n" if lines else "")
+    rest = rest if newline else ""
+    if rest and not rest.endswith("\n"):
+        rest += "\n"
+    return "".join(f"{text}\n" for text in before) + rest
 
 
 def truncated_scope_omission() -> dict:
@@ -215,6 +223,7 @@ def read_job_log(
     *,
     size_bytes: Optional[int] = None,
     succeeded: Callable[[Mapping[str, Any]], bool],
+    with_scope: bool = False,
 ) -> Optional[JobLog]:
     """Read ``path`` whole when it is small enough, else its head and tail.
 
@@ -222,6 +231,10 @@ def read_job_log(
     reports one); without it the size is read first. A log whose size cannot
     be read is read whole, as before, since nothing says it is large.
     None means the log could not be read.
+
+    ``with_scope`` runs the scope pass over a truncated log. It reads the
+    whole log once more, so only a caller that parses a module list asks for
+    it; for any other caller a truncated log's ``scope_text`` is None.
     """
 
     if size_bytes is None:
@@ -240,9 +253,10 @@ def read_job_log(
     if text is None or parts is None:
         return None
     scope = None
-    scope_result = _run(execute, scope_command(path), timeout=READ_TIMEOUT_SECONDS)
-    if scope_result is not None and succeeded(scope_result):
-        scope = scope_text(str(scope_result.get("output") or ""), parts[1], size_bytes)
+    if with_scope:
+        scope_result = _run(execute, scope_command(path), timeout=READ_TIMEOUT_SECONDS)
+        if scope_result is not None and succeeded(scope_result):
+            scope = scope_text(str(scope_result.get("output") or ""), parts[1], size_bytes)
     return JobLog(text, size_bytes, True, scope)
 
 

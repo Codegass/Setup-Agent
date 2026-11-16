@@ -2364,12 +2364,22 @@ class ReActEngine:
                         # group itself can still say whether a member is
                         # alive. A live job is disclosed live at the deadline,
                         # never an integrity failure: nothing about it is in
-                        # doubt but its pace.
+                        # doubt but its pace. An exec can fail once at random,
+                        # so an unanswered question is asked once more.
                         answers = process_group_answers(execute, job)
+                        if answers is None:
+                            answers = process_group_answers(execute, job)
                         if answers is True:
                             verified_live_jobs.append(job_id)
                         elif answers is False:
                             terminal_jobs.append(job_id)
+                        elif result.code == "wall_guard_progressing":
+                            # Still no answer, but the log grew since the last
+                            # sample and nothing says the group is gone: the
+                            # job is disclosed live, as before the group was
+                            # asked, and the run is not ended over two failed
+                            # execs.
+                            verified_live_jobs.append(job_id)
                         else:
                             wall_guard_failures.append(self._stall_control_failure(result))
                     else:
