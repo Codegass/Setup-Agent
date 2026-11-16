@@ -173,6 +173,21 @@ _MAVEN_REACTOR_CONFLICT_REASONS = {
 }
 
 
+def _newest_class_mtime_command(project_dir: str, flavor: str) -> str:
+    """The newest ``.class`` file's mtime in seconds, one line.
+
+    ``find ... -exec stat {} +`` hands the files to as few ``stat`` processes
+    as the argument limit allows (one for most trees), with the same output as
+    one ``stat`` per file. iotdb's per-file form took 252 s.
+    """
+
+    stat_format = "-c '%Y'" if flavor == "gnu" else "-f '%m'"
+    return (
+        f"find {project_dir} -name '*.class' -type f -exec stat {stat_format} {{}} + "
+        "2>/dev/null | sort -rn | head -1"
+    )
+
+
 class _MavenReactorLimit(Exception):
     """The validator could not prove a bounded Maven reactor snapshot."""
 
@@ -1577,7 +1592,7 @@ class PhysicalValidator:
         """Check if compilation is recent (within last hour)."""
         try:
             # Try GNU stat first (Linux/container environments) - get newest file
-            cmd = f"find {project_dir} -name '*.class' -type f -exec stat -c '%Y' {{}} \\; 2>/dev/null | sort -rn | head -1"
+            cmd = _newest_class_mtime_command(project_dir, "gnu")
             result = self._execute_command_with_logging(cmd, "GNU stat compilation check")
 
             if result["success"] and result["output"].strip():
@@ -1599,7 +1614,7 @@ class PhysicalValidator:
 
             # Fallback to BSD stat (macOS) - get newest file
             logger.debug("GNU stat failed, trying BSD stat")
-            cmd_bsd = f"find {project_dir} -name '*.class' -type f -exec stat -f '%m' {{}} \\; 2>/dev/null | sort -rn | head -1"
+            cmd_bsd = _newest_class_mtime_command(project_dir, "bsd")
             result_bsd = self._execute_command_with_logging(cmd_bsd, "BSD stat compilation check")
 
             if result_bsd["success"] and result_bsd["output"].strip():

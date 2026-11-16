@@ -152,14 +152,19 @@ from .repair_contexts import (
 from .replay import recover_active_repair_context_from_path
 from .report_departures import render_departure_block, report_turn_needed
 from .stall_diagnostics import (
+    STALL_CONFIRMATION_GRACE_SECONDS,
     STALL_CONFIRMATION_TRIGGER,
+    UNMEASURED_PROGRESS_CODES,
     WALL_GUARD_TRIGGER,
     CleanupResult,
     JobProgressSnapshot,
     StallControlResult,
     cancel_registered_process_group,
+    carry_forward_snapshot,
     control_stalled_job,
+    process_group_answers,
     probe_job_progress,
+    stall_control_could_not_measure,
 )
 from .task_provisioning import (
     PROVISIONED_CLOSING_LINE,
@@ -1408,6 +1413,12 @@ class ReActEngine:
                     grace_seconds=grace_seconds,
                 )
             results[job_id] = result
+            if result.term_sent:
+                self._remember_controller_ending(
+                    job_id,
+                    signals="TERM, then KILL" if result.kill_sent else "TERM",
+                    reason=reason_text,
+                )
             if result.group_live:
                 logger.warning(
                     f"Detached job {job_id} remained live during {reason_text}: {result.code}"
@@ -1678,6 +1689,7 @@ class ReActEngine:
                 f"[job terminal] job {terminal.job_id}: exit {terminal.exit_code}; "
                 "receipt settlement pending"
             )
+            lines.extend(self._controller_ending_line(terminal.job_id, terminal.exit_code))
 
         settled_announced = self._assessment_guard("_announced_job_settlements")
         for settlement in reconciliation.settlements:
@@ -1685,6 +1697,7 @@ class ReActEngine:
                 continue
             settled_announced.add(settlement.job_id)
             self._emit_control_event("job_settled", settlement.event_payload())
+            lines.extend(self._controller_ending_line(settlement.job_id, settlement.exit_code))
             lines.append(settlement.notice())
 
         unpersisted_announced = self._assessment_guard("_announced_job_terminal_unpersisted")
@@ -1710,6 +1723,44 @@ class ReActEngine:
                     timestamp=self._get_timestamp(),
                 )
             )
+
+    def _remember_controller_ending(self, job_id: str, **ending: Any) -> None:
+        """Keep what the controller did to a job, for the line the model reads."""
+
+        endings = getattr(self, "_controller_endings", None)
+        if endings is None:
+            endings = {}
+            self._controller_endings = endings
+        endings[job_id] = dict(ending)
+
+    def _controller_ending_line(self, job_id: str, exit_code: Any) -> List[str]:
+        """The one line that says the controller ended this job, at most once.
+
+        Observations only: what was not seen to change, for how long, which
+        signals were sent and where the diagnostic is. The exit status is the
+        signal's, so it says nothing about the build.
+        """
+
+        ending = (getattr(self, "_controller_endings", None) or {}).get(job_id)
+        if not ending:
+            return []
+        announced = self._assessment_guard("_announced_controller_endings")
+        if job_id in announced:
+            return []
+        announced.add(job_id)
+        status = f"Its exit status {exit_code} is the signal's, not the build's."
+        if ending.get("diagnostic_ref"):
+            quiet = int(ending.get("quiet_seconds") or 0)
+            return [
+                f"[controller ended] job {job_id}: no log growth, build-output change, "
+                f"test-report change or process change for {quiet} s; "
+                f"the controller ended it ({ending.get('signals')}); "
+                f"its diagnostic is at {ending['diagnostic_ref']}. {status}"
+            ]
+        return [
+            f"[controller ended] job {job_id}: the controller ended it ({ending.get('signals')}) "
+            f"when the run closed as {ending.get('reason') or 'cancelled'}. {status}"
+        ]
 
     def _reconcile_ephemeral_jobs(self) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
         """Wait for runner handles whose complete obligation never landed."""
@@ -1892,7 +1943,13 @@ class ReActEngine:
             state.setdefault("first_wait_at", observed_at)
             snapshot = state.get("snapshot")
             snapshot = snapshot if isinstance(snapshot, JobProgressSnapshot) else None
-            digest = canonical_sha256(snapshot.as_dict() if snapshot is not None else {})
+            probe_code = str(state.get("probe_code") or "")
+            digest = canonical_sha256(
+                {
+                    "snapshot": snapshot.as_dict() if snapshot is not None else {},
+                    "probe_code": probe_code,
+                }
+            )
             changed = digest != state.get("wait_digest")
             state["wait_digest"] = digest
             if not (changed or waits % self._BARRIER_WAIT_EVERY == 1):
@@ -1924,6 +1981,10 @@ class ReActEngine:
                 # prior sample to compare with, or no observation at all.
                 "progressing": state.get("progressing"),
             }
+            if probe_code:
+                # The code of this wait's probe: `observed`, or what could not
+                # be measured. The values above are the last known ones.
+                payload["probe_code"] = probe_code
             self._emit_control_event("job_barrier_wait", payload)
 
     def _record_job_barrier_integrity_failure(self, failures: Sequence[str]) -> None:
@@ -2070,6 +2131,24 @@ class ReActEngine:
                     transition,
                     progress_fingerprint=fingerprint,
                 )
+
+    @staticmethod
+    def _note_probe_code(
+        job_id: str,
+        progress_state: Dict[str, Any],
+        code: str,
+        detail: Mapping[str, Any],
+    ) -> None:
+        """Keep the latest probe code for the wait row; log a change to it."""
+
+        previous = progress_state.get("probe_code")
+        progress_state["probe_code"] = code
+        if code != previous and code != "observed":
+            shown = ", ".join(f"{key}={value}" for key, value in sorted(detail.items()))
+            logger.warning(
+                f"controller job barrier: the probe of job {job_id} could not measure "
+                f"everything ({code}){': ' + shown if shown else ''}; the job is still waited on"
+            )
 
     @staticmethod
     def _stall_control_failure(result: StallControlResult) -> str:
@@ -2247,26 +2326,40 @@ class ReActEngine:
                         wall_guard_failures.append(f"{job_id}:wall_guard_identity_unavailable")
                         continue
                     prior = progress_states.get(job_id, {}).get("snapshot")
+                    prior = prior if isinstance(prior, JobProgressSnapshot) else None
                     result = control_stalled_job(
                         execute,
                         job,
                         trigger=WALL_GUARD_TRIGGER,
-                        previous=prior if isinstance(prior, JobProgressSnapshot) else None,
+                        previous=prior,
                         now=now,
                         sleep=sleep,
                     )
-                    if result.progress is not None and result.progress.code == "observed":
-                        progress_states.setdefault(job_id, {})[
-                            "snapshot"
-                        ] = result.progress.snapshot
+                    if result.progress is not None and result.progress.measured:
+                        progress_states.setdefault(job_id, {})["snapshot"] = (
+                            carry_forward_snapshot(prior, result.progress.snapshot)
+                        )
                     if result.code == "terminal_no_wait":
                         terminal_jobs.append(job_id)
-                    elif (
+                    elif result.code == "wall_guard_progressing" or (
                         result.progress is not None
-                        and result.progress.code == "observed"
+                        and result.progress.measured
+                        and result.progress.snapshot.measured("process")
                         and result.progress.snapshot.process_state == "running"
                     ):
                         verified_live_jobs.append(job_id)
+                    elif stall_control_could_not_measure(result):
+                        # The probe could not measure; the group itself can
+                        # still say whether a member is alive. A live job is
+                        # disclosed live at the deadline, never an integrity
+                        # failure: nothing about it is in doubt but its pace.
+                        answers = process_group_answers(execute, job)
+                        if answers is True:
+                            verified_live_jobs.append(job_id)
+                        elif answers is False:
+                            terminal_jobs.append(job_id)
+                        else:
+                            wall_guard_failures.append(self._stall_control_failure(result))
                     else:
                         wall_guard_failures.append(self._stall_control_failure(result))
                 for job_id in terminal_jobs:
@@ -2321,24 +2414,56 @@ class ReActEngine:
                         job,
                         previous=previous_snapshot,
                     )
-                    if progress.code != "observed":
+                    self._note_probe_code(job_id, progress_state, progress.code, progress.detail)
+                    if not progress.measured:
                         progress_state["progressing"] = None
-                        failures_seen = int(progress_state.get("probe_failures") or 0) + 1
-                        progress_state["probe_failures"] = failures_seen
+                        if progress.code in UNMEASURED_PROGRESS_CODES:
+                            # A sample that measured nothing is a wait: the
+                            # job stays behind the barrier and is probed again.
+                            progress_state["probe_failures"] = (
+                                int(progress_state.get("probe_failures") or 0) + 1
+                            )
+                            continue
+                        # The record belongs to another job, or was changed.
+                        failures_seen = int(progress_state.get("identity_failures") or 0) + 1
+                        progress_state["identity_failures"] = failures_seen
                         if failures_seen >= self._JOB_INTEGRITY_RETRIES:
                             control_failures.append(
                                 f"{job_id}:stall_control_progress_unobservable:" f"{progress.code}"
                             )
                         continue
                     progress_state["probe_failures"] = 0
+                    progress_state["identity_failures"] = 0
+                    sample = progress.snapshot
+                    # The last known value of every measure: a part this
+                    # sample missed keeps its earlier value, so the next sample
+                    # still sees a change that happened across the blind one.
+                    known = carry_forward_snapshot(previous_snapshot, sample)
+                    newly_known = previous_snapshot is not None and bool(
+                        set(previous_snapshot.missing) - set(known.missing)
+                    )
+                    progress_state["snapshot"] = known
+                    previous_snapshot = known
+                    if sample.measured("process") and sample.process_state == "terminal":
+                        marker_jobs.append(job_id)
+                        continue
+                    if "last_progress_at" not in progress_state:
+                        progress_state["last_progress_at"] = observed_at
+                    elif newly_known:
+                        # A measure blind since before the clock started has
+                        # its first value now; "no change" in it can only be
+                        # claimed from here on.
+                        progress_state["last_progress_at"] = max(
+                            float(progress_state["last_progress_at"]), observed_at
+                        )
+                    if not progress.progressing and not sample.complete:
+                        # A partial sample may prove progress; it may never
+                        # prove no-progress, so the stall clock is not read.
+                        progress_state["progressing"] = None
+                        continue
                     progress_state["progressing"] = (
                         bool(progress.progressing) if comparable else None
                     )
-                    progress_state["snapshot"] = progress.snapshot
-                    previous_snapshot = progress.snapshot
-                    if progress.snapshot.process_state == "terminal":
-                        marker_jobs.append(job_id)
-                        continue
                     if progress.progressing:
                         progress_state["last_progress_at"] = observed_at
                         memory = getattr(self, "loop_memory", None)
@@ -2353,8 +2478,6 @@ class ReActEngine:
                                     }
                                 ),
                             )
-                    elif "last_progress_at" not in progress_state:
-                        progress_state["last_progress_at"] = observed_at
                     due_for_confirmation = bool(
                         stall_seconds > 0
                         and observed_at - float(progress_state["last_progress_at"]) >= stall_seconds
@@ -2363,6 +2486,7 @@ class ReActEngine:
                 if not due_for_confirmation:
                     continue
                 progress_state["handoff_stall_consumed"] = True
+                confirmation_started = now()
                 result = control_stalled_job(
                     execute,
                     job,
@@ -2373,8 +2497,10 @@ class ReActEngine:
                 )
                 self._record_job_stall_observation(job, result)
                 self._note_controller_ended_build(job, result)
-                if result.progress is not None and result.progress.code == "observed":
-                    progress_state["snapshot"] = result.progress.snapshot
+                if result.progress is not None and result.progress.measured:
+                    progress_state["snapshot"] = carry_forward_snapshot(
+                        previous_snapshot, result.progress.snapshot
+                    )
                 if result.code == "progress_observed":
                     # The confirmation compared two samples of its own and saw
                     # the job move; that IS this iteration's predicate.
@@ -2384,7 +2510,42 @@ class ReActEngine:
                 if result.code == "terminal_no_wait":
                     marker_jobs.append(job_id)
                     continue
+                if stall_control_could_not_measure(result):
+                    # Nothing was signalled and nothing changed: a wait. A
+                    # handed-off stall is confirmed again at the next poll.
+                    progress_state["progressing"] = None
+                    progress_state["handoff_stall_consumed"] = not handoff_stall
+                    nested = result.progress if result.code == "progress_unobservable" else None
+                    self._note_probe_code(
+                        job_id,
+                        progress_state,
+                        nested.code if nested is not None else result.diagnostic.code,
+                        nested.detail if nested is not None else {},
+                    )
+                    continue
                 if result.confirmed_stall and result.cleanup is not None:
+                    if result.cleanup.term_sent:
+                        last_progress = progress_state.get("last_progress_at")
+                        self._remember_controller_ending(
+                            job_id,
+                            signals=(
+                                "TERM, then KILL" if result.cleanup.kill_sent else "TERM"
+                            ),
+                            diagnostic_ref=(
+                                result.diagnostic.evidence_ref if result.diagnostic else ""
+                            ),
+                            # Quiet up to the confirmation (or, for a job the
+                            # dispatch hold handed off as stalled, the hold's
+                            # own window), then the confirmation's own quiet.
+                            quiet_seconds=(
+                                (
+                                    confirmation_started - float(last_progress)
+                                    if last_progress is not None
+                                    else stall_seconds
+                                )
+                                + STALL_CONFIRMATION_GRACE_SECONDS
+                            ),
+                        )
                     if result.marker_reconciliation_required:
                         marker_jobs.append(job_id)
                         continue

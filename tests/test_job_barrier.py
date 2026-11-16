@@ -603,7 +603,7 @@ def test_progressing_job_reaches_wall_guard_without_stall_cleanup(monkeypatch):
     assert engine.llm_client.requests == []
 
 
-def test_wall_guard_unobservable_progress_is_integrity_not_live(monkeypatch):
+def _wall_guard_unobservable_engine(monkeypatch, *, answers):
     orchestrator = _with_obligation(
         _orchestrator(exit_code=None),
         **PROCESS_PROVENANCE,
@@ -626,6 +626,26 @@ def test_wall_guard_unobservable_progress_is_integrity_not_live(monkeypatch):
             trigger=kwargs["trigger"],
         ),
     )
+    monkeypatch.setattr(
+        "sag.agent.react_engine.process_group_answers", lambda _execute, _job: answers
+    )
+    return engine
+
+
+def test_wall_guard_unobservable_progress_of_a_live_group_is_live_not_integrity(monkeypatch):
+    # A probe that could not measure says nothing about the job but its pace;
+    # the group itself still answers, so the job is disclosed live.
+    engine = _wall_guard_unobservable_engine(monkeypatch, answers=True)
+
+    status = engine._drain_job_barrier(now=lambda: 6_600.0, sleep=lambda _seconds: None)
+
+    assert status == "live_at_deadline"
+    assert "job_barrier_integrity_failure" not in engine.run_evidence_state.conflicts
+    assert f"job_live_at_close:{JOB}" in engine.run_evidence_state.conflicts
+
+
+def test_wall_guard_unobservable_progress_with_no_answer_is_still_integrity(monkeypatch):
+    engine = _wall_guard_unobservable_engine(monkeypatch, answers=None)
 
     status = engine._drain_job_barrier(now=lambda: 6_600.0, sleep=lambda _seconds: None)
 

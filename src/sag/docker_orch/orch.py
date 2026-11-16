@@ -20,6 +20,7 @@ from loguru import logger
 
 from sag.config import get_config
 from sag.runtime.exec_env import DEFAULT_UTF8_ENVIRONMENT, default_utf8_environment
+from sag.runtime.job_log import read_job_log
 from sag.runtime.project_user import (
     configured_project_user,
     drop_privileges_argv,
@@ -2390,19 +2391,27 @@ class DockerOrchestrator:
         # 25 lines survive), hiding the real compiler/reactor error. The full text
         # goes into `full_output` for the build tools to persist to the output store;
         # the inline `output` stays bounded so it never floods the model context.
-        log_result = self.execute_control_command(
-            f"cat {shlex.quote(handle['log_path'])}",
-            workdir=None,
-            timeout=120,
-            truncate_output=False,
+        # A log above `job_log.LIMIT_BYTES` is read as its head and tail with a
+        # line stating what was not read (iotdb: 533 MB, four 120 s timeouts).
+        polled_size = poll.get("log_size")
+        job_log = read_job_log(
+            self.execute_control_command,
+            handle["log_path"],
+            size_bytes=(
+                polled_size
+                if poll.get("progress_probe_success") is True
+                and type(polled_size) is int
+                and polled_size >= 0
+                else None
+            ),
+            succeeded=lambda log_result: bool(
+                isinstance(log_result, dict)
+                and log_result.get("success") is not False
+                and log_result.get("exit_code") == 0
+                and not log_result.get("dispatch_status")
+            ),
         )
-        log_observed = bool(
-            isinstance(log_result, dict)
-            and log_result.get("success") is not False
-            and log_result.get("exit_code") == 0
-            and not log_result.get("dispatch_status")
-        )
-        if not log_observed:
+        if job_log is None:
             tail = str(poll.get("tail") or "")
             diagnostic = "[detached terminal log could not be read through clean control transport]"
             incomplete_output = f"{tail}\n{diagnostic}" if tail else diagnostic
@@ -2419,7 +2428,7 @@ class DockerOrchestrator:
                 "execution_observation_complete": False,
             }
 
-        full_output = log_result.get("output") or ""
+        full_output = job_log.text
         inline_output = full_output
         if len(inline_output) > DETACHED_INLINE_OUTPUT_MAX_CHARS:
             inline_output = self._truncate_output_smartly(full_output)
@@ -2430,7 +2439,7 @@ class DockerOrchestrator:
             tail_budget = content_budget - head_budget
             inline_output = full_output[:head_budget] + marker + full_output[-tail_budget:]
 
-        return {
+        result = {
             "success": exit_code == 0,
             "exit_code": exit_code,
             "output": inline_output,
@@ -2442,6 +2451,11 @@ class DockerOrchestrator:
             "lifecycle_state": state,
             "execution_observation_complete": True,
         }
+        if job_log.truncated:
+            # The tools parse `full_output`; a sum over it is not the build's.
+            result["log_truncated"] = True
+            result["log_size_bytes"] = job_log.size_bytes
+        return result
 
     def _collect_detached_result(
         self, handle: Dict[str, Any], poll: Dict[str, Any]

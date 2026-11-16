@@ -29,6 +29,7 @@ from sag.evidence import EvidenceAssessment, OperationOutcome, TestStats
 from sag.metrics.maven_reactor import parse_maven_reactor, reactor_scope_issues
 from sag.runtime.container_io import ContainerFileReadError, read_container_text
 from sag.runtime.env_overlay import EnvOverlayStore
+from sag.runtime.job_log import withhold_truncated_log_counts
 from sag.runtime.project_user import project_execute, project_user_kwargs
 from sag.utils.container_io import write_container_text_atomic
 
@@ -835,6 +836,7 @@ class MavenTool(BaseTool):
             # Analyze the output
             analysis = self._analyze_maven_output(full_output, result["exit_code"])
             self._prefer_current_report_counts(analysis)
+            withhold_truncated_log_counts(analysis, result, counts_key="tests_run")
             if auto_ignore_test_failures and analysis.get("test_failure_count", 0) > 0:
                 analysis["build_success"] = False
                 analysis["error_type"] = analysis.get("error_type") or "TEST_FAILURE"
@@ -900,6 +902,9 @@ class MavenTool(BaseTool):
                             result["exit_code"],
                         )
                         self._prefer_current_report_counts(detached_analysis)
+                        withhold_truncated_log_counts(
+                            detached_analysis, result, counts_key="tests_run"
+                        )
                         if (
                             auto_ignore_test_failures
                             and detached_analysis.get("test_failure_count", 0) > 0

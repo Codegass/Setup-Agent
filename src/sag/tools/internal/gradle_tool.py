@@ -46,6 +46,7 @@ from sag.agent.project_execution_plan import sealed_test_disposition_status
 from sag.agent.receipt_test_rows import diagnostic_testcase_outcomes
 from sag.evidence import EvidenceAssessment, TestStats
 from sag.runtime.container_io import resolve_control_execute
+from sag.runtime.job_log import withhold_truncated_log_counts
 from sag.runtime.project_user import project_execute, project_user_kwargs
 from sag.utils.container_io import write_container_text_atomic
 
@@ -1349,6 +1350,7 @@ class GradleTool(BaseTool):
                 compile_source_languages=_compile_source_languages,
             )
             self._prefer_current_report_counts(analysis)
+            withhold_truncated_log_counts(analysis, result, counts_key="test_results")
             compile_mismatch = analysis.get("compile_source_mismatch")
             if compile_mismatch is None and _compile_source_languages is None:
                 # P0-C follow-up (live p5v-bigtop-r1): the recovery path re-ran

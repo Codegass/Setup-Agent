@@ -8,6 +8,63 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### A probe that could not measure is a wait, and a killed job is given time to be gone (2026-11-16)
+
+- **A sample keeps what it measured.** The barrier's progress probe threw a
+  whole sample away when any one of its three listings failed, and two such
+  samples in a row ended the run. iotdb's build-output `find` exited non-zero
+  in three of seven samples while its log grew 15 MB every 30 s, and the run
+  stopped with an hour left. A sample now keeps the log size, the process
+  state and each listing on its own, and names the parts it missed. A partial
+  sample proves progress when what it measured moved; it never proves the
+  opposite: the stall clock and both confirmation samples need complete ones.
+  The barrier compares each part with its last known value, so a blind sample
+  cannot hide a change across it, and a part blind since before the stall
+  clock started cannot count as unchanged for that window.
+- **A measurement that could not be made ends nothing.** A probe or a
+  diagnostic that failed, came back too large or could not be read
+  (`progress_probe_incomplete`, `_failed`, `_oversized`, `_malformed`,
+  `diagnostic_probe_failed`, `_oversized`, `_malformed`) leaves the job behind
+  the barrier, probed again at the next poll. At the report reserve such a job
+  is disclosed live when its group still has a live member, and the phase
+  closes blocked with the report delivered. A record that was changed or
+  belongs to another job still ends the run, as before. A `job_barrier_wait`
+  row is written whenever the probe's code changes and carries it
+  (`probe_code`).
+- **The probe says why a part is missing.** It prints each listing's exit
+  status and the last line of its stderr. The group's pid list is now checked:
+  a `ps` that failed makes the process state `unknown`, never `terminal` (a
+  dead `ps` used to read as a finished job and end the run 30 s later). Each
+  `ps` is tried once more on any non-zero status while time remains inside the
+  probe's limit, and the identity re-check asks a command that failed up to
+  three times: only an answer that was read and differs is a mismatch.
+- **After KILL the controller waits, and counts only what is alive.** amoro's
+  group was checked once, under 50 ms after KILL, with `kill -0`, which also
+  answers for zombies; three of its four members had been zombies for
+  minutes, and the group was gone 3.2 s later. Both kill paths now poll up to
+  30 times a second apart, counted as polls (the barrier's wall clock no
+  longer bounds either wait), and list the group's members with their state
+  from the proc entries. After KILL a zombie is not alive; before it, only a
+  zombie whose task directory holds one entry is not. A group holding only
+  zombies after TERM no longer holds the full grace. A group still alive after
+  the bound keeps its code (`job_live_at_close`) and still ends the run.
+  `cleanup.json` records the members left and the polls waited.
+- **The cancel path kills a group whose leader exited.** The leader-exit rule
+  of 2026-10-22 applied only to the stall cleanup; at abort a surviving
+  member was left running and only logged.
+- **The model hears what the controller did.** When a job the controller
+  ended settles, the next guidance says so in one line: what did not change
+  and for how long, the signals sent, where the diagnostic is, and that its
+  exit status is the signal's, not the build's.
+- **Settling a killed big build stays cheap.** A job log above 16 MB is read
+  as its first 1 MB and last 15 MB around a line that states its size and what
+  was not read, at settlement and when a finished job's result is collected
+  (iotdb's 533 MB log took four 120 s reads). A Gradle module list from such a
+  log is not recorded (the receipt states `job_log_truncated`), and a console
+  test total summed over it is not presented as the count. The compile-recency
+  check hands its class files to `stat` in batches, one process for most trees
+  (iotdb's one process per file took 252 s).
+
 ### The held JDK choice, after the review check (2026-11-16)
 
 - **No site promises a hold the pre-flight does not apply.** A CI or

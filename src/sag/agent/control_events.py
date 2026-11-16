@@ -1339,6 +1339,10 @@ class JobBarrierWaitPayload(_StrictPayload):
     artifact_sha256: str = ""
     report_sha256: str = ""
     progressing: bool | None = None
+    # The code of this wait's probe: `observed`, or the code of what could not
+    # be measured (a row is written whenever it changes). Absent in rows
+    # written before it existed; the values above are then that row's sample.
+    probe_code: str = ""
 
 
 class JobBarrierIntegrityFailurePayload(_StrictPayload):

@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from loguru import logger
 
 from sag.runtime.container_io import resolve_control_execute
+from sag.runtime.job_log import JobLog, read_job_log
 from sag.utils.container_io import (
     WRITE_COMPARE_CONFLICT,
     compare_publish_container_text_atomic,
@@ -61,6 +62,7 @@ from .evidence_records import (
 )
 from .invocation_contracts import contract_receipt_fields
 from .invocation_receipts import (
+    JOB_LOG_TRUNCATED,
     RECEIPT_DIR,
     active_receipt_run_id,
     nearest_domain_root,
@@ -1660,7 +1662,9 @@ def _settle_one(
     tool = _text(obligation.get("tool"))
     before = dict(obligation.get("before") or {})
     after = snapshot_reports(execute, [working_directory])
-    log = _read_complete_log(orchestrator, obligation.get("log_path"))
+    job_log = _read_job_log(orchestrator, obligation.get("log_path"))
+    log = job_log.text if job_log is not None else None
+    log_truncated = bool(job_log is not None and job_log.truncated)
     module_outcomes, cached_roots = _parse_outcomes(tool, log or "", working_directory)
 
     # Attribution (spec §3.2). The window is this job's own `before` against
@@ -1704,9 +1708,24 @@ def _settle_one(
     if tool == "maven":
         from sag.tools.internal.maven_tool import _reactor_receipt_fields
 
+        # The reactor summary is at the log's end, inside the tail a truncated
+        # log keeps; its own boundary check refuses a summary cut in half.
         reactor_fields = _reactor_receipt_fields(log)
         module_outcomes = reactor_fields.pop("module_outcomes")
         harvested.update(reactor_fields)
+    elif log_truncated and module_outcomes:
+        # Gradle's task rows are spread over the whole log: a list read from
+        # its head and tail would name only some modules, so none is recorded
+        # and the receipt says why.
+        module_outcomes = []
+        harvested["declared_omissions"] = [
+            *(harvested.get("declared_omissions") or ()),
+            {
+                "field": "module_outcomes",
+                "status": "unavailable",
+                "reasons": [JOB_LOG_TRUNCATED],
+            },
+        ]
 
     metadata = record_invocation(
         execute,
@@ -2090,12 +2109,23 @@ def _requirements_view(obligation: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _read_complete_log(orchestrator: Any, log_path: Any) -> Optional[str]:
-    """The job's COMPLETE log, untruncated.
+    """The job's log, untruncated up to `job_log.LIMIT_BYTES`.
 
     Same reason `collect_detached_result` reads it untruncated: the analysis
     is parsed by regex and never reaches the model's context, and the
     orchestrator's emergency truncation would gut the middle of it — which is
-    where a reactor summary lives.
+    where a reactor summary lives. A larger log is read as its head and tail
+    around a line stating what was not read; see `_read_job_log`.
+    """
+    job_log = _read_job_log(orchestrator, log_path)
+    return job_log.text if job_log is not None else None
+
+
+def _read_job_log(orchestrator: Any, log_path: Any) -> Optional[JobLog]:
+    """The job's log as `read_job_log` reads it; None when it cannot be read.
+
+    The same bytes every time for the same file, so a receipt's output hash
+    and a later `read_settled_job_output` agree.
     """
     path = _text(log_path)
     if not path:
@@ -2103,16 +2133,10 @@ def _read_complete_log(orchestrator: Any, log_path: Any) -> Optional[str]:
     execute = resolve_control_execute(orchestrator)
     if not callable(execute):
         return None
-    command = f"cat {shlex.quote(path)}"
-    try:
-        try:
-            result = execute(command, workdir=None, timeout=120, truncate_output=False) or {}
-        except TypeError:
-            result = execute(command) or {}
-    except Exception as exc:
-        logger.debug(f"job log {path} unreadable: {exc}")
-        return None
-    return str(result.get("output") or "") if _succeeded(result) else None
+    job_log = read_job_log(execute, path, succeeded=_succeeded)
+    if job_log is None:
+        logger.debug(f"job log {path} unreadable")
+    return job_log
 
 
 def read_settled_job_output(orchestrator: Any, receipt: Mapping[str, Any]) -> Optional[str]:

@@ -242,9 +242,14 @@ GRADLE_CLAIMS_UNIDENTIFIED = "gradle_claimed_reports_unidentified"
 # without one carries this beside the measurement: the absence is real and its
 # meaning is unestablished. It is never evidence that tests were expected.
 GRADLE_TEST_ABSENCE_UNDECIDED = "gradle_test_absence_disposition_unknown"
+# The job's log was larger than `sag.runtime.job_log.LIMIT_BYTES` and was read
+# as its head and tail. A list parsed from rows spread over the whole log (a
+# Gradle build's task rows) would name only some of its modules.
+JOB_LOG_TRUNCATED = "job_log_truncated"
 DECLARED_OMISSION_REASONS = frozenset(
     {
         "maven_reactor_summary_boundaries_unavailable",
+        JOB_LOG_TRUNCATED,
         GRADLE_NO_TEST_REPORTS,
         GRADLE_NO_CLAIMED_TEST_REPORTS,
         GRADLE_SUITE_TOTALS_UNREADABLE,

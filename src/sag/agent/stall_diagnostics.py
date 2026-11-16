@@ -45,7 +45,39 @@ STALL_CLEANUP_GRACE_SECONDS = 120
 STALL_CONFIRMATION_TRIGGER = "stall_confirmation"
 WALL_GUARD_TRIGGER = "wall_guard"
 CANCEL_CLEANUP_GRACE_SECONDS = 10
+# After KILL the group is checked, then checked again after each of up to this
+# many one-second sleeps. A killed process takes time to be gone, and its
+# zombie until its parent reaps it. The bound is a COUNT of polls, never read
+# from a clock: the barrier passes its wall clock in, and a host sleep or a
+# clock step must not shorten the wait to nothing.
+KILL_WAIT_POLLS = 30
+KILL_WAIT_POLL_SECONDS = 1
+# Codes that say only "this could not be measured". A sample or a stall-control
+# step that ends with one of them is a wait: it ends neither the job nor the
+# run. Every other failure code (a record that was changed, or one that belongs
+# to another job) keeps its meaning.
+UNMEASURED_PROGRESS_CODES = frozenset(
+    {
+        "progress_probe_incomplete",
+        "progress_probe_failed",
+        "progress_probe_oversized",
+        "progress_probe_malformed",
+    }
+)
+UNMEASURED_DIAGNOSTIC_CODES = frozenset(
+    {
+        "diagnostic_probe_failed",
+        "diagnostic_probe_oversized",
+        "diagnostic_probe_malformed",
+    }
+)
+# Identity re-check commands are asked this many times before a failure to
+# answer is taken as "cannot verify". Only an answer that was read and differs
+# is a mismatch.
+_IDENTITY_READ_ATTEMPTS = 3
+_PROGRESS_PROBE_SECONDS = 20
 _STALL_SEAL_REASON = "repeated_no_progress"
+_SAMPLE_CODES = frozenset({"observed", "progress_probe_incomplete"})
 
 _JOB_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -77,9 +109,24 @@ _JVM_DUMP_LIMIT = 4
 _DIAGNOSTIC_PROBE_SECONDS = 30 + (_JVM_DUMP_LIMIT - 1) * 12
 
 
+# The parts of one progress sample that can each be measured or missed.
+PROGRESS_MEASURES = ("log", "process", "identity", "artifact", "report")
+_MEASURE_FIELDS = {
+    "log": ("log_size",),
+    "process": ("process_state", "cpu_ticks_delta", "process_count", "child_count"),
+    "identity": ("process_identity_sha256",),
+    "artifact": ("artifact_sha256",),
+    "report": ("report_sha256",),
+}
+
+
 @dataclass(frozen=True)
 class JobProgressSnapshot:
-    """Bounded physical signals used to compare two controller observations."""
+    """Bounded physical signals used to compare two controller observations.
+
+    ``missing`` names the parts of :data:`PROGRESS_MEASURES` this sample could
+    not measure; their fields hold no value (zero, empty or ``unknown``).
+    """
 
     process_state: str = "unknown"
     log_size: int = 0
@@ -89,13 +136,23 @@ class JobProgressSnapshot:
     cpu_ticks_delta: int = 0
     process_count: int = 0
     child_count: int = 0
+    missing: Tuple[str, ...] = ()
 
     @property
     def cpu_active(self) -> bool:
         return self.cpu_ticks_delta > 0
 
+    @property
+    def complete(self) -> bool:
+        """Every part was measured. Only a complete sample can show no progress."""
+
+        return not self.missing
+
+    def measured(self, measure: str) -> bool:
+        return measure not in self.missing
+
     def as_dict(self) -> Dict[str, Any]:
-        return {
+        value: Dict[str, Any] = {
             "process_state": self.process_state,
             "log_size": self.log_size,
             "process_identity_sha256": self.process_identity_sha256,
@@ -105,9 +162,19 @@ class JobProgressSnapshot:
             "process_count": self.process_count,
             "child_count": self.child_count,
         }
+        # A complete sample keeps the shape every earlier record has.
+        if self.missing:
+            value["missing"] = list(self.missing)
+        return value
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "JobProgressSnapshot":
+        raw_missing = value.get("missing")
+        missing = tuple(
+            measure
+            for measure in PROGRESS_MEASURES
+            if isinstance(raw_missing, (list, tuple)) and measure in raw_missing
+        )
         return cls(
             process_state=_text(value.get("process_state")) or "unknown",
             log_size=_nonnegative_int(value.get("log_size")),
@@ -117,7 +184,38 @@ class JobProgressSnapshot:
             cpu_ticks_delta=_nonnegative_int(value.get("cpu_ticks_delta")),
             process_count=_nonnegative_int(value.get("process_count")),
             child_count=_nonnegative_int(value.get("child_count")),
+            missing=missing,
         )
+
+
+def carry_forward_snapshot(
+    known: Optional[JobProgressSnapshot], sample: JobProgressSnapshot
+) -> JobProgressSnapshot:
+    """The last known value of every measure, after ``sample``.
+
+    A part ``sample`` could not measure keeps the value ``known`` last had, so
+    the next sample is compared with that and a blind sample cannot hide a
+    change that happened across it. A part that has never been measured stays
+    missing.
+    """
+
+    if known is None:
+        return sample
+    values = {name: getattr(sample, name) for name in _snapshot_field_names()}
+    missing = []
+    for measure in PROGRESS_MEASURES:
+        if sample.measured(measure):
+            continue
+        if not known.measured(measure):
+            missing.append(measure)
+            continue
+        for name in _MEASURE_FIELDS[measure]:
+            values[name] = getattr(known, name)
+    return JobProgressSnapshot(**values, missing=tuple(missing))
+
+
+def _snapshot_field_names() -> Tuple[str, ...]:
+    return tuple(name for fields in _MEASURE_FIELDS.values() for name in fields)
 
 
 @dataclass(frozen=True)
@@ -139,13 +237,28 @@ class DiagnosticBundle:
 
 @dataclass(frozen=True)
 class ProgressObservation:
+    """One progress sample and what it showed against the last known values.
+
+    ``code`` is ``observed`` for a complete sample and
+    ``progress_probe_incomplete`` for a partial one (the snapshot then holds
+    what was measured); any other code means nothing was measured. ``detail``
+    keeps each sub-probe's exit status and last stderr line, as printed.
+    """
+
     snapshot: JobProgressSnapshot
     signals: Tuple[str, ...] = ()
     code: str = "observed"
+    detail: Mapping[str, str] = field(default_factory=dict)
 
     @property
     def progressing(self) -> bool:
         return bool(self.signals)
+
+    @property
+    def measured(self) -> bool:
+        """Whether this sample measured anything (completely or in part)."""
+
+        return self.code in _SAMPLE_CODES
 
 
 @dataclass(frozen=True)
@@ -169,6 +282,10 @@ class CleanupResult:
     kill_sent: bool = False
     group_live: bool = False
     evidence_ref: str = ""
+    # The group's members at the last check (pid, state) and how many polls
+    # the controller waited after KILL for the group to be gone.
+    members_left: Tuple[Tuple[int, str], ...] = ()
+    kill_wait_polls: int = 0
 
     @property
     def process_group_terminal(self) -> bool:
@@ -405,7 +522,7 @@ def probe_job_progress(
     result = _execute(
         execute,
         _progress_command(job_id=job_id, pid=pid, pgid=pgid, job=job),
-        timeout=20,
+        timeout=_PROGRESS_PROBE_SECONDS,
         truncate_output=False,
     )
     if not _succeeded(result):
@@ -414,27 +531,56 @@ def probe_job_progress(
     if len(output.encode("utf-8", "replace")) > _MAX_PROGRESS_OUTPUT_BYTES:
         return ProgressObservation(JobProgressSnapshot(), code="progress_probe_oversized")
     metrics = _parse_metrics(output)
+    detail = {name: metrics[name] for name in _PROBE_DETAIL_KEYS if name in metrics}
     if metrics.get("job_id") != job_id or _as_int(metrics.get("pgid")) != pgid:
-        return ProgressObservation(JobProgressSnapshot(), code="progress_probe_identity_mismatch")
-    if any(
-        metrics.get(name) != "1"
-        for name in ("identity_complete", "artifact_complete", "report_complete")
-    ):
-        return ProgressObservation(JobProgressSnapshot(), code="progress_probe_incomplete")
-    if not _valid_snapshot_metrics(metrics):
-        return ProgressObservation(JobProgressSnapshot(), code="progress_probe_malformed")
-    snapshot = JobProgressSnapshot(
-        process_state=_text(metrics.get("process_state")) or "unknown",
-        log_size=_nonnegative_int(metrics.get("log_size")),
-        process_identity_sha256=_digest(metrics.get("process_identity_sha256")),
-        artifact_sha256=_digest(metrics.get("artifact_sha256")),
-        report_sha256=_digest(metrics.get("report_sha256")),
-        cpu_ticks_delta=_nonnegative_int(metrics.get("cpu_ticks_delta")),
-        process_count=_nonnegative_int(metrics.get("process_count")),
-        child_count=_nonnegative_int(metrics.get("child_count")),
-    )
+        return ProgressObservation(
+            JobProgressSnapshot(), code="progress_probe_identity_mismatch", detail=detail
+        )
+    missing = _missing_measures(metrics)
+    snapshot = _partial_snapshot(metrics, missing)
+    if snapshot is None:
+        return ProgressObservation(
+            JobProgressSnapshot(), code="progress_probe_malformed", detail=detail
+        )
     signals = _progress_signals(previous, snapshot)
-    return ProgressObservation(snapshot=snapshot, signals=signals)
+    return ProgressObservation(
+        snapshot=snapshot,
+        signals=signals,
+        code="observed" if snapshot.complete else "progress_probe_incomplete",
+        detail=detail,
+    )
+
+
+def stall_control_could_not_measure(result: "StallControlResult") -> bool:
+    """Whether a stall-control step ended only because it could not measure.
+
+    Such a step sent no signal and changed nothing; the job stays behind the
+    barrier and is probed again at the next poll.
+    """
+
+    if result.code == "progress_unobservable":
+        return bool(result.progress and result.progress.code in UNMEASURED_PROGRESS_CODES)
+    if result.code == "diagnostic_unpersisted":
+        return bool(result.diagnostic and result.diagnostic.code in UNMEASURED_DIAGNOSTIC_CODES)
+    return False
+
+
+def process_group_answers(execute: Callable[..., Any], job: Mapping[str, Any]) -> Optional[bool]:
+    """Whether the registered group still has a live member, without a signal.
+
+    True: a member is alive. False: ``kill -0`` says no process is in the
+    group. None: the question could not be answered.
+    """
+
+    identity = _job_identity(job)
+    if identity is None:
+        return None
+    _job_id, _pid, pgid = identity
+    probe = _execute(execute, f"kill -0 -- -{pgid}", timeout=15)
+    if not _succeeded(probe):
+        return False if probe.get("exit_code") == 1 else None
+    alive, _members = _group_alive(execute, pgid, after_kill=False, answered=True)
+    return alive
 
 
 def seal_stall_evidence(
@@ -630,82 +776,22 @@ def cleanup_registered_process_group(
     ):
         return CleanupResult(job_id, pgid, "durable_diagnostic_unavailable")
 
-    now = now or time.monotonic
+    del now  # Every wait below is counted in polls; see KILL_WAIT_POLLS.
     sleep = sleep or time.sleep
-    grace = max(0, int(grace_seconds))
-    interval = max(1, int(poll_seconds))
-    if not _process_group_live(execute, pgid):
-        return _persist_cleanup(
-            execute,
-            CleanupResult(job_id, pgid, "already_terminal", group_live=False),
-            seal,
-        )
-    if not _registered_identity_matches(execute, job, job_id=job_id, pid=_pid, pgid=pgid):
-        return CleanupResult(job_id, pgid, "registered_identity_unverified", group_live=True)
-
-    # The double dash and explicit leading minus are the safety boundary.  No
-    # caller-owned command text or process name enters either signal command.
-    term = _execute(execute, f"kill -TERM -- -{pgid}", timeout=15)
-    if not _succeeded(term):
-        return _persist_cleanup(
-            execute,
-            CleanupResult(job_id, pgid, "term_failed", group_live=True),
-            seal,
-        )
-    deadline = now() + grace
-    while now() < deadline:
-        if not _process_group_live(execute, pgid):
-            return _persist_cleanup(
-                execute,
-                CleanupResult(
-                    job_id,
-                    pgid,
-                    "terminated_after_term",
-                    term_sent=True,
-                    group_live=False,
-                ),
-                seal,
-            )
-        sleep(min(float(interval), max(0.0, deadline - now())))
-
-    if not _process_group_live(execute, pgid):
-        return _persist_cleanup(
-            execute,
-            CleanupResult(job_id, pgid, "terminated_after_term", term_sent=True, group_live=False),
-            seal,
-        )
-    killed_code = "killed"
-    if not _registered_identity_matches(execute, job, job_id=job_id, pid=_pid, pgid=pgid):
-        # TERM often ends the session leader (the job's shell) while a forked
-        # child in its group, such as a surefire JVM, lives on. The leader can
-        # then no longer be re-identified, but the group is still this job's
-        # when every member is in the session the launcher's setsid created.
-        if not _leader_exited_with_group_in_its_session(
-            execute, job, job_id=job_id, pid=_pid, pgid=pgid
-        ):
-            return _persist_cleanup(
-                execute,
-                CleanupResult(
-                    job_id,
-                    pgid,
-                    "identity_changed_before_kill",
-                    term_sent=True,
-                    group_live=True,
-                ),
-                seal,
-            )
-        killed_code = "killed_after_leader_exit"
-    killed = _execute(execute, f"kill -KILL -- -{pgid}", timeout=15)
-    live = _process_group_live(execute, pgid)
-    result = CleanupResult(
-        job_id,
-        pgid,
-        killed_code if _succeeded(killed) and not live else "job_live_at_close",
-        term_sent=True,
-        kill_sent=_succeeded(killed),
-        group_live=live,
+    signalled = _signal_registered_group(
+        execute,
+        job,
+        job_id=job_id,
+        pid=_pid,
+        pgid=pgid,
+        sleep=sleep,
+        grace_seconds=grace_seconds,
+        poll_seconds=poll_seconds,
     )
-    return _persist_cleanup(execute, result, seal)
+    if signalled.code == "registered_identity_unverified":
+        # Nothing was signalled and nothing is recorded: today's refusal.
+        return signalled
+    return _persist_cleanup(execute, signalled, seal)
 
 
 def cancel_registered_process_group(
@@ -730,70 +816,111 @@ def cancel_registered_process_group(
     if identity is None:
         return CleanupResult(_text(job.get("job_id")), 0, "invalid_registered_job_identity")
     job_id, pid, pgid = identity
-    now = now or time.monotonic
-    sleep = sleep or time.sleep
-    grace = max(0, int(grace_seconds))
-    interval = max(1, int(poll_seconds))
-
-    if not _process_group_live(execute, pgid):
-        return CleanupResult(job_id, pgid, "already_terminal", group_live=False)
-    if not _registered_identity_matches(
+    del now  # Every wait below is counted in polls; see KILL_WAIT_POLLS.
+    return _signal_registered_group(
         execute,
         job,
         job_id=job_id,
         pid=pid,
         pgid=pgid,
-    ):
+        sleep=sleep or time.sleep,
+        grace_seconds=grace_seconds,
+        poll_seconds=poll_seconds,
+    )
+
+
+def _signal_registered_group(
+    execute: Callable[..., Any],
+    job: Mapping[str, Any],
+    *,
+    job_id: str,
+    pid: int,
+    pgid: int,
+    sleep: Callable[[float], None],
+    grace_seconds: int,
+    poll_seconds: int,
+) -> CleanupResult:
+    """TERM, a grace, KILL and a bounded wait, for one registered group.
+
+    The one sequence both kill paths share (the stall cleanup after its seal,
+    the cancellation without one). Only the launcher-recorded PID == PGID whose
+    live kernel identity still matches may receive TERM; after TERM, a group
+    whose leader exited may receive KILL when every member is still in the
+    session the launcher's ``setsid`` created. Both waits are counted in
+    polls. Only members that are alive count: a zombie is not alive after KILL,
+    nor before it unless its ``task`` directory holds more than one entry.
+    """
+
+    grace = max(0, int(grace_seconds))
+    interval = max(1, int(poll_seconds))
+    alive, members = _group_alive(execute, pgid, after_kill=False)
+    if not alive:
+        return CleanupResult(
+            job_id, pgid, "already_terminal", group_live=False, members_left=members
+        )
+    if not _registered_identity_matches(execute, job, job_id=job_id, pid=pid, pgid=pgid):
         return CleanupResult(job_id, pgid, "registered_identity_unverified", group_live=True)
 
+    # The double dash and explicit leading minus are the safety boundary.  No
+    # caller-owned command text or process name enters either signal command.
     term = _execute(execute, f"kill -TERM -- -{pgid}", timeout=15)
     if not _succeeded(term):
         return CleanupResult(job_id, pgid, "term_failed", group_live=True)
-
-    deadline = now() + grace
-    while now() < deadline:
-        if not _process_group_live(execute, pgid):
-            return CleanupResult(
-                job_id,
-                pgid,
-                "terminated_after_term",
-                term_sent=True,
-                group_live=False,
-            )
-        sleep(min(float(interval), max(0.0, deadline - now())))
-
-    if not _process_group_live(execute, pgid):
+    remaining = grace
+    alive, members = _group_alive(execute, pgid, after_kill=False)
+    while alive and remaining > 0:
+        step = min(interval, remaining)
+        sleep(float(step))
+        remaining -= step
+        alive, members = _group_alive(execute, pgid, after_kill=False)
+    if not alive:
         return CleanupResult(
             job_id,
             pgid,
             "terminated_after_term",
             term_sent=True,
             group_live=False,
-        )
-    if not _registered_identity_matches(
-        execute,
-        job,
-        job_id=job_id,
-        pid=pid,
-        pgid=pgid,
-    ):
-        return CleanupResult(
-            job_id,
-            pgid,
-            "identity_changed_before_kill",
-            term_sent=True,
-            group_live=True,
+            members_left=members,
         )
 
+    killed_code = "killed"
+    if not _registered_identity_matches(execute, job, job_id=job_id, pid=pid, pgid=pgid):
+        # TERM often ends the session leader (the job's shell) while a forked
+        # child in its group, such as a surefire JVM, lives on. The leader can
+        # then no longer be re-identified, but the group is still this job's
+        # when every member is in the session the launcher's setsid created.
+        if not _leader_exited_with_group_in_its_session(
+            execute, job, job_id=job_id, pid=pid, pgid=pgid
+        ):
+            return CleanupResult(
+                job_id,
+                pgid,
+                "identity_changed_before_kill",
+                term_sent=True,
+                group_live=True,
+                members_left=members,
+            )
+        killed_code = "killed_after_leader_exit"
     killed = _execute(execute, f"kill -KILL -- -{pgid}", timeout=15)
-    live = _process_group_live(execute, pgid)
+    kill_sent = _succeeded(killed)
+    polls = 0
+    alive, members = _group_alive(execute, pgid, after_kill=kill_sent)
+    # A signal that was not delivered is not waited on: nothing is dying.
+    while kill_sent and alive and polls < KILL_WAIT_POLLS:
+        sleep(float(KILL_WAIT_POLL_SECONDS))
+        polls += 1
+        alive, members = _group_alive(execute, pgid, after_kill=True)
+    # A group still alive after the bound keeps today's code and meaning: a
+    # real survivor that can still write into the workspace.
     return CleanupResult(
         job_id,
         pgid,
-        "killed" if _succeeded(killed) and not live else "job_live_at_close",
+        killed_code if kill_sent and not alive else "job_live_at_close",
         term_sent=True,
-        kill_sent=_succeeded(killed),
-        group_live=live,
+        kill_sent=kill_sent,
+        group_live=alive,
+        members_left=members,
+        kill_wait_polls=polls,
     )
 
 
@@ -824,13 +951,17 @@ def control_stalled_job(
         return StallControlResult(job_id, "terminal_no_wait", trigger=trigger)
 
     first = probe_job_progress(execute, job, previous=previous)
-    if first.code != "observed":
+    if not first.measured:
         return StallControlResult(job_id, "progress_unobservable", progress=first, trigger=trigger)
-    if first.snapshot.process_state == "terminal":
+    if _sample_terminal(first.snapshot):
         return StallControlResult(job_id, "terminal_no_wait", progress=first, trigger=trigger)
     if first.progressing:
+        # A partial sample may prove progress: what it measured moved.
         code = "wall_guard_progressing" if trigger == WALL_GUARD_TRIGGER else "progress_observed"
         return StallControlResult(job_id, code, progress=first, trigger=trigger)
+    if not first.snapshot.complete:
+        # ...and may never prove no-progress.
+        return StallControlResult(job_id, "progress_unobservable", progress=first, trigger=trigger)
     if trigger == WALL_GUARD_TRIGGER:
         # Elapsed budget plus one quiet sample is not a repeated stall
         # signature.  The barrier caller may record an honest live-at-close,
@@ -853,8 +984,10 @@ def control_stalled_job(
         )
     sleeper = sleep or time.sleep
     sleeper(max(0.0, float(confirmation_grace_seconds)))
-    second = probe_job_progress(execute, job, previous=first.snapshot)
-    if second.code != "observed":
+    second = probe_job_progress(
+        execute, job, previous=carry_forward_snapshot(previous, first.snapshot)
+    )
+    if not second.measured:
         return StallControlResult(
             job_id,
             "progress_unobservable",
@@ -862,7 +995,7 @@ def control_stalled_job(
             progress=second,
             trigger=trigger,
         )
-    if second.snapshot.process_state == "terminal":
+    if _sample_terminal(second.snapshot):
         return StallControlResult(
             job_id,
             "terminal_no_wait",
@@ -874,6 +1007,14 @@ def control_stalled_job(
         return StallControlResult(
             job_id,
             "progress_observed",
+            diagnostic=diagnostic,
+            progress=second,
+            trigger=trigger,
+        )
+    if not second.snapshot.complete:
+        return StallControlResult(
+            job_id,
+            "progress_unobservable",
             diagnostic=diagnostic,
             progress=second,
             trigger=trigger,
@@ -921,7 +1062,14 @@ def _diagnostic_command(
     # process changes identity.
     attach_as = (" ".join(drop_privileges_argv(project_user)) + " ") if project_user else ""
     workdir = shlex.quote(_text(job.get("working_directory")) or "/workspace")
-    prefix = _probe_prefix(job_id=job_id, pid=pid, pgid=pgid, log_path=log_path, workdir=workdir)
+    prefix = _probe_prefix(
+        job_id=job_id,
+        pid=pid,
+        pgid=pgid,
+        log_path=log_path,
+        workdir=workdir,
+        limit_seconds=_DIAGNOSTIC_PROBE_SECONDS,
+    )
     raw_emit = " ".join(
         f'printf "RAW_{name.upper()}_B64:%s\\n" "$(base64 -w 0 "$tmp/{name}")";'
         for name in _RAW_NAMES
@@ -1004,25 +1152,46 @@ def _jvm_dump_script(attach_as: str) -> str:
 
 
 def _progress_command(*, job_id: str, pid: int, pgid: int, job: Mapping[str, Any]) -> str:
+    """One progress sample: five parts, each measured or reported missing.
+
+    Each listing's exit status is printed (``*_RC``) beside its ``*_COMPLETE``
+    flag, with the last line of its stderr (``*_ERR``, at most 200 bytes), so a
+    part that could not be measured can be explained afterwards. A ``ps`` whose
+    status is non-zero is tried once more while time remains inside the
+    probe's own limit.
+    """
+
     log_path = shlex.quote(_text(job.get("log_path")))
     workdir = shlex.quote(_text(job.get("working_directory")) or "/workspace")
-    prefix = _probe_prefix(job_id=job_id, pid=pid, pgid=pgid, log_path=log_path, workdir=workdir)
+    prefix = _probe_prefix(
+        job_id=job_id,
+        pid=pid,
+        pgid=pgid,
+        log_path=log_path,
+        workdir=workdir,
+        limit_seconds=_PROGRESS_PROBE_SECONDS,
+    )
+    identity_ps = (
+        "timeout --kill-after=1 3 ps -eo pid=,ppid=,pgid=,sid=,comm=,args= "
+        '> "$tmp/identity.ps" 2> "$tmp/identity.err"'
+    )
     return (
         "set +e; set -o pipefail; tmp=$(mktemp -d /tmp/sag-job-progress.XXXXXX) || exit 70; "
         "trap 'rm -r -- \"$tmp\"' EXIT; "
         + prefix
-        + f"timeout --kill-after=1 3 ps -eo pid=,ppid=,pgid=,sid=,comm=,args= "
-        f"| awk -v g={pgid} '$3 == g' | sha256sum | awk '{{print $1}}' "
-        '> "$tmp/identity.sha"; identity_rc=$?; '
+        + f"{identity_ps}; identity_rc=$?; "
+        f'if [ "$identity_rc" -ne 0 ] && sag_can_retry 4; then {identity_ps}; identity_rc=$?; fi; '
+        f"awk -v g={pgid} '$3 == g' \"$tmp/identity.ps\" | sha256sum | awk '{{print $1}}' "
+        '> "$tmp/identity.sha"; '
         f"timeout --kill-after=2 8 find {workdir} \\( -path '*/target/*' "
         "-o -path '*/build/*' "
         "-o -path '*/.setup_agent/pytest-reports/*' \\) -type f "
-        "-printf '%T@\\t%s\\t%p\\n' 2>/dev/null | sha256sum | awk '{print $1}' "
+        "-printf '%T@\\t%s\\t%p\\n' 2> \"$tmp/artifact.err\" | sha256sum | awk '{print $1}' "
         '> "$tmp/artifact.sha"; artifact_rc=$?; '
         f"timeout --kill-after=2 4 find {workdir} -type f "
         "\\( -path '*/surefire-reports/*.xml' "
         "-o -path '*/failsafe-reports/*.xml' -o -path '*/test-results/*/*.xml' "
-        "-o -path '*/pytest-reports/*.xml' \\) -printf '%T@\\t%s\\t%p\\n' 2>/dev/null "
+        "-o -path '*/pytest-reports/*.xml' \\) -printf '%T@\\t%s\\t%p\\n' 2> \"$tmp/report.err\" "
         "| sha256sum | awk '{print $1}' > \"$tmp/report.sha\"; report_rc=$?; "
         f"printf 'JOB_ID:{job_id}\\nPGID:{pgid}\\n'; "
         "printf 'PROCESS_STATE:%s\\n' \"$process_state\"; "
@@ -1033,25 +1202,61 @@ def _progress_command(*, job_id: str, pid: int, pgid: int, job: Mapping[str, Any
         '[ "$identity_rc" -eq 0 ] && identity_complete=1 || identity_complete=0; '
         '[ "$artifact_rc" -eq 0 ] && artifact_complete=1 || artifact_complete=0; '
         '[ "$report_rc" -eq 0 ] && report_complete=1 || report_complete=0; '
+        "printf 'LOG_COMPLETE:%s\\n' \"$log_complete\"; "
+        "printf 'PROCESS_COMPLETE:%s\\n' \"$process_complete\"; "
         "printf 'IDENTITY_COMPLETE:%s\\n' \"$identity_complete\"; "
         "printf 'ARTIFACT_COMPLETE:%s\\n' \"$artifact_complete\"; "
         "printf 'REPORT_COMPLETE:%s\\n' \"$report_complete\"; "
+        "printf 'PROCESS_RC:%s\\nIDENTITY_RC:%s\\nARTIFACT_RC:%s\\nREPORT_RC:%s\\n' "
+        '"$process_rc" "$identity_rc" "$artifact_rc" "$report_rc"; '
+        '[ "$process_rc" -eq 0 ] || '
+        "printf 'PROCESS_ERR:%s\\n' \"$(sag_last_err \"$tmp/process.err\")\"; "
+        '[ "$identity_rc" -eq 0 ] || '
+        "printf 'IDENTITY_ERR:%s\\n' \"$(sag_last_err \"$tmp/identity.err\")\"; "
+        '[ "$artifact_rc" -eq 0 ] || '
+        "printf 'ARTIFACT_ERR:%s\\n' \"$(sag_last_err \"$tmp/artifact.err\")\"; "
+        '[ "$report_rc" -eq 0 ] || '
+        "printf 'REPORT_ERR:%s\\n' \"$(sag_last_err \"$tmp/report.err\")\"; "
         'printf \'PROCESS_IDENTITY_SHA256:%s\\n\' "$(cat "$tmp/identity.sha")"; '
         'printf \'ARTIFACT_SHA256:%s\\n\' "$(cat "$tmp/artifact.sha")"; '
         'printf \'REPORT_SHA256:%s\\n\' "$(cat "$tmp/report.sha")"'
     )
 
 
-def _probe_prefix(*, job_id: str, pid: int, pgid: int, log_path: str, workdir: str) -> str:
+def _probe_prefix(
+    *,
+    job_id: str,
+    pid: int,
+    pgid: int,
+    log_path: str,
+    workdir: str,
+    limit_seconds: int = _PROGRESS_PROBE_SECONDS,
+) -> str:
+    """The log size, the group's pid list and its CPU ticks, each one checked.
+
+    A failed log read leaves ``log_complete=0`` (never a size of 0). A ``ps``
+    that fails twice leaves the process state ``unknown``, never ``terminal``:
+    an empty pid list from a dead ``ps`` is not a finished job.
+    """
+
     del pid, workdir
     # `/proc/<pid>/stat` has a parenthesized comm field which may contain
     # spaces.  Strip through the final `)` before selecting original fields
     # 14/15 (now positions 12/13) so CPU activity is based on tick DELTA, not
     # lifetime-average `%CPU`.
+    pid_ps = 'timeout --kill-after=1 3 ps -eo pid=,pgid= > "$tmp/pids.ps" 2> "$tmp/process.err"'
     return (
-        f"job_id={shlex.quote(job_id)}; pgid={pgid}; "
-        f"log_size=$(wc -c < {log_path} 2>/dev/null || printf 0); "
-        f"pids=$(ps -eo pid=,pgid= | awk -v g={pgid} '$2 == g {{print $1}}'); "
+        f"job_id={shlex.quote(job_id)}; pgid={pgid}; sag_limit={int(limit_seconds)}; "
+        # A retry is tried only while it can still finish inside the limit.
+        'sag_can_retry() { [ $((SECONDS + 1 + $1)) -lt "$sag_limit" ]; }; '
+        "sag_last_err() { tail -n 1 \"$1\" 2>/dev/null | head -c 200 | tr -d '\\r\\n'; }; "
+        f"if log_size=$(wc -c 2>/dev/null < {log_path}); then log_complete=1; "
+        "else log_size=0; log_complete=0; fi; "
+        f"{pid_ps}; process_rc=$?; "
+        f'if [ "$process_rc" -ne 0 ] && sag_can_retry 4; then {pid_ps}; process_rc=$?; fi; '
+        'if [ "$process_rc" -eq 0 ]; then process_complete=1; '
+        f"pids=$(awk -v g={pgid} '$2 == g {{print $1}}' \"$tmp/pids.ps\"); "
+        'else process_complete=0; pids=""; fi; '
         "sum_ticks() { total=0; for p in $pids; do "
         'line=$(cat "/proc/$p/stat" 2>/dev/null) || continue; '
         "rest=${line##*) }; set -- $rest; u=${12:-0}; s=${13:-0}; "
@@ -1060,8 +1265,29 @@ def _probe_prefix(*, job_id: str, pid: int, pgid: int, log_path: str, workdir: s
         'cpu_delta=$((ticks_after - ticks_before)); [ "$cpu_delta" -ge 0 ] || cpu_delta=0; '
         "process_count=$(printf '%s\\n' $pids | awk 'NF {n++} END {print n+0}'); "
         "child_count=$((process_count > 0 ? process_count - 1 : 0)); "
-        'if [ "$process_count" -gt 0 ]; then process_state=running; '
+        'if [ "$process_complete" -ne 1 ]; then process_state=unknown; '
+        'elif [ "$process_count" -gt 0 ]; then process_state=running; '
         "else process_state=terminal; fi; "
+    )
+
+
+def _group_member_command(pgid: int) -> str:
+    """List the group's members with their state, from the proc entries only.
+
+    One shell loop with builtins over ``/proc/<pid>/stat``: no ``ps``, no
+    process per entry. Each member prints ``MEMBER:<pid> <state> <sid>
+    <threads>``; the last line, ``GROUP_SCAN:<entries read>``, says the
+    listing ran at all (a shell can always read its own entry).
+    """
+
+    return (
+        "scanned=0; for d in /proc/[0-9]*; do "
+        '{ read -r line < "$d/stat"; } 2>/dev/null || continue; '
+        "scanned=$((scanned + 1)); rest=${line##*) }; set -- $rest; "
+        f'[ "$3" = "{int(pgid)}" ] || continue; state=$1; sid=$4; '
+        'set -- "$d"/task/[0-9]*; threads=$#; [ -e "$1" ] || threads=0; '
+        "printf 'MEMBER:%s %s %s %s\\n' \"${d#/proc/}\" \"$state\" \"$sid\" \"$threads\"; "
+        "done; printf 'GROUP_SCAN:%s\\n' \"$scanned\""
     )
 
 
@@ -1096,6 +1322,9 @@ def _parse_metrics(output: str) -> Dict[str, str]:
         "identity_complete",
         "artifact_complete",
         "report_complete",
+        "log_complete",
+        "process_complete",
+        *_PROBE_DETAIL_KEYS,
         *(f"{name}_sha256" for name in _RAW_NAMES),
         *(f"raw_{name}_b64" for name in _RAW_NAMES),
     }
@@ -1105,6 +1334,87 @@ def _parse_metrics(output: str) -> Dict[str, str]:
         if separator and normalized in allowed and normalized not in metrics:
             metrics[normalized] = value.strip()
     return metrics
+
+
+_PROBE_DETAIL_KEYS = (
+    "process_rc",
+    "identity_rc",
+    "artifact_rc",
+    "report_rc",
+    "process_err",
+    "identity_err",
+    "artifact_err",
+    "report_err",
+)
+
+
+def _missing_measures(metrics: Mapping[str, Any]) -> Tuple[str, ...]:
+    """Which parts of a progress sample were not measured.
+
+    The three listings must say ``1``. The log and process flags are newer: an
+    output without them (every earlier run's) measured both, unless its
+    process state is not one a measurement can give.
+    """
+
+    missing = []
+    if metrics.get("log_complete", "1") != "1":
+        missing.append("log")
+    if metrics.get("process_complete", "1") != "1" or _text(
+        metrics.get("process_state")
+    ) not in {"running", "terminal"}:
+        missing.append("process")
+    for measure in ("identity", "artifact", "report"):
+        if metrics.get(f"{measure}_complete") != "1":
+            missing.append(measure)
+    return tuple(missing)
+
+
+def _partial_snapshot(
+    metrics: Mapping[str, Any], missing: Tuple[str, ...]
+) -> Optional[JobProgressSnapshot]:
+    """The measured parts of a sample, or None when one of them is malformed."""
+
+    values: Dict[str, Any] = {}
+    if "log" not in missing:
+        log_size = _as_int(metrics.get("log_size"))
+        if log_size is None or log_size < 0:
+            return None
+        values["log_size"] = log_size
+    if "process" not in missing:
+        state = _text(metrics.get("process_state"))
+        numbers = [
+            _as_int(metrics.get(name))
+            for name in ("cpu_ticks_delta", "process_count", "child_count")
+        ]
+        if any(number is None or number < 0 for number in numbers):
+            return None
+        cpu, count, children = (int(number) for number in numbers if number is not None)
+        if children > count or (state == "running") != (count > 0):
+            return None
+        values.update(
+            process_state=state,
+            cpu_ticks_delta=cpu,
+            process_count=count,
+            child_count=children,
+        )
+    for measure, name in (
+        ("identity", "process_identity_sha256"),
+        ("artifact", "artifact_sha256"),
+        ("report", "report_sha256"),
+    ):
+        if measure in missing:
+            continue
+        digest = _digest(metrics.get(name))
+        if not digest:
+            return None
+        values[name] = digest
+    return JobProgressSnapshot(**values, missing=missing)
+
+
+def _sample_terminal(snapshot: JobProgressSnapshot) -> bool:
+    """A measured empty group. An unmeasured process state is never terminal."""
+
+    return snapshot.measured("process") and snapshot.process_state == "terminal"
 
 
 def _valid_snapshot_metrics(metrics: Mapping[str, Any]) -> bool:
@@ -1159,7 +1469,13 @@ def _progress_signals(
 ) -> Tuple[str, ...]:
     signals = []
     if previous is not None:
-        if current.log_size > previous.log_size:
+        # Only parts both sides measured can be compared; a missing hash is
+        # empty and `_changed` never counts it.
+        if (
+            current.measured("log")
+            and previous.measured("log")
+            and current.log_size > previous.log_size
+        ):
             signals.append("log_growth")
         if _changed(previous.artifact_sha256, current.artifact_sha256):
             signals.append("artifact_delta")
@@ -1281,6 +1597,10 @@ def _persist_cleanup(
         "term_sent": result.term_sent,
         "kill_sent": result.kill_sent,
         "group_live": result.group_live,
+        "members_left": [
+            {"pid": member_pid, "state": state} for member_pid, state in result.members_left
+        ],
+        "kill_wait_polls": result.kill_wait_polls,
         "recorded_at": _utc_now(),
     }
     body = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -1358,6 +1678,8 @@ def _cleanup_persisted(result: CleanupResult, ref: str) -> CleanupResult:
         result.kill_sent,
         result.group_live,
         ref,
+        result.members_left,
+        result.kill_wait_polls,
     )
 
 
@@ -1370,6 +1692,8 @@ def _cleanup_persistence_failure(result: CleanupResult, ref: str, code: str) -> 
         result.kill_sent,
         result.group_live,
         ref,
+        result.members_left,
+        result.kill_wait_polls,
     )
 
 
@@ -1390,9 +1714,75 @@ class _ExecuteOnly:
 def _process_group_live(execute: Callable[..., Any], pgid: int) -> bool:
     if pgid <= 1:
         return False
-    # `kill -0 -- -PGID` is the only liveness operation and carries no signal.
+    # `kill -0 -- -PGID` carries no signal. It also answers for zombies, so a
+    # "yes" is only the start of the question; see `_group_alive`.
     result = _execute(execute, f"kill -0 -- -{pgid}", timeout=15)
     return _succeeded(result)
+
+
+def _group_alive(
+    execute: Callable[..., Any],
+    pgid: int,
+    *,
+    after_kill: bool,
+    answered: bool = False,
+) -> Tuple[bool, Tuple[Tuple[int, str], ...]]:
+    """Whether a member of the group is alive, and the members listed.
+
+    ``kill -0`` saying no process is in the group is gone. Otherwise the
+    member listing decides: the group is gone when no member is alive. A
+    listing that could not be read proves nothing, so the group counts as
+    alive. ``answered`` means the caller's own ``kill -0`` already said yes.
+    """
+
+    if not answered and not _process_group_live(execute, pgid):
+        return False, ()
+    members = _group_members(execute, pgid)
+    if members is None:
+        return True, ()
+    listed = tuple((member_pid, state) for member_pid, state, _threads in members)
+    alive = any(
+        _member_alive(state, threads, after_kill=after_kill) for _pid, state, threads in members
+    )
+    return alive, listed
+
+
+def _member_alive(state: str, threads: int, *, after_kill: bool) -> bool:
+    if state in {"X", "x"}:
+        return False
+    if state == "Z":
+        # A zombie is gone but for its parent's reaping. Before KILL a process
+        # whose main thread exited while other threads run also shows Z, so
+        # only a Z with a single task entry is taken as a zombie then.
+        return False if after_kill else threads != 1
+    return True
+
+
+def _group_members(
+    execute: Callable[..., Any], pgid: int
+) -> Optional[Tuple[Tuple[int, str, int], ...]]:
+    """(pid, state, threads) for each member of the group, or None if unreadable."""
+
+    result = _execute(execute, _group_member_command(pgid), timeout=15, truncate_output=False)
+    if not _succeeded(result):
+        return None
+    members = []
+    scanned = None
+    for line in _text(result.get("output")).splitlines():
+        key, _separator, value = line.partition(":")
+        if key == "GROUP_SCAN":
+            scanned = _as_int(value)
+        elif key == "MEMBER":
+            fields = value.split()
+            if len(fields) != 4:
+                return None
+            member_pid, threads = _positive_int(fields[0]), _as_int(fields[3])
+            if member_pid is None or threads is None or not fields[1]:
+                return None
+            members.append((member_pid, fields[1], threads))
+    if not scanned or scanned < 1:
+        return None
+    return tuple(members)
 
 
 def _registered_identity_matches(
@@ -1408,7 +1798,7 @@ def _registered_identity_matches(
     expected_token = _digest(job.get("process_identity_token"))
     if not _registered_launcher_files_match(execute, job, job_id=job_id, pid=pid, pgid=pgid):
         return False
-    result = _execute(
+    result = _execute_answer(
         execute,
         f"ps -o pid=,pgid=,sid= -p {pid}",
         timeout=15,
@@ -1418,7 +1808,7 @@ def _registered_identity_matches(
     rows = [line.split() for line in _text(result.get("output")).splitlines() if line.strip()]
     if rows != [[str(pid), str(pgid), str(pid)]]:
         return False
-    current = _execute(
+    current = _execute_answer(
         execute,
         (
             f'stat_line="$(cat /proc/{pid}/stat 2>/dev/null)" || exit 1; '
@@ -1452,7 +1842,7 @@ def _leader_exited_with_group_in_its_session(
     if not _registered_launcher_files_match(execute, job, job_id=job_id, pid=pid, pgid=pgid):
         return False
     # Rows for the leader's pid (anywhere) and for every member of the group.
-    listing = _execute(
+    listing = _execute_answer(
         execute,
         (
             "set -o pipefail; ps -eo pid=,pgid=,sid= "
@@ -1506,8 +1896,23 @@ def _registered_launcher_files_match(
     )
 
 
+def _execute_answer(execute: Callable[..., Any], command: str, **kwargs: Any) -> Mapping[str, Any]:
+    """Run a read-only identity command until it answers, a few times at most.
+
+    A command that failed said nothing about the identity; only an answer that
+    was read can differ from the registered one.
+    """
+
+    result: Mapping[str, Any] = {}
+    for _attempt in range(_IDENTITY_READ_ATTEMPTS):
+        result = _execute(execute, command, **kwargs)
+        if _succeeded(result):
+            return result
+    return result
+
+
 def _read_positive_integer(execute: Callable[..., Any], path: str) -> Optional[int]:
-    result = _execute(execute, f"cat {shlex.quote(path)} 2>/dev/null", timeout=15)
+    result = _execute_answer(execute, f"cat {shlex.quote(path)} 2>/dev/null", timeout=15)
     if not _succeeded(result):
         return None
     lines = [line.strip() for line in _text(result.get("output")).splitlines() if line.strip()]
@@ -1515,7 +1920,7 @@ def _read_positive_integer(execute: Callable[..., Any], path: str) -> Optional[i
 
 
 def _read_digest(execute: Callable[..., Any], path: str) -> str:
-    result = _execute(execute, f"cat {shlex.quote(path)} 2>/dev/null", timeout=15)
+    result = _execute_answer(execute, f"cat {shlex.quote(path)} 2>/dev/null", timeout=15)
     if not _succeeded(result):
         return ""
     lines = [line.strip() for line in _text(result.get("output")).splitlines() if line.strip()]
@@ -1637,6 +2042,13 @@ def _digest(value: Any) -> str:
 
 __all__ = [
     "CANCEL_CLEANUP_GRACE_SECONDS",
+    "KILL_WAIT_POLLS",
+    "PROGRESS_MEASURES",
+    "UNMEASURED_DIAGNOSTIC_CODES",
+    "UNMEASURED_PROGRESS_CODES",
+    "carry_forward_snapshot",
+    "process_group_answers",
+    "stall_control_could_not_measure",
     "CleanupResult",
     "DiagnosticBundle",
     "DIAGNOSTIC_ROOT",
