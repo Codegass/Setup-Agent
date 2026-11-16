@@ -57,14 +57,23 @@ from .build_utils import (
 )
 from .command_tracker import CommandTracker
 from .dispatch_argv import maven_action_tokens
-from .java_hold import record_build_without_success
+from .java_hold import (
+    MAVEN_VERSION_CONTRACT_ERROR,
+    record_build_without_success,
+    refused_by_maven_version,
+)
 from .maven_versions import (
+    MAVEN_PROVISION_VERSION,
     floor_from_requirement,
     maven_distribution_for_floor,
     nearest_installable_floor,
+    normalize_maven_floor,
 )
 from .toolchain_manager import ToolchainManager, ToolchainSpec, ToolVersionRequirement
 
+
+# Why the runner choice read nothing about ./mvnw: the caller ran `mvn`.
+_CALLER_DECLINED_WRAPPER = "the caller passed use_wrapper=False"
 
 # The error code when Maven ignored test failures and the tool could not
 # decide from the counts whether any test failed.
@@ -72,6 +81,35 @@ TEST_OUTCOME_UNDECIDED = "TEST_OUTCOME_UNDECIDED"
 # Counts taken from the console's `Tests run` sum; withheld with it when the
 # log was read in part.
 _DERIVED_COUNT_KEYS = ("test_failure_count", "test_error_count")
+
+
+# The failures `_handle_maven_error` reads AFTER the Maven version contract,
+# each of which then names the build's failure instead. One definition each,
+# so the JDK hold reads a build exactly as the error handler classifies it.
+def _java_version_failure(output: str) -> bool:
+    return bool(
+        "Unsupported major.minor version" in output
+        or "java.lang.UnsupportedClassVersionError" in output
+        or re.search(r"RequireJavaVersion[^\n]*\bfailed\b", output, re.IGNORECASE)
+        or "Detected JDK" in output
+        and "not in the allowed range" in output
+    )
+
+
+def _no_java_compiler(output: str) -> bool:
+    return "No compiler is provided" in output or "Unable to locate the Javac Compiler" in output
+
+
+def _out_of_memory(output: str) -> bool:
+    return "java.lang.OutOfMemoryError" in output or "GC overhead limit exceeded" in output
+
+
+def _network_failure(output: str) -> bool:
+    return (
+        "Connection timed out" in output
+        or "Could not transfer artifact" in output
+        or "Connection refused" in output
+    )
 
 
 def _reactor_module_outcomes(output: Optional[str]) -> List[Dict[str, str]]:
@@ -514,9 +552,10 @@ class MavenTool(BaseTool):
         # Default Maven fallback installs once, then requires the manager to resolve a path.
         if not resolved_maven:
             if self.toolchain_manager:
-                install_result = self._install_maven()
+                install_result = self._install_maven(working_directory, requirements, runner_choice)
                 if not install_result.succeeded:
                     return self._finalize_main_result(install_result, preamble)
+                preamble_lines.append(install_result.output)
                 resolved_maven = self._resolve_maven_executable(
                     working_directory=working_directory,
                     version_requirement=resolution_requirement,
@@ -528,9 +567,10 @@ class MavenTool(BaseTool):
                         preamble,
                     )
             elif not self._is_maven_installed():
-                install_result = self._install_maven()
+                install_result = self._install_maven(working_directory, requirements, runner_choice)
                 if not install_result.succeeded:
                     return self._finalize_main_result(install_result, preamble)
+                preamble_lines.append(install_result.output)
 
         maven_executable = (
             resolved_maven.candidate.path
@@ -1446,16 +1486,34 @@ class MavenTool(BaseTool):
         Only a runner the orchestrator says it started counts, and only once
         it has finished: a build that completed inside the soft window
         (``completed_detached``) has, a detached handoff has not, and a
-        refusal before dispatch never ran.
+        refusal before dispatch never ran. A build Maven's own version
+        contract refused (the tool's MAVEN_VERSION_ERROR) stopped for the
+        Maven that ran it, not for its JDK, and is not recorded.
         """
         if (
             result.get("exit_code") != 0
             and result.get("dispatch_status") not in DETACHED_HANDOFF_STATUSES
             and result.get("runner_dispatched") is True
+            and not self._refused_by_maven_version(result)
         ):
             ran_on = major()
             if ran_on:
                 record_build_without_success(self.orchestrator, ran_on)
+
+    @classmethod
+    def _refused_by_maven_version(cls, result: Mapping[str, Any]) -> bool:
+        """Whether the error handler will classify this finished build as
+        MAVEN_VERSION_ERROR: the build states the Maven version it requires,
+        and no failure the handler reads after that one names it instead (a
+        Java version failure, no compiler, memory, network). The same text
+        the handler reads, by the same definitions."""
+        output = str(result.get("full_output") or result.get("output") or "")
+        if cls.extract_version_requirement_from_output(output) is None:
+            return False
+        overriding = (_java_version_failure, _no_java_compiler, _out_of_memory, _network_failure)
+        return refused_by_maven_version(
+            None if any(check(output) for check in overriding) else MAVEN_VERSION_CONTRACT_ERROR
+        )
 
     def _record_execution_receipt(
         self,
@@ -1851,7 +1909,7 @@ class MavenTool(BaseTool):
                         "status": "not_applicable",
                     },
                     "runner": "registered",
-                    "reason": "the caller passed use_wrapper=False",
+                    "reason": _CALLER_DECLINED_WRAPPER,
                 },
                 None,
                 None,
@@ -2427,37 +2485,6 @@ class MavenTool(BaseTool):
             metadata=metadata,
         )
 
-    def _ensure_maven_in_path(self):
-        """Ensure Maven is accessible in PATH for bash tool compatibility."""
-        try:
-            # Check if mvn is already in PATH
-            which_result = self.orchestrator.execute_command("which mvn")
-            if which_result["exit_code"] == 0:
-                mvn_path = which_result["output"].strip()
-                logger.debug(f"Maven found at: {mvn_path}")
-
-                # Create symlink in /usr/local/bin if not already there
-                if not mvn_path.startswith("/usr/local/bin"):
-                    self.orchestrator.execute_command(f"ln -sf {mvn_path} /usr/local/bin/mvn")
-                    logger.info("Created symlink for mvn in /usr/local/bin")
-
-                # Update system-wide PATH by modifying profile
-                profile_commands = [
-                    "echo 'export PATH=/usr/local/bin:$PATH' >> /etc/profile",
-                    "echo 'export PATH=/usr/local/bin:$PATH' >> /root/.bashrc",
-                    "chmod +x /usr/local/bin/mvn",
-                ]
-
-                for cmd in profile_commands:
-                    result = self.orchestrator.execute_command(cmd)
-                    if not result["success"]:
-                        logger.warning(f"Failed to execute: {cmd}")
-
-                logger.info("Updated system PATH to include /usr/local/bin")
-
-        except Exception as e:
-            logger.warning(f"Failed to ensure Maven in PATH: {e}")
-
     def _setup_java_environment(self):
         """Setup JAVA_HOME environment variable for newly installed JDK."""
         try:
@@ -2624,50 +2651,133 @@ class MavenTool(BaseTool):
         except Exception:
             return False
 
-    def _install_maven(self) -> ToolResult:
-        """Install Maven automatically."""
-        logger.info("Maven not found, installing automatically...")
+    def _install_maven(
+        self,
+        working_directory: Optional[str] = None,
+        requirements: Optional[Mapping[str, Any]] = None,
+        runner_choice: Optional[Mapping[str, Any]] = None,
+    ) -> ToolResult:
+        """Install Maven when none is installed: the provision route's Maven.
 
+        The same code as `project(action='provision', maven_version=...)`
+        (`SystemTool`'s install_maven route): the Apache distribution
+        downloaded under /opt, probed by path, activated in the env overlay
+        every later dispatch and the bash tool resolve through, and verified
+        as a dispatch resolves it. The version is the route's default
+        (MAVEN_PROVISION_VERSION), or the one the project states: the
+        version its Maven wrapper's distributionUrl names, and a
+        requireMavenVersion range in its pom.xml, which the route checks the
+        distribution against. When that install fails the call fails with
+        the route's own output; the distribution's package is never installed
+        instead (apt's Maven 3.8.7 is refused at once by about half the
+        development projects).
+        """
+        floor, requirement, reason = self._maven_to_install(
+            working_directory, requirements, runner_choice
+        )
+        logger.info(f"Maven not found, installing Apache Maven for floor {floor}")
         try:
-            # Update package lists
-            update_result = self.orchestrator.execute_command("apt-get update")
-            if update_result["exit_code"] != 0:
-                logger.warning("Failed to update package lists, continuing anyway...")
+            from .system_tool import SystemTool
 
-            # Install Maven
-            install_result = self.orchestrator.execute_command("apt-get install -y maven")
-
-            if install_result["exit_code"] == 0:
-                # Ensure mvn is in PATH for bash tool compatibility
-                self._ensure_maven_in_path()
-                logger.info("Maven installed successfully and added to PATH")
-                return ToolResult.completed_success(
-                    output="Maven installed successfully and added to PATH",
-                    metadata={"auto_installed": True, "path_updated": True},
-                )
-            else:
-                return ToolResult.completed_failure(
-                    output=install_result["output"],
-                    error="Failed to install Maven automatically",
-                    error_code="MAVEN_INSTALL_FAILED",
-                    suggestions=[
-                        "The harness package-manager attempt failed; its output is preserved above",
-                        "Repository connectivity and container package authority constrain any next action",
-                        "No Maven executable/version fact was established",
-                    ],
-                    documentation_links=["https://maven.apache.org/install.html"],
-                )
-        except Exception as e:
+            installed = SystemTool(self.orchestrator).execute(
+                action="install_maven",
+                maven_version=floor,
+                requirement=requirement.raw if requirement else None,
+            )
+        except Exception as exc:
             return ToolResult.completed_failure(
                 output="",
-                error=f"Failed to install Maven: {str(e)}",
+                error=f"No Maven is installed, and installing Apache Maven {floor} raised: {exc}",
                 error_code="MAVEN_INSTALL_ERROR",
                 suggestions=[
-                    "The harness package-manager attempt raised the recorded exception",
-                    "Container permissions and package-manager availability constrain any next action",
-                    "No Maven executable/version fact was established",
+                    "No Maven was found, so the tool tried to install one the way "
+                    "project(action='provision', maven_version=...) does; the distribution's "
+                    "own Maven package was not installed instead",
                 ],
+                metadata={"runner_dispatched": False, "tool": "maven"},
             )
+        install_facts = {
+            "maven_version_floor": floor,
+            "requirement": requirement.raw if requirement else None,
+            **dict(installed.metadata or {}),
+            "error_code": installed.error_code,
+        }
+        if not installed.succeeded:
+            return ToolResult.completed_failure(
+                output=installed.output or "",
+                error=(
+                    "No Maven is installed, and installing it the way "
+                    f"project(action='provision', maven_version='{floor}') does failed: "
+                    f"{installed.error or installed.error_code}"
+                ),
+                error_code="MAVEN_INSTALL_FAILED",
+                suggestions=[
+                    *(installed.suggestions or ()),
+                    "No Maven was found, so the tool installed one the way "
+                    "project(action='provision', maven_version=...) does, and that install "
+                    "failed; the distribution's own Maven package was not installed instead",
+                ],
+                metadata={"runner_dispatched": False, "tool": "maven", "maven_install": install_facts},
+            )
+        version = installed.metadata.get("maven_version") or maven_distribution_for_floor(floor)
+        if installed.metadata.get("already_active"):
+            note = f"[toolchain] Apache Maven {version} is active."
+        else:
+            note = (
+                f"[toolchain] No Maven was installed, so Apache Maven {version} was installed "
+                "and made active, as project(action='provision', maven_version=...) installs it"
+                + (f" ({reason})" if reason else "")
+                + "."
+            )
+        logger.info(note)
+        return ToolResult.completed_success(
+            output=note,
+            metadata={"auto_installed": True, "maven_install": install_facts},
+        )
+
+    def _maven_to_install(
+        self,
+        working_directory: Optional[str],
+        requirements: Optional[Mapping[str, Any]],
+        runner_choice: Optional[Mapping[str, Any]],
+    ) -> tuple[str, Optional[ToolVersionRequirement], str]:
+        """(the floor to ask the provision route for, the POM's Maven range or
+        None, why the floor is not the default in plain words or "")."""
+        choice = dict(runner_choice or {})
+        pinned = choice.get("pinned_version")
+        if not pinned and choice.get("reason") == _CALLER_DECLINED_WRAPPER and working_directory:
+            # The call ran `mvn`, so the runner choice did not read ./mvnw;
+            # what it pins is still the version the project states.
+            searched = [working_directory]
+            build_root = str((requirements or {}).get("build_root") or "").rstrip("/")
+            if build_root and build_root != working_directory.rstrip("/"):
+                searched.append(build_root)
+            for directory in searched:
+                facts = self._maven_wrapper_facts(directory)
+                if facts:
+                    pinned = facts.get("pinned_version")
+                    break
+        floor, reason = MAVEN_PROVISION_VERSION, ""
+        if (
+            pinned
+            and normalize_maven_floor(pinned)
+            and maven_distribution_for_floor(pinned) is not None
+        ):
+            floor = normalize_maven_floor(pinned)
+            reason = f"{floor} is the version the project's Maven wrapper names"
+        requirement = (
+            self._project_maven_version_range(working_directory) if working_directory else None
+        )
+        if requirement is not None:
+            matcher = ToolchainManager(None)
+            if not matcher.matches_requirement(maven_distribution_for_floor(floor), requirement):
+                nearest = nearest_installable_floor(floor_from_requirement(requirement.raw))
+                if nearest and matcher.matches_requirement(
+                    maven_distribution_for_floor(nearest), requirement
+                ):
+                    floor = nearest
+                    reason = f"the project's pom.xml requires Maven {requirement.raw}"
+        return floor, requirement, reason
 
     def _analyze_maven_output(self, output: str, exit_code: int) -> Dict[str, Any]:
         """Analyze Maven output for key information."""
@@ -3328,7 +3438,7 @@ class MavenTool(BaseTool):
                 output=output,
                 working_directory=working_directory,
             )
-            error_code = "MAVEN_VERSION_ERROR"
+            error_code = MAVEN_VERSION_CONTRACT_ERROR
             error_facts.update(
                 self._maven_runtime_repair_facts(
                     ToolVersionRequirement.from_raw(raw_requirement, source="build_error"),
@@ -3353,13 +3463,7 @@ class MavenTool(BaseTool):
             )
             documentation_links.append("https://maven.apache.org/download.cgi")
 
-        if (
-            "Unsupported major.minor version" in output
-            or "java.lang.UnsupportedClassVersionError" in output
-            or re.search(r"RequireJavaVersion[^\n]*\bfailed\b", output, re.IGNORECASE)
-            or "Detected JDK" in output
-            and "not in the allowed range" in output
-        ):
+        if _java_version_failure(output):
             error_code = "JAVA_VERSION_ERROR"
 
             # Only report a version the project/runtime output actually proves.
@@ -3408,7 +3512,7 @@ class MavenTool(BaseTool):
                 )
 
         # Check for missing compiler
-        if "No compiler is provided" in output or "Unable to locate the Javac Compiler" in output:
+        if _no_java_compiler(output):
             error_code = "NO_JAVA_COMPILER"
             error_suggestions.extend(
                 [
@@ -3419,7 +3523,7 @@ class MavenTool(BaseTool):
             )
 
         # Check for memory issues
-        if "java.lang.OutOfMemoryError" in output or "GC overhead limit exceeded" in output:
+        if _out_of_memory(output):
             error_code = "OUT_OF_MEMORY"
             error_suggestions.extend(
                 [
@@ -3430,11 +3534,7 @@ class MavenTool(BaseTool):
             )
 
         # Check for network/proxy issues
-        if (
-            "Connection timed out" in output
-            or "Could not transfer artifact" in output
-            or "Connection refused" in output
-        ):
+        if _network_failure(output):
             error_code = "NETWORK_ERROR"
             error_suggestions.extend(
                 [

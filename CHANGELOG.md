@@ -8,6 +8,58 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The Maven the tool installs, and what the smoke found (2026-11-16)
+
+- **The Maven the build tool installs by itself is the provision route's.**
+  When no Maven is installed, a build call no longer runs `apt-get install -y
+  maven` (Maven 3.8.7 in this image, which about half the development
+  projects refuse at once). It installs through the same code as
+  `project(action='provision', maven_version=...)`: the default Apache
+  distribution (3.9.9), or the version the project states (the version its
+  Maven wrapper names, also when the call runs `mvn`; a `requireMavenVersion`
+  range in its pom.xml, which the distribution is checked against), made
+  active in the env overlay as a provision makes it. The answer says which
+  Maven was installed and why. When that install fails, the call fails with
+  the route's own output, and the distribution's package is not installed
+  instead.
+- **A build Maven's own version contract refused keeps the JDK hold.** A
+  build that failed with `MAVEN_VERSION_ERROR` (commons-pool: "Detected Maven
+  Version: 3.8.7 is not in the allowed range [3.9,)") stopped for the Maven
+  that ran it, before any compiler ran. The Maven tool and the build facade no
+  longer record it as a build without success on the held JDK, and the
+  answer no longer says builds are no longer held. Every other dispatched
+  build that ended without success still ends the hold, an enforcer rule on
+  the Java version among them.
+- **The analyze answer says what builds run on.** The real analyzer answers
+  with the JSON fact sheet, and the text the model reads is rendered from its
+  facts, so the hold sentence the facade appended to the output never
+  reached the model. The facade now hands the sentence to the rendering, and
+  the java line of the analyze answer says that builds run on the choice, or
+  that the hold has ended and why.
+- **A documented `Java 1.8` is Java 8.** The README's Java requirement read
+  `1.8` as major 1, and the java line said "documented requirement: Java 1".
+  A documented `1.N` is now major N. The survey facts are at version 18, so a
+  trunk surveyed before is surveyed again once.
+- **A `project analyze` call does not survey the same checkout twice.** The
+  survey runs at PROVISION entry, and the model's analyze call ran it again
+  (29 s for commons-pool, 101 s for logging-flume): the analyze action never
+  looked at the survey already made. It now answers from that survey when
+  the checkout is certainly the one it read: the same HEAD, a working tree
+  that held exactly that commit when the survey ran and still does (`git
+  status --porcelain --ignored` prints nothing), the same digest of the files
+  the survey reads, and the manifest and trunk still that survey's. Anything
+  that cannot be read means a new survey. The answer is the text a fresh
+  survey gives.
+- **Pinned by tests:** a build with no Maven installs 3.9.9 through the route
+  and runs no `apt-get`; the wrapper's pin and the POM's range are honoured;
+  a failed install fails the call with the route's output; a
+  `MAVEN_VERSION_ERROR` build leaves no hold record and no release sentence
+  at either site, and other failures still release; the analyze answer's
+  java line through the real rendering, held, released and with no choice;
+  `1.8` reads as 8 and `17+` as 17; a second analyze on an unchanged checkout
+  runs no survey, and a changed file, a changed tree, a new HEAD or anything
+  unreadable surveys again.
+
 ### The barrier's probes and kills, after the review check (2026-11-16)
 
 - **One carriage return no longer loses a log's whole module list.** The

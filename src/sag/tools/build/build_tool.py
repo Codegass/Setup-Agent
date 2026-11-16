@@ -55,6 +55,7 @@ from sag.tools.internal.java_hold import (
     declared_range_text,
     kept_clause,
     record_build_without_success,
+    refused_by_maven_version,
 )
 from sag.tools.internal.java_versions import java_constraint_matches, java_major
 
@@ -1421,13 +1422,16 @@ class BuildTool(BaseTool):
         ``runner_dispatched`` for every build it dispatched): a refusal before
         dispatch (a Maven version not installed, no pom.xml) never ran. A
         detached handoff has not finished; a build the controller ends later
-        is recorded where it ends it.
+        is recorded where it ends it. A build Maven's own version contract
+        refused (``MAVEN_VERSION_ERROR``) stopped for the Maven that ran it,
+        not for its JDK, so it does not count either: the hold stands.
         """
         return (
             isinstance(result, ToolResult)
             and result.invocation_status is InvocationStatus.COMPLETED
             and result.operation_outcome is OperationOutcome.FAILED
             and (result.metadata or {}).get("runner_dispatched") is True
+            and not refused_by_maven_version(result.error_code)
         )
 
     def _note_build_result(self, result: Any, major: Any) -> None:

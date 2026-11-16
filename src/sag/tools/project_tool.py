@@ -7,7 +7,12 @@ from typing import Any, Dict, Mapping, Optional
 
 from loguru import logger
 
-from sag.agent.survey_brief import hold_sentence, holds_java_choice, render_java_choice
+from sag.agent.survey_brief import (
+    JAVA_HOLD_SENTENCE_KEY,
+    hold_sentence,
+    holds_java_choice,
+    render_java_choice,
+)
 
 from .base import BaseTool, ToolResult
 from .internal.java_hold import (
@@ -229,8 +234,13 @@ class ProjectTool(BaseTool):
         if verb == "analyze":
             kwargs.setdefault("action", "analyze")
             result = delegate.execute(**kwargs)
-            if isinstance(result, ToolResult) and result.succeeded and result.output:
-                result.output = self._with_hold_sentence(result.output)
+            if isinstance(result, ToolResult) and result.succeeded:
+                # The analyzer's output is the JSON fact sheet; the text the
+                # model reads is rendered from its metadata at the engine
+                # boundary, so the sentence travels there.
+                sentence = self._analyze_hold_sentence()
+                if sentence:
+                    result.metadata[JAVA_HOLD_SENTENCE_KEY] = sentence
             return result
         # env: EnvTool's vocabulary is inspect|register|activate|block|clear;
         # register is its "set env vars/executables" verb (there is no "set").
@@ -299,23 +309,14 @@ class ProjectTool(BaseTool):
     def _hold_view(self, facts: Mapping[str, Any]) -> tuple[Optional[str], Any]:
         return hold_view(self._orchestrator(), facts.get("java_version"))
 
-    def _with_hold_sentence(self, output: str) -> str:
-        """The analyze answer's java line, with what builds run on now."""
-        lines = output.split("\n")
-        index = next(
-            (i for i, line in enumerate(lines) if line.startswith("☕ java version to use")),
-            None,
-        )
-        if index is None:
-            return output
+    def _analyze_hold_sentence(self) -> str:
+        """What builds run on now, for the analyze answer's java line ("" when
+        nothing is chosen or the survey's facts are unavailable)."""
         facts = self._survey_facts()
         if not facts:
-            return output
+            return ""
         release, task_major = self._hold_view(facts)
-        sentence = hold_sentence(facts, released=release, task_major=task_major)
-        if sentence:
-            lines[index] = f"{lines[index].rstrip()}. {sentence}"
-        return "\n".join(lines)
+        return hold_sentence(facts, released=release, task_major=task_major)
 
     def _held(self) -> tuple[Optional[str], str]:
         """(the JDK major builds are held on now, which JDK that is in words),

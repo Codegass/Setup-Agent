@@ -477,20 +477,65 @@ def test_provisioning_with_a_pinned_task_on_a_maven_project_names_the_tasks_jdk(
 
 
 # --- the analyze answer -----------------------------------------------------------
+#
+# The real analyzer answers with the JSON fact sheet in ``output`` and the facts
+# in ``metadata``; the text the model reads is rendered from the metadata at the
+# engine boundary (``format_tool_result``). These tests go that way, with a
+# result shaped like the real analyzer's.
 
-FACT_SHEET = (
-    "📋 Project analysis\n"
-    "☕ java version to use: 17 (the newest LTS the project's CI builds and tests on; CI builds "
-    "on 17 in .github/workflows/maven.yml; build config declares 17 or newer (source "
-    "maven-compiler), enforced: yes)\n"
-    "📦 Dependencies: 3\n"
-)
+_ANALYSIS = {
+    "project_path": "/workspace/proj",
+    "project_type": "Java",
+    "build_system": "maven",
+    "existing_files": ["pom.xml"],
+    "java_version": "17",
+    "java_version_basis": "ci-workflow",
+    "java_version_source": "maven-compiler",
+    "java_version_enforced": True,
+    "java_declared": "17 or newer",
+    "ci_java_versions": ["17"],
+    "ci_java_version_files": [".github/workflows/maven.yml"],
+    "context_updated": True,
+}
+
+
+def _real_analyzer_result(analysis=_ANALYSIS):
+    from sag.project_fact_sheet import project_fact_sheet_metadata, serialize_project_fact_sheet
+
+    metadata = project_fact_sheet_metadata(analysis)
+    return ToolResult.completed_success(
+        output=serialize_project_fact_sheet(metadata), metadata=metadata
+    )
+
+
+class _RealShapedAnalyzer(_Analyzer):
+    def __init__(self, orch, analysis=_ANALYSIS, facts=CHOICE_FACTS):
+        super().__init__(facts=facts, orch=orch)
+        self.analysis = analysis
+
+    def execute(self, **kwargs):
+        return _real_analyzer_result(self.analysis)
+
+
+def _analyze_text(orch, analysis=_ANALYSIS, facts=CHOICE_FACTS):
+    from sag.agent.tool_orchestration import format_tool_result
+
+    tool = ProjectTool(analyzer_tool=_RealShapedAnalyzer(orch, analysis, facts))
+    answer = tool.execute(action="analyze")
+    # What the model reads, rendered as the engine renders it.
+    return format_tool_result("project", answer)
 
 
 def _analyze(orch):
-    tool = ProjectTool(analyzer_tool=_Analyzer(output=FACT_SHEET, orch=orch))
-    answer = tool.execute(action="analyze")
-    return next(line for line in answer.output.splitlines() if "java version to use" in line)
+    text = _analyze_text(orch)
+    return next(line for line in text.splitlines() if "java version to use" in line)
+
+
+def test_the_real_analyzer_output_is_the_json_fact_sheet_not_the_text():
+    # Why the sentence cannot be added to ``output``: it holds no java line.
+    result = _real_analyzer_result()
+    assert result.output.startswith("{")
+    assert "java version to use" not in result.output
 
 
 def test_the_analyze_answer_says_what_builds_run_on():
@@ -517,6 +562,25 @@ def test_the_analyze_answer_names_a_pinned_tasks_jdk():
         "Builds run on Java 11, the JDK the pinned task's steps run on, until a build on it has "
         "failed."
     )
+
+
+def test_the_analyze_answer_of_a_project_with_no_choice_says_nothing_about_holding():
+    nothing = {
+        key: value
+        for key, value in _ANALYSIS.items()
+        if key not in ("java_version", "java_version_basis", "ci_java_versions")
+    }
+    nothing["java_declared"] = "no Java version"
+    facts = {
+        key: value
+        for key, value in CHOICE_FACTS.items()
+        if key not in ("java_version", "java_version_basis", "ci_java_versions")
+    }
+    text = _analyze_text(FakeJdkContainer(), analysis=nothing, facts=facts)
+    line = next(line for line in text.splitlines() if "java version to use" in line)
+    assert line.startswith("☕ java version to use: none chosen")
+    assert "Builds run on" not in text
+    assert "did not succeed" not in text
 
 
 # --- the env answer and the tool description ------------------------------------------

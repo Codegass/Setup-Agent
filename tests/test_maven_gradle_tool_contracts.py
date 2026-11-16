@@ -985,7 +985,7 @@ def test_maven_tool_installs_then_uses_resolved_default_executable():
     )
     tool = MavenTool(orchestrator, toolchain_manager=toolchain_manager)
     install_calls = []
-    tool._install_maven = lambda: install_calls.append(True) or ToolResult.completed_success(
+    tool._install_maven = lambda *args: install_calls.append(True) or ToolResult.completed_success(
         output="Maven installed",
     )
     tool._record_test_summary = lambda *args, **kwargs: None
@@ -1016,7 +1016,7 @@ def test_maven_tool_does_not_use_raw_path_after_install_when_manager_cannot_reso
     toolchain_manager = EmptyToolchainManager()
     tool = MavenTool(orchestrator, toolchain_manager=toolchain_manager)
     install_calls = []
-    tool._install_maven = lambda: install_calls.append(True) or ToolResult.completed_success(
+    tool._install_maven = lambda *args: install_calls.append(True) or ToolResult.completed_success(
         output="Maven installed",
     )
 

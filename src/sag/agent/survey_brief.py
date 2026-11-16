@@ -18,6 +18,10 @@ from sag.tools.internal.java_versions import JAVA_CHOICE_BASIS_TEXT
 
 SURVEY_LINE_PREFIX = "Survey: "
 MAX_SURVEY_BRIEF_CHARS = 900
+# The analyze answer's fact-sheet metadata key for what builds run on now. The
+# `project` facade adds it from the hold's state; the engine renders it at the
+# end of the fact sheet's java line (the fact sheet itself states facts only).
+JAVA_HOLD_SENTENCE_KEY = "java_hold_sentence"
 
 _CLOSING_LINE = (
     "Survey: these are observed facts recorded by the harness, not a plan or a runner choice."

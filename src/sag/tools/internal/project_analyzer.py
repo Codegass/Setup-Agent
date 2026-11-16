@@ -1,6 +1,8 @@
 """Project analyzer tool for physical project surveying."""
 
+import json
 import re
+import shlex
 from collections.abc import Mapping
 from typing import Any, Dict, List, Optional
 
@@ -23,6 +25,7 @@ from sag.agent.physical_survey import normalize_java_version as _normalize_java_
 from sag.agent.physical_survey import path_exists as _path_exists
 from sag.agent.physical_survey import root_has_installable_package as _root_has_installable_package
 from sag.project_fact_sheet import (
+    is_project_fact_sheet_metadata,
     project_analysis_error_metadata,
     project_fact_sheet_metadata,
     serialize_project_analysis_error,
@@ -37,6 +40,13 @@ from sag.testcases.catalog import (
 from ..base import BaseTool, ToolResult
 
 PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
+
+# The fact sheet the last survey of the checkout gave, with what it was
+# surveyed from. A `project analyze` call answers from it, instead of
+# surveying the same checkout again, when the checkout is certainly the one
+# that survey read (`ProjectAnalyzerTool._answer_from_survey`).
+SURVEY_ANSWER_PATH = "/workspace/.setup_agent/survey_answer.json"
+SURVEY_ANSWER_SCHEMA_VERSION = 1
 
 
 # Bumped when the survey's fact semantics change: an older-version manifest is
@@ -94,7 +104,10 @@ PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
 # v17: the survey facts say whether the pre-flight holds the JDK choice
 # (java_choice_held). A v16 trunk has no such fact, so its sites would say
 # builds run on a choice the pre-flight leaves unheld: it is re-surveyed once.
-SURVEY_FACTS_VERSION = 17
+# v18: a documented `Java 1.N` is recorded as Java N (logging-flume's README
+# "Java 1.8" was recorded as "1"). A v17 trunk may carry the wrong major, so
+# it is re-surveyed once.
+SURVEY_FACTS_VERSION = 18
 
 
 def _project_recommendation_coordinates(rec):
@@ -339,7 +352,7 @@ class ProjectAnalyzerTool(BaseTool):
                 # skipped the env-summary retry forever).
                 return "present"
 
-            analysis = self._perform_comprehensive_analysis(validated)
+            analysis, tree_clean = self._survey_checkout(validated)
             if not self._is_analysis_valid(analysis):
                 return "failed"
             if self.context_manager is not None:
@@ -374,6 +387,9 @@ class ProjectAnalyzerTool(BaseTool):
                 # None (probe down) is equality — a non-None mismatch in either
                 # direction means the readback is not this survey's write.
                 return "failed"
+            self._remember_answer(
+                validated, analysis, tree_clean and self.context_manager is not None
+            )
             return "created"
         except Exception as exc:
             logger.warning(f"framework survey failed: {exc}")
@@ -481,8 +497,19 @@ class ProjectAnalyzerTool(BaseTool):
 
                 logger.info(f"✅ Using validated project path: {validated_path}")
 
+                # The survey this checkout already had answers, when the
+                # checkout is certainly the one it read (the same text as a
+                # fresh survey; the trunk it updated is current).
+                if update_context and self.context_manager is not None:
+                    answered = self._answer_from_survey(validated_path)
+                    if answered is not None:
+                        return ToolResult.completed_success(
+                            output=serialize_project_fact_sheet(answered),
+                            metadata=answered,
+                        )
+
                 # Step 2: Perform comprehensive analysis
-                analysis_result = self._perform_comprehensive_analysis(validated_path)
+                analysis_result, tree_clean = self._survey_checkout(validated_path)
 
                 # Step 3: Validate analysis results
                 if not self._is_analysis_valid(analysis_result):
@@ -511,6 +538,11 @@ class ProjectAnalyzerTool(BaseTool):
                         reason=requirements_problem,
                     )
 
+                self._remember_answer(
+                    validated_path,
+                    analysis_result,
+                    tree_clean and analysis_result.get("context_updated") is True,
+                )
                 fact_sheet = self._facts_projected_metadata(analysis_result)
                 return ToolResult.completed_success(
                     output=serialize_project_fact_sheet(fact_sheet),
@@ -528,6 +560,124 @@ class ProjectAnalyzerTool(BaseTool):
                 "ANALYSIS_EXCEPTION",
                 exception_type=type(e).__name__,
             )
+
+    def _tree_unchanged(self, validated: str) -> Optional[bool]:
+        """Whether the checkout's working tree holds exactly its HEAD: no
+        modified, staged, new or ignored file (`git status --porcelain
+        --ignored` prints nothing). None when git cannot say."""
+        orchestrator = self.docker_orchestrator
+        try:
+            result = orchestrator.execute_command(
+                f"git -C {shlex.quote(validated)} --no-optional-locks status --porcelain --ignored"
+            ) or {}
+        except Exception as exc:
+            logger.debug(f"working tree state unavailable: {exc}")
+            return None
+        if result.get("exit_code") != 0 or result.get("success") is False:
+            return None
+        return not str(result.get("output") or "").strip()
+
+    def _survey_checkout(self, validated: str) -> tuple[Dict[str, Any], bool]:
+        """Survey the checkout: (the analysis, whether the working tree held
+        exactly its HEAD before and after the survey read it)."""
+        before = self._tree_unchanged(validated)
+        analysis = self._perform_comprehensive_analysis(validated)
+        after = self._tree_unchanged(validated) if before is True else None
+        return analysis, before is True and after is True
+
+    def _remember_answer(self, validated: str, analysis: Dict[str, Any], usable: bool) -> None:
+        """Keep the fact sheet this survey gives, and what it was surveyed
+        from, for the next analyze call (``usable`` False keeps a record that
+        never answers, so an older survey's cannot either). Never raises."""
+        from sag.utils.container_io import write_container_text_atomic
+
+        record: Dict[str, Any] = {
+            "schema_version": SURVEY_ANSWER_SCHEMA_VERSION,
+            "analyzer_version": SURVEY_FACTS_VERSION,
+            "project_path": validated,
+            "usable": bool(usable),
+        }
+        if usable:
+            record.update(
+                {
+                    "config_fingerprint": analysis.get("config_fingerprint"),
+                    "target_sha": analysis.get("target_sha"),
+                    "document_map_fingerprint": analysis.get("document_map_fingerprint"),
+                    # What a fresh analyze answers: the trunk it updated is current.
+                    "fact_sheet": self._facts_projected_metadata(
+                        {**analysis, "context_updated": True, "context_error": None}
+                    ),
+                }
+            )
+        try:
+            write_container_text_atomic(
+                self.docker_orchestrator,
+                SURVEY_ANSWER_PATH,
+                json.dumps(record, sort_keys=True),
+                validate_json=True,
+            )
+        except Exception as exc:
+            logger.debug(f"survey answer not kept: {exc}")
+
+    def _answer_from_survey(self, validated: str) -> Optional[Dict[str, Any]]:
+        """The fact sheet the last survey gave, when the checkout is certainly
+        the one it read; None otherwise (then the caller surveys again).
+
+        Certain means all of: that survey ran on a working tree holding
+        exactly its HEAD, at the HEAD the checkout is at now, and the tree
+        still holds exactly that HEAD (`git status --porcelain --ignored`
+        prints nothing, so no file in the checkout differs from the commit);
+        the digest of the files the survey reads, which also covers the
+        parent POMs beside the checkout, is unchanged; the manifest and the
+        trunk still carry that survey's stamps. Any of these that cannot be
+        read is not certain. The cost is a handful of container commands (a
+        file read, `git rev-parse`, one digest, `git status`, the manifest
+        and document-map reads), against a survey of 29 s to 543 s.
+        """
+        from sag.agent.invocation_receipts import target_sha
+        from sag.agent.physical_survey import config_fingerprint
+        from sag.runtime.container_io import read_container_text
+
+        orchestrator = self.docker_orchestrator
+        try:
+            raw = read_container_text(orchestrator, SURVEY_ANSWER_PATH, exact_bytes=True)
+            record = json.loads(raw) if raw else None
+            if not (
+                isinstance(record, dict)
+                and record.get("schema_version") == SURVEY_ANSWER_SCHEMA_VERSION
+                and record.get("analyzer_version") == SURVEY_FACTS_VERSION
+                and record.get("project_path") == validated
+                and record.get("usable") is True
+                and is_project_fact_sheet_metadata(record.get("fact_sheet"))
+            ):
+                return None
+            fingerprint = record.get("config_fingerprint")
+            sha = record.get("target_sha")
+            if not fingerprint or not sha:
+                return None
+            if target_sha(orchestrator.execute_command, validated) != sha:
+                return None
+            if self._tree_unchanged(validated) is not True:
+                return None
+            if config_fingerprint(orchestrator, validated) != fingerprint:
+                return None
+            if not self._trunk_survey_current(validated, fingerprint, sha):
+                return None
+            stamps = {
+                "config_fingerprint": fingerprint,
+                "target_sha": sha,
+                "document_map_fingerprint": record.get("document_map_fingerprint"),
+            }
+            if self._live_build_requirements_problem(validated, stamps) is not None:
+                return None
+        except Exception as exc:
+            logger.debug(f"survey answer not usable: {exc}")
+            return None
+        logger.info(
+            f"project analyze answered from the survey of {validated} at {sha}: "
+            "the working tree holds exactly that commit and the surveyed files are unchanged"
+        )
+        return dict(record["fact_sheet"])
 
     def _live_build_requirements_problem(
         self,

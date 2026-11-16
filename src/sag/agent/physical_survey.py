@@ -308,6 +308,16 @@ def analyze_project_structure(orch, project_path: str) -> Dict[str, Any]:
     return structure
 
 
+def documented_java_major(version: str) -> str:
+    """The Java major a documented version names: `1.8` is 8, `1.7` is 7
+    (Java's old `1.N` spelling of major N); `8`, `11` and `17.0.2` are their
+    first number."""
+    parts = str(version or "").split(".")
+    if len(parts) > 1 and parts[0] == "1" and parts[1].isdigit():
+        return str(int(parts[1]))
+    return parts[0]
+
+
 def analyze_documentation(orch, project_path: str) -> Dict[str, Any]:
     """分析项目文档，提取关键信息"""
     documentation = {
@@ -340,16 +350,16 @@ def analyze_documentation(orch, project_path: str) -> Dict[str, Any]:
     if readme_content:
         # 提取 Java 版本要求
         java_patterns = [
-            r"Java\s+(\d+)",
-            r"JDK\s+(\d+)",
-            r"java\.version.*?(\d+)",
-            r"requires.*Java\s+(\d+)",
+            r"Java\s+(\d+(?:\.\d+)?)",
+            r"JDK\s+(\d+(?:\.\d+)?)",
+            r"java\.version.*?(\d+(?:\.\d+)?)",
+            r"requires.*Java\s+(\d+(?:\.\d+)?)",
         ]
 
         for pattern in java_patterns:
             match = re.search(pattern, readme_content, re.IGNORECASE)
             if match:
-                documentation["java_version_requirement"] = match.group(1)
+                documentation["java_version_requirement"] = documented_java_major(match.group(1))
                 break
 
         # 提取构建命令 - 清理markdown格式

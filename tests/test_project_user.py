@@ -479,7 +479,9 @@ def test_maven_and_gradle_installs_stay_root():
     orchestrator = _UserPythonOrchestrator()
     MavenTool(orchestrator)._install_maven()
     GradleTool(orchestrator)._install_gradle("/workspace/project")
-    assert len([c for c, _ in orchestrator.flags if "apt-get" in c]) == 3
+    # Maven comes from the provision route's Apache download, Gradle from apt.
+    assert any("apache-maven-" in c and "tar -xzf" in c for c, _ in orchestrator.flags)
+    assert len([c for c, _ in orchestrator.flags if "apt-get" in c]) == 1
     assert _flagged(orchestrator) == []
 
 

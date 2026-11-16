@@ -239,6 +239,25 @@ def record_build_without_success(orchestrator: Any, major: Any) -> bool:
     return _record(orchestrator, "builds_without_success", major)
 
 
+# The Maven tool's code for a build Maven's own version contract refused (an
+# enforcer `requireMavenVersion` rule, the Maven a plugin requires): the build
+# stopped because of the Maven that ran it, before any compiler ran.
+MAVEN_VERSION_CONTRACT_ERROR = "MAVEN_VERSION_ERROR"
+
+
+def refused_by_maven_version(error_code: Any) -> bool:
+    """Whether a build that did not succeed was refused for the Maven that ran
+    it, not for the JDK it ran on.
+
+    Such a build is not recorded as a build without success: it says nothing
+    about the held JDK, so the hold stands. Only the tool's own classification
+    counts (``MAVEN_VERSION_ERROR``); a build that failed before compilation
+    for another reason (an enforcer rule on the Java version among them) still
+    ends the hold.
+    """
+    return error_code == MAVEN_VERSION_CONTRACT_ERROR
+
+
 def record_failed_install(orchestrator: Any, major: Any) -> bool:
     """Installing or activating Java ``major`` failed."""
     return _record(orchestrator, "failed_installs", major)
