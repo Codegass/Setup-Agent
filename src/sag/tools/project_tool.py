@@ -7,10 +7,16 @@ from typing import Any, Dict, Mapping, Optional
 
 from loguru import logger
 
-from sag.agent.survey_brief import has_java_choice, render_java_choice
+from sag.agent.survey_brief import has_java_choice, hold_sentence, render_java_choice
 
 from .base import BaseTool, ToolResult
-from .internal.java_hold import majors_differ, read_hold_state, released, task_java_major
+from .internal.java_hold import (
+    hold_view,
+    majors_differ,
+    read_hold_state,
+    released,
+    task_java_majors,
+)
 from .internal.java_versions import java_major
 
 # SystemTool routes a provision by which parameter is present, and it has one
@@ -42,8 +48,10 @@ class ProjectTool(BaseTool):
                 "analyze (survey the project; persist build facts) | "
                 "env (validate, register, and activate a runtime executable; "
                 "tool + executable [+ env]). JDK and Maven provisioning registers and activates "
-                "the installation; installing another JDK changes the active JVM. Use env to "
-                "switch between installed runtimes as required by each task step."
+                "the installation; installing another JDK changes the active JVM, but Maven "
+                "builds run on the JDK the java version line names until a build on it has "
+                "failed. Use env to switch between installed runtimes as required by each task "
+                "step."
             ),
         )
         self.setup_tool = setup_tool
@@ -125,8 +133,8 @@ class ProjectTool(BaseTool):
                 # there, carries the same java line, from the survey.
                 facts = self._survey_facts()
                 if facts:
-                    hold_ended, task_major = self._hold_view(facts)
-                    line = render_java_choice(facts, released=hold_ended, task_major=task_major)
+                    release, task_major = self._hold_view(facts)
+                    line = render_java_choice(facts, released=release, task_major=task_major)
                     if line:
                         result.output = (result.output or "").rstrip("\n") + f"\n☕ {line}\n"
             return result
@@ -220,7 +228,10 @@ class ProjectTool(BaseTool):
             return result
         if verb == "analyze":
             kwargs.setdefault("action", "analyze")
-            return delegate.execute(**kwargs)
+            result = delegate.execute(**kwargs)
+            if isinstance(result, ToolResult) and result.succeeded and result.output:
+                result.output = self._with_hold_sentence(result.output)
+            return result
         # env: EnvTool's vocabulary is inspect|register|activate|block|clear;
         # register is its "set env vars/executables" verb (there is no "set").
         # The public facade is the one-step recovery surface taught to the
@@ -240,13 +251,25 @@ class ProjectTool(BaseTool):
             )
         kwargs.setdefault("action", "register")
         kwargs["activate"] = True
-        return delegate.execute(**kwargs)
+        result = delegate.execute(**kwargs)
+        if (
+            isinstance(result, ToolResult)
+            and result.succeeded
+            and str(kwargs.get("tool") or "").strip().lower() == "java"
+            and kwargs.get("action") in ("register", "activate")
+        ):
+            note = self._activated_note()
+            if note:
+                result.output = "\n".join([(result.output or "").rstrip("\n"), note])
+        return result
 
     def _orchestrator(self) -> Any:
         for delegate, name in (
             (self.system_tool, "docker_orchestrator"),
             (self.analyzer_tool, "docker_orchestrator"),
             (self.setup_tool, "orchestrator"),
+            (self.env_tool, "orchestrator"),
+            (self.env_tool, "docker_orchestrator"),
         ):
             orchestrator = getattr(delegate, name, None)
             if orchestrator is not None:
@@ -273,35 +296,76 @@ class ProjectTool(BaseTool):
             logger.debug(f"survey facts unavailable to the project tool: {exc}")
             return {}
 
-    def _hold_view(self, facts: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+    def _hold_view(self, facts: Mapping[str, Any]) -> tuple[Optional[str], Any]:
+        return hold_view(self._orchestrator(), facts.get("java_version"))
+
+    def _with_hold_sentence(self, output: str) -> str:
+        """The analyze answer's java line, with what builds run on now."""
+        lines = output.split("\n")
+        index = next(
+            (i for i, line in enumerate(lines) if line.startswith("☕ java version to use")),
+            None,
+        )
+        if index is None:
+            return output
+        facts = self._survey_facts()
+        if not facts:
+            return output
+        release, task_major = self._hold_view(facts)
+        sentence = hold_sentence(facts, released=release, task_major=task_major)
+        if sentence:
+            lines[index] = f"{lines[index].rstrip()}. {sentence}"
+        return "\n".join(lines)
+
+    def _held(self) -> tuple[Optional[str], str]:
+        """(the JDK major builds are held on now, which JDK that is in words),
+        or (None, "") when nothing is held."""
         orchestrator = self._orchestrator()
         if orchestrator is None:
-            return False, None
-        task_major = task_java_major(orchestrator)
-        held = task_major or facts.get("java_version")
+            return None, ""
+        facts = self._survey_facts()
+        # Only a Maven survey's requirements are held (the Gradle path forces
+        # its build file's major); its facts carry the declared range.
+        if not (facts.get("java_declared") or facts.get("java_version_basis")):
+            return None, ""
+        task_majors = task_java_majors(orchestrator)
+        if len(task_majors) > 1:
+            return None, ""
+        if task_majors:
+            held, which = task_majors[0], "the JDK the pinned task's steps run on"
+        elif has_java_choice(facts):
+            held, which = str(facts["java_version"]), "the JDK SAG chose"
+        else:
+            return None, ""
         state = read_hold_state(orchestrator)
-        return bool(held and state and released(state, held)), task_major
+        if state is None or released(state, held):
+            return None, ""
+        return held, which
 
     def _held_note(self, requested: Any) -> str:
         """What builds run on, when the model installed another major than the held one."""
-        orchestrator = self._orchestrator()
-        task_major = task_java_major(orchestrator) if orchestrator is not None else None
-        if task_major:
-            held, which = task_major, "the JDK the pinned task's steps run on"
-        else:
-            facts = self._survey_facts()
-            if not has_java_choice(facts):
-                return ""
-            held, which = str(facts["java_version"]), "the JDK SAG chose"
-        if not majors_differ(requested, held):
-            return ""
-        state = read_hold_state(orchestrator) if orchestrator is not None else None
-        if state is None or released(state, held):
+        held, which = self._held()
+        if not held or not majors_differ(requested, held):
             return ""
         return (
             f"Builds run on Java {held}, {which}, until a build on it has failed; "
             f"the JDK just installed (Java {java_major(str(requested)) or requested}) "
             "stays available."
+        )
+
+    def _activated_note(self) -> str:
+        """What builds run on, when `env` activated another Java major than the held one."""
+        held, which = self._held()
+        if not held:
+            return ""
+        from .internal.build_preflight import active_java_runtime
+
+        active = active_java_runtime(self._orchestrator()).get("major")
+        if not active or not majors_differ(active, held):
+            return ""
+        return (
+            f"Builds run on Java {held}, {which}, until a build on it has failed; "
+            f"the runtime just activated (Java {active}) stays available."
         )
 
     @staticmethod

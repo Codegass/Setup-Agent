@@ -1044,7 +1044,11 @@ class ProjectSetupTool(BaseTool):
                     outcome = JdkPreflight(self.orchestrator).run(
                         java_version, requirements=requirements
                     )
-                    if outcome.mismatch or (outcome.unknown and not outcome.matched):
+                    # A JDK the hold made active satisfies the call as a
+                    # matching one does (the toolchain note alone does not
+                    # make it unknown).
+                    satisfied = outcome.matched or outcome.provisioned
+                    if outcome.mismatch or (outcome.unknown and not satisfied):
                         return {
                             "success": False,
                             "error": outcome.narration,
@@ -1061,7 +1065,11 @@ class ProjectSetupTool(BaseTool):
                         self._provision_required_maven_if_needed(directory)
                     return {
                         "success": bool(installed.get("success")),
-                        "installed": "Maven; active Java preserved after constraint verification",
+                        "installed": (
+                            f"Maven; Java {outcome.active_version} made active by the pre-flight"
+                            if outcome.provisioned
+                            else "Maven; active Java preserved after constraint verification"
+                        ),
                         "error": (
                             None
                             if installed.get("success")
@@ -2160,8 +2168,10 @@ Project Setup Tool Usage Examples:
 
 1. Clone a repository (read-only Java version DETECTION; nothing is installed):
    project_setup(action="clone", repository_url="https://github.com/apache/tika.git")
-   # Reports "Java Version Required: 17" and stops. Install it explicitly with
-   # project(action='provision', java_version='17').
+   # Detects the Java requirements and stops; the `project` facade's clone
+   # answer adds the survey's java line ("java version to use: 17 ... Builds run
+   # on Java 17 until a build on it has failed."). Install another JDK
+   # explicitly with project(action='provision', java_version='21').
 
 2. Clone with specific options:
    project_setup(action="clone", repository_url="https://github.com/user/repo.git",

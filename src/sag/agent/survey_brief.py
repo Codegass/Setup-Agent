@@ -126,29 +126,57 @@ def has_java_choice(facts: Mapping[str, Any]) -> bool:
 
 
 def render_java_choice(
-    facts: Mapping[str, Any], *, released: bool = False, task_major: Any = None
+    facts: Mapping[str, Any],
+    *,
+    released: Any = False,
+    task_major: Any = None,
+    with_hold: bool = True,
 ) -> str:
     """One line: the JDK to use and why, with what the CI and the build files say.
 
     The Maven survey records a choice basis and the declared range; a fact set
     without them (Gradle, or an older survey) keeps the build-config number and
     adds the CI's JDKs when known. With a choice, the line ends with what will
-    happen: builds run on it until a build on it has failed (``released``: one
-    has, so a JDK the model provisions is kept). A bound pinned task's launcher
-    JDK (``task_major``) is the one builds run on.
+    happen: builds run on it until a build on it has failed (``released``: the
+    hold has ended, "build" or "install" saying how, so a JDK the model
+    provisions is kept). A bound pinned task's launcher JDK (``task_major``)
+    is the one builds run on; several (a tuple) hold nothing. ``with_hold``
+    False leaves the sentence out, for a caller that adds it from the hold's
+    state (`hold_sentence`).
     """
     body = _java_choice_body(facts)
-    sentence = _hold_sentence(facts, released=released, task_major=task_major)
+    if not with_hold:
+        return body
+    sentence = hold_sentence(facts, released=released, task_major=task_major)
     return f"{body}. {sentence}" if body and sentence else body
 
 
-def _hold_sentence(facts: Mapping[str, Any], *, released: bool, task_major: Any) -> str:
+# What `describe_declared_java` says when no range bounds the JDK.
+_NO_RANGE_WORDS = frozenset(
+    {"a Java range SAG cannot read", "Java bounds that contradict each other", "no Java version"}
+)
+
+
+def hold_sentence(
+    facts: Mapping[str, Any], *, released: Any = False, task_major: Any = None
+) -> str:
+    """The java line's closing sentence: what builds run on ("" without a choice)."""
     if not has_java_choice(facts):
         return ""
+    declared = facts.get("java_declared")
+    # The line already names the range; the release sentence refers to it.
+    in_range = (
+        ""
+        if _has(declared)
+        and str(declared) not in _NO_RANGE_WORDS
+        and not facts.get("java_unresolved")
+        else None
+    )
     return java_line_sentence(
         _text(facts["java_version"], 40),
         released_now=released,
-        task_major=str(task_major) if task_major else None,
+        task_major=task_major,
+        declared=in_range,
     )
 
 
@@ -203,7 +231,7 @@ def _java_choice_body(facts: Mapping[str, Any]) -> str:
 def render_java_survey_line(
     facts: Mapping[str, Any],
     *,
-    released: bool = False,
+    released: Any = False,
     task_major: Any = None,
     limit: Any = None,
 ) -> str:
@@ -217,7 +245,7 @@ def render_java_survey_line(
     body = _java_line(facts)
     if not body:
         return ""
-    sentence = _hold_sentence(facts, released=released, task_major=task_major)
+    sentence = hold_sentence(facts, released=released, task_major=task_major)
     room = _LINE_CAP if limit is None else int(limit)
     if sentence:
         room = min(_LINE_CAP, room - len(sentence) - 2) if limit is not None else _LINE_CAP
@@ -286,7 +314,7 @@ def _cut(line: str, limit: int) -> str:
 
 
 def render_survey_brief(
-    environment_summary: Any, *, released: bool = False, task_major: Any = None
+    environment_summary: Any, *, released: Any = False, task_major: Any = None
 ) -> List[str]:
     """The survey facts as ``Survey: `` lines, at most 900 characters in all.
 

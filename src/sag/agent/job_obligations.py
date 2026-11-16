@@ -1255,16 +1255,16 @@ def settle_open_obligations(
 
 
 def note_terminal_exit(orchestrator: Any, obligation: Mapping[str, Any], exit_code: int) -> None:
-    """A detached build of this run that exited non-zero ends the hold on its JDK.
+    """A detached build that exited non-zero ends the hold on its JDK.
 
-    The JDK it ran on is the one its dispatch recorded. An obligation another
-    run left behind says nothing about this run's hold. Never raises.
+    The JDK it ran on is the one its dispatch recorded. The hold belongs to
+    the container, so a build an earlier command in it left running counts
+    too. Never raises.
     """
     try:
-        from sag.agent.invocation_receipts import active_receipt_run_id
         from sag.tools.internal.java_hold import record_build_without_success
 
-        if exit_code == 0 or obligation.get("run_id") != active_receipt_run_id():
+        if exit_code == 0:
             return
         major = (obligation.get("effective_jdk") or {}).get("major")
         if major:

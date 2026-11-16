@@ -347,7 +347,9 @@ def render_project_fact_sheet(metadata: Mapping[str, Any]) -> str:
 
     if metadata.get("java_version_basis") or metadata.get("java_declared"):
         # The Maven survey's choice: what to use, why, and the alternatives.
-        output += f"☕ {render_java_choice(metadata)}\n"
+        # What builds run on depends on the hold's state, which the `project`
+        # facade adds (the fact sheet states the survey's facts only).
+        output += f"☕ {render_java_choice(metadata, with_hold=False)}\n"
     else:
         if metadata.get("java_version"):
             output += f"☕ Java Version: {_fact_atom(metadata['java_version'])}\n"

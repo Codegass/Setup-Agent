@@ -759,3 +759,16 @@ def test_an_existing_job_poll_of_an_owed_obligation_stays_silent(monkeypatch):
 
     assert engine._capture_job_barrier_from_result() is True
     assert "job_barrier_integrity_failure" not in engine.run_evidence_state.conflicts
+
+
+def test_a_build_the_stall_controller_killed_is_told_to_the_jdk_hold(monkeypatch):
+    result = _confirmed_stall_cleanup_result(code="killed_after_leader_exit")
+    engine, _orchestrator = _stalled_engine(monkeypatch, result, exit_code=143)
+    noted = []
+    engine._note_controller_ended_build = lambda job, outcome: noted.append(
+        (job.get("job_id"), outcome)
+    )
+
+    engine._drain_job_barrier(now=lambda: 0.0, sleep=lambda _seconds: None)
+
+    assert noted == [(JOB, result)]

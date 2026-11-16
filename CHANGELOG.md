@@ -8,6 +8,58 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The held JDK choice, after review (2026-11-16)
+
+- **What ended the hold belongs to the container.** `continue` and `run` each
+  start their own evidence run id in the same container, so a hold tied to the
+  run id started again in every later command and switched its first build
+  back to a JDK that had already failed. `java_hold.json` (schema 2) now keeps
+  no run id: every command in a container shares what ended the hold there,
+  as it shares the runner floors stored there, and a fresh container starts
+  held. A pinned task's JDK no longer confirms a stored runner floor's record
+  that names another JDK.
+- **A task on several JDKs holds nothing.** A pinned task whose steps name
+  different JDKs held the first step's JDK at every build, so a later step
+  could not run on its own; now nothing is held for it (neither the task's nor
+  the survey's), and the java line says so.
+- **Only a build that ran ends the hold, and only one on the held major.** The
+  build facade and the Maven tool record a failed build only when the runner
+  was started (`runner_dispatched` is true): a refusal before any Maven ran (a
+  Maven version not installed, no pom.xml) no longer ends the hold. A build
+  that finished inside the soft window (`completed_detached`) now counts. After
+  a failed install the build runs on another JDK; its failure is no longer
+  reported as "This build on Java N did not succeed", and the java line says
+  `Java N could not be installed` instead of naming a failed
+  build.
+- **No choice is a match again.** With nothing declared and nothing named, an
+  active JDK is judged inside the range as before, with no "no proved
+  installable JDK candidate" line in every build (sling-commons-mime and
+  sling-commons-osgi in the development set). A CI or version-file choice the
+  resolved declarations exclude (an enforcer floor above every JDK the CI
+  launches on, with another declaration unresolved) is not held: the active
+  JDK is preserved as before. After the hold has ended, a JDK outside the
+  declared range is replaced under a line that names the range as the reason
+  (`Java 11 is outside the declared range (17 or newer); installing Java 21:
+  ...`), and the release sentences say which JDK is kept: `a JDK you provision
+  inside the declared range (17 or newer) is kept`.
+- **The analyze and env answers say what builds run on.** The fact sheet's
+  java line states the survey's facts only; the `project` facade adds the
+  sentence from the hold's state, so the analyze answer names a pinned task's
+  JDK and shows a release like every other site. A `project env` activation of
+  another Java major than the held one, and the tool description, now say that
+  Maven builds run on the chosen JDK until a build on it has failed.
+  `install_dependencies` succeeds when the hold made the choice active.
+- **The CI reader reads only an assignment as setting `JAVA_HOME`.** `echo
+  JAVA_HOME=$JAVA_HOME` no longer drops a build step; `env JAVA_HOME=...`,
+  assignments after other assignments or after `&&`, `then` and `do` still
+  count as setting it. A step that writes `JAVA_HOME` to `$GITHUB_ENV` leaves
+  the launcher unknown until the next unconditional setup step, and a
+  job-level or workflow-level `env: JAVA_HOME` makes its build steps count
+  nothing. The 32-project table is unchanged.
+- **The survey version is 16**, so a manifest written by the earlier CI reader
+  (with toolchain-only JDKs among its CI majors) is surveyed again instead of
+  having its choice held.
+
 ### The chosen JDK is the one the build runs on, until a build on it has failed (2026-11-16)
 
 - **The build pre-flight holds the choice.** For a Maven project the JDK SAG

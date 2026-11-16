@@ -3,9 +3,10 @@
 The pre-flight holds the survey's choice: the required major is the choice
 and the active JDK matches only when it is that major. A pinned task's JDK
 comes first, a floor the build tool printed next, the hold last. The hold ends
-for the rest of the run after a build on the chosen major has not succeeded,
-or after installing it failed; then an active JDK inside the declared range is
-kept again. The state lives in the container, tied to the run.
+after a build on the chosen major has not succeeded, or after installing it
+failed; then an active JDK inside the declared range is kept again. The state
+lives in the container: every command run in it (setup, continue, run) shares
+it, and a fresh container starts held.
 """
 
 from __future__ import annotations
@@ -60,7 +61,8 @@ def test_an_active_jdk_inside_the_range_is_replaced_by_the_choice_and_the_line_s
     assert outcome.narration == (
         "[pre-flight] This build runs on Java 17: the project's CI builds and tests on it "
         "(.github/workflows/maven.yml). Java 11 was active; Java 17 is now active. After a "
-        "build on Java 17 has failed, a JDK you provision is kept."
+        "build on Java 17 has failed, a JDK you provision inside the declared range (8 or newer) "
+        "is kept."
     )
     # No build-file source is claimed for a CI choice.
     assert "Required:" not in outcome.narration
@@ -144,9 +146,10 @@ def test_a_failed_install_of_the_chosen_major_ends_the_hold_and_the_build_still_
     assert outcome.narration.startswith(
         "[pre-flight] This build should run on Java 17: the project's CI builds and tests on it"
     )
-    assert "the build runs on Java 11, and from now on a JDK you provision is kept" in (
-        outcome.narration
-    )
+    assert (
+        "the build runs on Java 11, and from now on a JDK you provision inside the declared "
+        "range (8 or newer) is kept"
+    ) in outcome.narration
     assert read_hold_state(orch)["failed_installs"] == ["17"]
     # The next build does not try again: the in-range active JDK is kept.
     outcome = JdkPreflight(orch).run(None, requirements=_requirements(), manifest=MANIFEST)
@@ -185,28 +188,31 @@ def test_no_choice_holds_nothing():
     assert _installs(orch) == []
 
 
-def test_the_release_survives_a_new_engine_in_the_same_container_and_not_a_new_run():
-    def run(run_id, body):
-        context = contextvars.copy_context()
-        return context.run(lambda: (set_active_receipt_run_id(run_id), body())[1])
+def _as_run(run_id, body):
+    context = contextvars.copy_context()
+    return context.run(lambda: (set_active_receipt_run_id(run_id), body())[1])
 
+
+def test_the_release_survives_a_new_command_in_the_same_container():
+    # `continue` and `run` each start their own evidence run id in the same
+    # container; what ended the hold is a fact about that container.
     orch = FakeJdkContainer(installed=("11", "17"), linked_major="11")
-    run("run-a", lambda: record_build_without_success(orch, "17"))
+    _as_run("setup-run", lambda: record_build_without_success(orch, "17"))
     stored = json.loads(orch.files[JAVA_HOLD_PATH])
-    assert stored["run_id"] == "run-a"
     assert stored["builds_without_success"] == ["17"]
-    # The same run, a new pre-flight object (as a new engine would build).
-    same_run = run(
-        "run-a",
+    later = _as_run(
+        "run-task-run",
         lambda: JdkPreflight(orch).run(None, requirements=_requirements(), manifest=MANIFEST),
     )
-    assert same_run.matched is True and orch.resolved_major() == "11"
-    # A new run starts held.
-    new_run = run(
-        "run-b",
-        lambda: JdkPreflight(orch).run(None, requirements=_requirements(), manifest=MANIFEST),
-    )
-    assert new_run.provisioned is True and orch.resolved_major() == "17"
+    assert later.matched is True and orch.resolved_major() == "11"
+    assert later.held_major is None
+
+
+def test_a_fresh_container_starts_held():
+    orch = FakeJdkContainer(installed=("11",), linked_major="11")
+    assert JAVA_HOLD_PATH not in orch.files
+    outcome = JdkPreflight(orch).run(None, requirements=_requirements(), manifest=MANIFEST)
+    assert outcome.provisioned is True and orch.resolved_major() == "17"
 
 
 def test_a_failed_install_is_recorded_once():
@@ -270,13 +276,23 @@ def test_a_detached_build_that_exits_non_zero_on_a_major_is_recorded():
     obligation = {"run_id": active_receipt_run_id(), "effective_jdk": {"major": "17"}}
     note_terminal_exit(orch, obligation, 0)
     assert read_hold_state(orch)["builds_without_success"] == []
-    note_terminal_exit(orch, {**obligation, "run_id": "another-run"}, 1)
+    note_terminal_exit(orch, {**obligation, "effective_jdk": {}}, 1)
     assert read_hold_state(orch)["builds_without_success"] == []
-    note_terminal_exit(orch, obligation, 1)
+    # An earlier command's detached build in this container counts too.
+    note_terminal_exit(orch, {**obligation, "run_id": "another-run"}, 1)
     assert read_hold_state(orch)["builds_without_success"] == ["17"]
 
 
 # --- through the build facade --------------------------------------------------
+
+
+def _ran_and_failed(output):
+    # What the Maven tool answers for a build it dispatched and that failed.
+    from sag.tools.base import ToolResult
+
+    return ToolResult.completed_failure(
+        output=output, error="build failed", metadata={"runner_dispatched": True}
+    )
 
 _FACADE_FIXTURES = pytest.mark.usefixtures(
     "facade_contract_authority",
@@ -314,7 +330,7 @@ def test_the_facade_builds_on_the_choice_and_a_failed_build_on_it_ends_the_hold(
     _patch_provision(monkeypatch)
     orch = _facade_orch(java="11")
     backend = ScriptedBackendTool(
-        ToolResult.completed_failure(output="BUILD FAILURE: 3 tests failed"),
+        _ran_and_failed("BUILD FAILURE: 3 tests failed"),
         ToolResult.completed_success(output="BUILD SUCCESS"),
     )
     first = _tool(orch, maven=backend).execute(
@@ -327,7 +343,7 @@ def test_the_facade_builds_on_the_choice_and_a_failed_build_on_it_ends_the_hold(
     ) in first.output
     assert (
         "[pre-flight] This build on Java 17 did not succeed, so builds are no longer held on "
-        "it: from now on a JDK you provision is kept."
+        "it: from now on a JDK you provision inside the declared range (8 or newer) is kept."
     ) in first.output
     # The model provisions 11, inside the declared range: it is kept.
     orch.java = "11"
@@ -356,9 +372,283 @@ def test_the_facade_still_builds_when_the_chosen_major_cannot_be_installed(monke
     assert len(backend.calls) == 1
     assert result.succeeded
     assert "This build should run on Java 17" in result.output
-    assert "the build runs on Java 11, and from now on a JDK you provision is kept" in result.output
+    assert (
+        "the build runs on Java 11, and from now on a JDK you provision inside the declared "
+        "range (8 or newer) is kept"
+    ) in result.output
     again = _tool(orch, maven=backend).execute(
         action="compile", working_directory="/workspace/proj"
     )
     assert len(backend.calls) == 2
     assert "[pre-flight]" not in (again.output or "")
+
+
+# --- after review -----------------------------------------------------------------
+
+
+def _task(*majors):
+    return SimpleNamespace(steps=[SimpleNamespace(java_major=major) for major in majors])
+
+
+def test_a_task_whose_steps_name_two_jdks_holds_nothing():
+    # Step 2 runs on 21 and the model activated it: the pre-flight must not
+    # switch back to step 1's 17, nor to the survey's choice.
+    orch = FakeJdkContainer(installed=("17", "21"), linked_major="21")
+    orch.acceptance_task = _task(17, 21)
+    outcome = JdkPreflight(orch).run(None, requirements=_requirements(), manifest=MANIFEST)
+    assert outcome.held_major is None
+    assert outcome.matched is True
+    assert orch.resolved_major() == "21"
+    assert _installs(orch) == []
+
+
+def test_a_task_whose_steps_all_name_one_jdk_holds_it():
+    orch = FakeJdkContainer(installed=("17",), linked_major="17")
+    orch.acceptance_task = _task(11, None, 11)
+    outcome = JdkPreflight(orch).run(None, requirements=_requirements(), manifest=MANIFEST)
+    assert outcome.held_major == "11"
+    assert orch.resolved_major() == "11"
+
+
+def test_no_choice_with_an_active_jdk_is_a_match_with_no_line():
+    # sling-commons-mime's shape: nothing declared, no CI majors, Java 17 active.
+    orch = FakeJdkContainer(installed=("17",), linked_major="17")
+    nothing = _requirements(compiler_release=None, compiler_source=None, ci_java_majors=[])
+    outcome = JdkPreflight(orch).run(None, requirements=nothing)
+    assert outcome.matched is True
+    assert outcome.unknown is False
+    assert outcome.narration == ""
+
+
+def test_no_choice_and_no_active_jdk_still_says_there_is_no_candidate():
+    orch = FakeJdkContainer(installed=(), linked_major=None)
+    nothing = _requirements(compiler_release=None, compiler_source=None, ci_java_majors=[])
+    outcome = JdkPreflight(orch).run(None, requirements=nothing)
+    assert outcome.matched is False
+    assert "no proved installable JDK candidate" in outcome.narration
+
+
+def test_a_ci_choice_the_resolved_floor_excludes_is_not_held_past_unresolved_declarations():
+    # The enforcer says 17 or newer, one profile is unresolved, and the CI
+    # launches on 11 only: holding 11 would replace a working 17 with a JDK
+    # the build refuses. Today's gate stays.
+    orch = FakeJdkContainer(installed=("17",), linked_major="17")
+    requirements = _requirements(
+        runtime=[{"constraint": "[17,)", "source": "pom.xml:requireJavaVersion"}],
+        compiler_release=None,
+        compiler_source=None,
+        unresolved=["profile_activation:jdk11"],
+        ci_java_majors=["11"],
+    )
+    outcome = JdkPreflight(orch).run(None, requirements=requirements, manifest=MANIFEST)
+    assert outcome.held_major is None
+    assert "preserving the active JVM" in outcome.narration
+    assert orch.resolved_major() == "17"
+    assert _installs(orch) == []
+
+
+def test_after_the_hold_ends_an_out_of_range_jdk_is_replaced_under_a_true_header():
+    orch = FakeJdkContainer(installed=("11", "21"), linked_major="11")
+    requirements = _requirements(
+        runtime=[{"constraint": "[17,)", "source": "pom.xml:requireJavaVersion"}],
+        compiler_release=None,
+        compiler_source=None,
+        ci_java_majors=["21"],
+    )
+    record_build_without_success(orch, "21")
+    outcome = JdkPreflight(orch).run(None, requirements=requirements, manifest=MANIFEST)
+    assert outcome.provisioned is True
+    assert orch.resolved_major() == "21"
+    assert "Required:" not in outcome.narration
+    assert outcome.narration.startswith(
+        "[pre-flight] Java 11 is outside the declared range (17 or newer); installing Java 21: "
+        "the project's CI builds and tests on it (.github/workflows/maven.yml)."
+    )
+
+
+def test_the_hold_line_says_which_jdks_are_kept_when_a_range_is_declared():
+    orch = FakeJdkContainer(installed=("11",), linked_major="11")
+    requirements = _requirements(
+        runtime=[{"constraint": "[11,)", "source": "pom.xml:requireJavaVersion"}],
+        compiler_release=None,
+        compiler_source=None,
+    )
+    outcome = JdkPreflight(orch).run(None, requirements=requirements, manifest=MANIFEST)
+    assert outcome.narration.endswith(
+        "After a build on Java 17 has failed, a JDK you provision inside the declared range "
+        "(11 or newer) is kept."
+    )
+
+
+class _ControlOnly:
+    """Only what the Docker orchestrator offers for files: a shell.
+
+    No read_file, write_file or files map. The container paths are mapped to
+    a host directory, and GNU base64's flags to the host's.
+    """
+
+    def __init__(self, root, fail=False):
+        self.root = root
+        self.fail = fail
+        self.commands = []
+
+    def execute_control_command(self, command, workdir=None, timeout=None, **kwargs):
+        import subprocess
+
+        self.commands.append(command)
+        if self.fail:
+            return {"success": False, "exit_code": 255, "output": "transport down"}
+        local = command.replace("/workspace/.setup_agent", str(self.root)).replace(
+            "base64 -w 0 --", "base64 -i"
+        )
+        done = subprocess.run(["/bin/sh", "-c", local], capture_output=True, text=True)
+        # GNU `base64 -w 0` prints no newline; the host's base64 does.
+        output = (
+            done.stdout.strip()
+            if kwargs.get("truncate_output", True)
+            else done.stdout.rstrip("\n")
+        )
+        return {"success": done.returncode == 0, "exit_code": done.returncode, "output": output}
+
+    execute_command = execute_control_command
+
+
+def test_the_hold_state_goes_through_the_container_shell(tmp_path):
+    orch = _ControlOnly(tmp_path)
+    assert read_hold_state(orch)["builds_without_success"] == []
+    assert record_build_without_success(orch, "17") is True
+    on_disk = json.loads((tmp_path / "java_hold.json").read_text())
+    assert on_disk["builds_without_success"] == ["17"]
+    assert read_hold_state(orch)["builds_without_success"] == ["17"]
+    assert not (tmp_path / "java_hold.json.tmp").exists()
+
+
+def test_a_hold_state_the_shell_cannot_read_holds_nothing(tmp_path):
+    from sag.tools.internal.java_hold import held_java
+
+    orch = _ControlOnly(tmp_path, fail=True)
+    assert read_hold_state(orch) is None
+    assert held_java(orch, _requirements()) is None
+    assert record_build_without_success(orch, "17") is False
+
+
+def test_reconciling_a_detached_build_that_exited_non_zero_ends_the_hold(monkeypatch):
+    import sag.agent.job_obligations as jo
+
+    orch = FakeJdkContainer()
+    obligation = {
+        "job_id": "job-1",
+        "run_id": "some-run",
+        "effective_jdk": {"major": "17"},
+    }
+    monkeypatch.setattr(jo, "_receipt_claims", lambda execute: [])
+    monkeypatch.setattr(jo, "settlement_attempts_integrity_failure", lambda record: None)
+    monkeypatch.setattr(jo, "is_terminal_unpersisted", lambda record: False)
+    monkeypatch.setattr(jo, "process_is_live", lambda record: True)
+    monkeypatch.setattr(
+        jo,
+        "observe_detached_terminal",
+        lambda orchestrator, record: SimpleNamespace(
+            state=jo.PROCESS_TERMINAL, exit_code=1, marker_ref="marker"
+        ),
+    )
+    monkeypatch.setattr(jo, "write_obligation", lambda execute, record: True)
+    monkeypatch.setattr(jo, "settlement_is_pending", lambda record: False)
+    jo.reconcile_job_obligations(orch, obligations=[obligation])
+    assert read_hold_state(orch)["builds_without_success"] == ["17"]
+
+
+@_FACADE_FIXTURES
+def test_a_failed_build_on_another_jdk_after_a_failed_install_is_not_called_a_build_on_the_choice(
+    monkeypatch,
+):
+    from test_build_tool_preflight_integration import ScriptedBackendTool, _patch_provision, _tool
+
+    _patch_provision(monkeypatch, ok=False)
+    orch = _facade_orch(java="11")
+    backend = ScriptedBackendTool(_ran_and_failed("BUILD FAILURE: 3 tests failed"))
+    result = _tool(orch, maven=backend).execute(
+        action="compile", working_directory="/workspace/proj"
+    )
+    assert "This build should run on Java 17" in result.output
+    assert "This build on Java 17 did not succeed" not in result.output
+    state = json.loads(orch.files[JAVA_HOLD_PATH])
+    assert state["failed_installs"] == ["17"]
+    assert state["builds_without_success"] == ["11"]
+
+
+@_FACADE_FIXTURES
+def test_a_refusal_before_any_maven_ran_does_not_end_the_hold(monkeypatch):
+    from test_build_tool_preflight_integration import ScriptedBackendTool, _patch_provision, _tool
+
+    from sag.tools.base import ToolResult
+
+    _patch_provision(monkeypatch)
+    orch = _facade_orch(java="11")
+    refusal = ToolResult.completed_failure(
+        output="Maven 3.9 or newer is not installed",
+        error="maven version not resolved",
+        error_code="MAVEN_VERSION_NOT_RESOLVED",
+    )
+    result = _tool(orch, maven=ScriptedBackendTool(refusal)).execute(
+        action="compile", working_directory="/workspace/proj"
+    )
+    assert orch.java == "17"
+    assert "did not succeed" not in result.output
+    assert JAVA_HOLD_PATH not in orch.files
+
+
+@_FACADE_FIXTURES
+def test_a_successful_build_keeps_the_hold_and_the_next_build_switches_back(monkeypatch):
+    from test_build_tool_preflight_integration import ScriptedBackendTool, _patch_provision, _tool
+
+    _patch_provision(monkeypatch)
+    orch = _facade_orch(java="11")
+    backend = ScriptedBackendTool()
+    _tool(orch, maven=backend).execute(action="compile", working_directory="/workspace/proj")
+    assert orch.java == "17"
+    orch.java = "11"  # the model activates 11
+    again = _tool(orch, maven=backend).execute(
+        action="compile", working_directory="/workspace/proj"
+    )
+    assert orch.java == "17"
+    assert "This build runs on Java 17" in again.output
+
+
+@pytest.mark.parametrize(
+    ("result", "recorded"),
+    [
+        ({"exit_code": 1, "dispatch_status": "completed_detached", "runner_dispatched": True}, ["17"]),
+        ({"exit_code": 1, "runner_dispatched": True}, ["17"]),
+        ({"exit_code": 1, "dispatch_status": "running_detached", "runner_dispatched": True}, []),
+        ({"exit_code": 1}, []),
+        ({"exit_code": 1, "runner_dispatched": False}, []),
+        ({"exit_code": 0, "runner_dispatched": True}, []),
+    ],
+)
+def test_the_maven_tool_records_a_finished_failed_build(result, recorded):
+    from sag.tools.internal.maven_tool import MavenTool
+
+    orch = FakeJdkContainer()
+    tool = MavenTool.__new__(MavenTool)
+    tool.orchestrator = orch
+    tool._note_build_result(result, lambda: "17")
+    assert read_hold_state(orch)["builds_without_success"] == recorded
+
+
+def test_a_manifest_from_the_earlier_ci_reader_is_surveyed_again():
+    # v15 manifests carry CI majors that count toolchain-only JDKs; held now,
+    # they would install a JDK the CI never builds on.
+    from sag.tools.internal.project_analyzer import SURVEY_FACTS_VERSION
+
+    assert SURVEY_FACTS_VERSION >= 16
+
+
+def test_no_text_still_describes_the_kept_in_range_jdk_or_the_removed_clone_line():
+    import inspect
+
+    from sag.tools.internal import gradle_tool
+    from sag.tools.internal.project_setup_tool import ProjectSetupTool
+
+    assert "Java Version Required" not in ProjectSetupTool.get_usage_example(None)
+    assert "the pre-flight keeps an in-range JDK" not in inspect.getsource(gradle_tool)

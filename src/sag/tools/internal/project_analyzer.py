@@ -86,7 +86,12 @@ PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
 # v15: the survey reads the repository's CI configuration and chooses the JDK
 # from it (ci_java_versions, java_version_basis). A v14 manifest chose the
 # lowest declared version and carries no CI facts, so it is re-surveyed.
-SURVEY_FACTS_VERSION = 15
+# v16: the CI majors are the JDKs a tested build is launched on (a JDK a job
+# installs only as a Maven toolchain no longer counts), and the build
+# pre-flight now holds the choice made from them. A v15 manifest counted the
+# toolchain JDKs, so holding its choice could install a JDK the CI never
+# builds on: it is re-surveyed once.
+SURVEY_FACTS_VERSION = 16
 
 
 def _project_recommendation_coordinates(rec):

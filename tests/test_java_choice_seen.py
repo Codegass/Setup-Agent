@@ -64,7 +64,36 @@ def test_the_java_line_says_what_will_happen_with_the_choice():
 
 def test_after_the_hold_ends_the_java_line_says_a_provisioned_jdk_is_kept():
     assert render_java_choice(CHOICE_FACTS, released=True).endswith(
-        "A build on Java 17 did not succeed in this run, so a JDK you provision is kept."
+        "A build on Java 17 did not succeed, so a JDK you provision inside the "
+        "declared range is kept."
+    )
+    assert render_java_choice(CHOICE_FACTS, released="build").endswith(
+        "A build on Java 17 did not succeed, so a JDK you provision inside the "
+        "declared range is kept."
+    )
+
+
+def test_after_a_failed_install_the_java_line_says_the_install_failed_not_a_build():
+    line = render_java_choice(CHOICE_FACTS, released="install")
+    assert "did not succeed" not in line
+    assert line.endswith(
+        "Java 17 could not be installed, so a JDK you provision inside the declared "
+        "range is kept."
+    )
+
+
+def test_with_unresolved_declarations_the_release_names_no_range():
+    facts = {**CHOICE_FACTS, "java_unresolved": ["${java.version}"]}
+    assert render_java_choice(facts, released="build").endswith(
+        "A build on Java 17 did not succeed, so a JDK you provision is kept."
+    )
+
+
+def test_a_task_whose_steps_name_two_jdks_says_builds_are_not_held():
+    line = render_java_choice(CHOICE_FACTS, task_major=("17", "21"))
+    assert "Builds run on" not in line
+    assert line.endswith(
+        "The pinned task's steps run on Java 17 and 21, so builds are not held on one JDK."
     )
 
 
@@ -206,8 +235,20 @@ def test_after_the_hold_ends_the_intro_line_says_so():
     lines = _engine("build", orch)._phase_intro_step().content.splitlines()
     java = next(line for line in lines if line.startswith("Survey: java version to use"))
     assert java.endswith(
-        "A build on Java 17 did not succeed in this run, so a JDK you provision is kept."
+        "A build on Java 17 did not succeed, so a JDK you provision inside the "
+        "declared range is kept."
     )
+
+
+def test_after_a_failed_install_the_intro_line_says_the_install_failed():
+    from sag.tools.internal.java_hold import record_failed_install
+
+    orch = CheckoutOrch()
+    record_failed_install(orch, "17")
+    lines = _engine("build", orch)._phase_intro_step().content.splitlines()
+    java = next(line for line in lines if line.startswith("Survey: java version to use"))
+    assert java.endswith("Java 17 could not be installed, so a JDK you provision "
+                         "inside the declared range is kept.")
 
 
 def test_the_java_line_survives_the_bounded_phase_contract():
@@ -237,9 +278,12 @@ def test_the_java_line_survives_the_bounded_phase_contract():
 
 
 class _Analyzer:
-    def __init__(self, facts=CHOICE_FACTS, state="present"):
+    def __init__(self, facts=CHOICE_FACTS, state="present", output=None, orch=None):
         self.state = state
         self.calls = []
+        self.output = output
+        if orch is not None:
+            self.docker_orchestrator = orch
         self.context_manager = SimpleNamespace(
             load_trunk_context=lambda: SimpleNamespace(environment_summary={"survey_facts": facts})
         )
@@ -248,8 +292,10 @@ class _Analyzer:
         self.calls.append(project_path)
         return self.state
 
-    def execute(self, **kwargs):  # pragma: no cover - analyze is not called here
-        raise AssertionError("not called")
+    def execute(self, **kwargs):
+        if self.output is None:  # pragma: no cover - analyze is not called here
+            raise AssertionError("not called")
+        return ToolResult.completed_success(output=self.output)
 
 
 class _Setup:
@@ -394,3 +440,122 @@ def test_the_schema_offers_the_requirement_for_maven_and_env_only():
     text = ProjectTool()._get_parameters_schema()["properties"]["requirement"]["description"]
     assert "for Java" not in text
     assert "provision: only with maven_version" in text
+
+
+def _task(*majors):
+    return SimpleNamespace(steps=[SimpleNamespace(java_major=major) for major in majors])
+
+
+def test_provisioning_on_a_gradle_project_with_a_pinned_task_adds_nothing():
+    # The Gradle path forces the build file's major; the task's is not held.
+    orch = FakeJdkContainer()
+    orch.acceptance_task = _task(17)
+    gradle = {"project_type": "Java", "build_system": "gradle", "java_version": "21",
+              "java_version_source": "gradle"}
+    tool = ProjectTool(system_tool=_System(orch), analyzer_tool=_Analyzer(facts=gradle))
+    answer = tool.execute(action="provision", java_version="21")
+    assert "Builds run on" not in answer.output
+
+
+def test_provisioning_with_a_task_on_two_jdks_adds_nothing():
+    orch = FakeJdkContainer()
+    orch.acceptance_task = _task(17, 21)
+    tool = ProjectTool(system_tool=_System(orch), analyzer_tool=_Analyzer())
+    answer = tool.execute(action="provision", java_version="21")
+    assert "Builds run on" not in answer.output
+
+
+def test_provisioning_with_a_pinned_task_on_a_maven_project_names_the_tasks_jdk():
+    orch = FakeJdkContainer()
+    orch.acceptance_task = _task(11)
+    tool = ProjectTool(system_tool=_System(orch), analyzer_tool=_Analyzer())
+    answer = tool.execute(action="provision", java_version="21")
+    assert answer.output.endswith(
+        "Builds run on Java 11, the JDK the pinned task's steps run on, until a build on it has "
+        "failed; the JDK just installed (Java 21) stays available."
+    )
+
+
+# --- the analyze answer -----------------------------------------------------------
+
+FACT_SHEET = (
+    "📋 Project analysis\n"
+    "☕ java version to use: 17 (the newest LTS the project's CI builds and tests on; CI builds "
+    "on 17 in .github/workflows/maven.yml; build config declares 17 or newer (source "
+    "maven-compiler), enforced: yes)\n"
+    "📦 Dependencies: 3\n"
+)
+
+
+def _analyze(orch):
+    tool = ProjectTool(analyzer_tool=_Analyzer(output=FACT_SHEET, orch=orch))
+    answer = tool.execute(action="analyze")
+    return next(line for line in answer.output.splitlines() if "java version to use" in line)
+
+
+def test_the_analyze_answer_says_what_builds_run_on():
+    assert _analyze(FakeJdkContainer()).endswith(
+        "enforced: yes). Builds run on Java 17 until a build on it has failed."
+    )
+
+
+def test_the_analyze_answer_after_a_release_says_so():
+    orch = FakeJdkContainer()
+    record_build_without_success(orch, "17")
+    line = _analyze(orch)
+    assert "Builds run on" not in line
+    assert line.endswith(
+        "A build on Java 17 did not succeed, so a JDK you provision inside the "
+        "declared range is kept."
+    )
+
+
+def test_the_analyze_answer_names_a_pinned_tasks_jdk():
+    orch = FakeJdkContainer()
+    orch.acceptance_task = _task(11)
+    assert _analyze(orch).endswith(
+        "Builds run on Java 11, the JDK the pinned task's steps run on, until a build on it has "
+        "failed."
+    )
+
+
+# --- the env answer and the tool description ------------------------------------------
+
+
+class _Env:
+    def __init__(self):
+        self.calls = []
+
+    def execute(self, action, tool=None, executable=None, env=None, activate=None,
+                requirement=None):
+        self.calls.append({"action": action, "tool": tool, "executable": executable})
+        return ToolResult.completed_success(output=f"{tool} runtime registered and active")
+
+
+def test_activating_another_jdk_through_env_says_what_builds_run_on():
+    orch = FakeJdkContainer(installed=("11", "17"), linked_major="11")
+    tool = ProjectTool(env_tool=_Env(), analyzer_tool=_Analyzer(orch=orch))
+    answer = tool.execute(
+        action="env", tool="java", executable="/usr/lib/jvm/java-11-openjdk-arm64/bin/java"
+    )
+    assert answer.succeeded
+    assert answer.output.endswith(
+        "Builds run on Java 17, the JDK SAG chose, until a build on it has failed; the runtime "
+        "just activated (Java 11) stays available."
+    )
+
+
+def test_activating_the_held_jdk_through_env_adds_nothing():
+    orch = FakeJdkContainer(installed=("17",), linked_major="17")
+    tool = ProjectTool(env_tool=_Env(), analyzer_tool=_Analyzer(orch=orch))
+    answer = tool.execute(
+        action="env", tool="java", executable="/usr/lib/jvm/java-17-openjdk-arm64/bin/java"
+    )
+    assert "Builds run on" not in answer.output
+
+
+def test_the_description_says_builds_run_on_the_chosen_jdk():
+    description = ProjectTool().description
+    assert "Maven builds run on the JDK the java version line names until a build on it has failed" in (
+        description
+    )

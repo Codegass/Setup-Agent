@@ -51,8 +51,12 @@ from sag.tools.internal.build_preflight import (
     classify_runner_java_requirement,
     read_live_build_requirements,
 )
-from sag.tools.internal.java_hold import record_build_without_success
-from sag.tools.internal.java_versions import java_constraint_matches
+from sag.tools.internal.java_hold import (
+    declared_range_text,
+    kept_clause,
+    record_build_without_success,
+)
+from sag.tools.internal.java_versions import java_constraint_matches, java_major
 
 from .backends import (
     BUILD_MARKERS,
@@ -860,6 +864,10 @@ class BuildTool(BaseTool):
             outcome.active_version = dispatch_runtime.get("major")
             if (
                 outcome.provisioned
+                # A JDK the hold made active (a pinned task's, or the
+                # survey's choice) is not the stored floor's JDK: confirming
+                # the floor's record against it would record a false fact.
+                and outcome.held_major is None
                 and jdk_store is not None
                 and runtime_target_sha
                 and runtime_scope
@@ -1363,12 +1371,16 @@ class BuildTool(BaseTool):
         held_major = getattr(outcome, "held_major", None)
         if (
             held_major
-            and (outcome.matched or outcome.provisioned)
+            and java_major(str((dispatch_runtime or {}).get("major") or "")) == held_major
             and self._ended_without_success(actual_executions[0].result)
         ):
+            # Only a build that ran on the held major ends the hold; after a
+            # failed install the build ran on another JDK, and the pre-flight
+            # line already said so.
+            kept = kept_clause(declared_range_text(java_requirements))
             preamble_lines.append(
                 f"[pre-flight] This build on Java {held_major} did not succeed, so builds are no "
-                "longer held on it: from now on a JDK you provision is kept."
+                f"longer held on it: from now on {kept}."
             )
 
         # --- contract-vs-receipt assessment (Plan 6 Stage C, spec §C5) ------
@@ -1405,18 +1417,21 @@ class BuildTool(BaseTool):
     def _ended_without_success(result: Any) -> bool:
         """A dispatched build that finished and did not succeed.
 
-        A detached handoff has not finished; a refusal before dispatch never
-        ran. A build the controller ends later is recorded where it ends it.
+        Only a runner the backend says it started counts (the Maven tool sets
+        ``runner_dispatched`` for every build it dispatched): a refusal before
+        dispatch (a Maven version not installed, no pom.xml) never ran. A
+        detached handoff has not finished; a build the controller ends later
+        is recorded where it ends it.
         """
         return (
             isinstance(result, ToolResult)
             and result.invocation_status is InvocationStatus.COMPLETED
             and result.operation_outcome is OperationOutcome.FAILED
-            and (result.metadata or {}).get("runner_dispatched") is not False
+            and (result.metadata or {}).get("runner_dispatched") is True
         )
 
     def _note_build_result(self, result: Any, major: Any) -> None:
-        """Record a build of this run on Java ``major`` that did not succeed."""
+        """Record a build on Java ``major`` that did not succeed."""
         if major and self._ended_without_success(result):
             record_build_without_success(self.docker_orchestrator, major)
 

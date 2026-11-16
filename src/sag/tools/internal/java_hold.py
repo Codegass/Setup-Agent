@@ -9,23 +9,32 @@ installed or activated meanwhile.
 
 Order of authority, one rule for every configuration:
 
-1. a pinned acceptance task's launcher JDK, when a task is bound;
+1. a pinned acceptance task's launcher JDK, when a task is bound and its steps
+   name one JDK (steps on different JDKs hold nothing at all: each step runs
+   on the JDK the model activates for it);
 2. a floor the build tool itself printed (the pre-flight's repair path);
 3. the hold on the survey's choice.
 
-The hold ends for the rest of the run when a build or test of this run that
-ran on the held major ended without success (it failed, or the controller
-ended it), or when installing the held major failed. After that the
-pre-flight behaves as it did before holds existed: an active JDK inside the
-declared range is kept, so a JDK the model provisions is honoured.
+A CI or version-file choice is held past declarations SAG cannot resolve,
+except when the resolved declarations themselves exclude it (an enforcer
+floor above every JDK the CI launches on): then the pre-flight preserves the
+active JDK as it did before holds existed.
+
+The hold ends when a build or test that ran on the held major ended without
+success (it failed, or the controller ended it), or when installing the held
+major failed. After that the pre-flight behaves as it did before holds
+existed: an active JDK inside the declared range is kept, so a JDK the model
+provisions is honoured.
 
 What ended the hold is stored in the container next to the manifest, in
-``/workspace/.setup_agent/java_hold.json``, tied to the run that wrote it: a
-new engine in the same run reads it, a new run starts held. The writers record
-only facts ("a build on Java 17 ended without success"); whether that ends the
-hold is decided where the hold is read. Reading or writing it never raises and
-never blocks a build. A state that cannot be read holds nothing (the
-pre-flight then behaves as it did before holds existed).
+``/workspace/.setup_agent/java_hold.json``. It belongs to the container, not
+to one command: `continue` and `run` start their own evidence run ids in the
+same container and see what an earlier command learned there (as they see the
+runner floors stored there), and a fresh container starts held. The writers
+record only facts ("a build on Java 17 ended without success"); whether that
+ends the hold is decided where the hold is read. Reading or writing it never
+raises and never blocks a build. A state that cannot be read holds nothing
+(the pre-flight then behaves as it did before holds existed).
 """
 
 from __future__ import annotations
@@ -41,7 +50,8 @@ from loguru import logger
 from .java_versions import choose_java_major, java_major
 
 JAVA_HOLD_PATH = "/workspace/.setup_agent/java_hold.json"
-JAVA_HOLD_SCHEMA_VERSION = 1
+# v2: the state belongs to the container; v1 carried the run id that wrote it.
+JAVA_HOLD_SCHEMA_VERSION = 2
 
 # A choice made from the CI workflow or a version file does not depend on the
 # declared range, so declarations SAG cannot resolve do not stop it.
@@ -103,53 +113,51 @@ def choice_is_held(major: Any, basis: Any, unresolved: Any) -> bool:
     return not unresolved or basis in _BASES_PAST_UNRESOLVED
 
 
-def task_java_major(orchestrator: Any) -> Optional[str]:
-    """The launcher JDK of a bound pinned task's first step that names one."""
+def task_java_majors(orchestrator: Any) -> tuple[str, ...]:
+    """The distinct launcher JDKs a bound pinned task's steps name, in order."""
     task = getattr(orchestrator, "acceptance_task", None)
+    majors: list[str] = []
     for step in getattr(task, "steps", None) or ():
         major = getattr(step, "java_major", None)
-        if major is not None:
-            return str(major)
-    return None
+        if major is not None and str(major) not in majors:
+            majors.append(str(major))
+    return tuple(majors)
 
 
-def _empty_state(run_id: str) -> dict[str, Any]:
+def task_java_major(orchestrator: Any) -> Optional[str]:
+    """The one launcher JDK a bound pinned task's steps run on, or None (no
+    task, no JDK named, or steps on different JDKs)."""
+    majors = task_java_majors(orchestrator)
+    return majors[0] if len(majors) == 1 else None
+
+
+def _empty_state() -> dict[str, Any]:
     return {
         "schema_version": JAVA_HOLD_SCHEMA_VERSION,
-        "run_id": run_id,
         "builds_without_success": [],
         "failed_installs": [],
     }
 
 
-def _current_run_id() -> str:
-    from sag.agent.invocation_receipts import active_receipt_run_id
-
-    return active_receipt_run_id()
-
-
 def read_hold_state(orchestrator: Any) -> Optional[dict[str, Any]]:
-    """This run's hold facts; an empty set for a new run; None when unreadable."""
+    """What ended the hold in this container; an empty set when nothing has;
+    None when the state cannot be read."""
     from sag.runtime.container_io import read_container_text
 
-    run_id = _current_run_id()
     try:
         raw = read_container_text(orchestrator, JAVA_HOLD_PATH, exact_bytes=True)
     except Exception as exc:
         logger.debug(f"JDK hold state unreadable: {exc}")
         return None
     if raw is None or not str(raw).strip():
-        return _empty_state(run_id)
+        return _empty_state()
     try:
         payload = json.loads(raw)
     except (TypeError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
-    if payload.get("run_id") != run_id:
-        # Another run wrote it: this run starts held.
-        return _empty_state(run_id)
-    state = _empty_state(run_id)
+    state = _empty_state()
     for key in ("builds_without_success", "failed_installs"):
         values = payload.get(key)
         if isinstance(values, list):
@@ -157,18 +165,28 @@ def read_hold_state(orchestrator: Any) -> Optional[dict[str, Any]]:
     return state
 
 
-def released(state: Optional[Mapping[str, Any]], major: Any) -> bool:
-    """Whether the hold on ``major`` has ended in this run."""
+def release_reason(state: Optional[Mapping[str, Any]], major: Any) -> Optional[str]:
+    """Why the hold on ``major`` has ended: "build" (a build on it did not
+    succeed), "install" (installing it failed), or None (it has not)."""
     if not state:
-        return False
+        return None
     wanted = java_major(str(major or ""))
     if wanted is None:
-        return False
-    return any(
-        java_major(str(value)) == wanted
-        for key in ("builds_without_success", "failed_installs")
-        for value in state.get(key) or ()
-    )
+        return None
+
+    def recorded(key: str) -> bool:
+        return any(java_major(str(value)) == wanted for value in state.get(key) or ())
+
+    if recorded("builds_without_success"):
+        return "build"
+    if recorded("failed_installs"):
+        return "install"
+    return None
+
+
+def released(state: Optional[Mapping[str, Any]], major: Any) -> bool:
+    """Whether the hold on ``major`` has ended."""
+    return release_reason(state, major) is not None
 
 
 def _write(orchestrator: Any, state: Mapping[str, Any]) -> bool:
@@ -209,7 +227,7 @@ def _record(orchestrator: Any, key: str, major: Any) -> bool:
         return False
     state = read_hold_state(orchestrator)
     if state is None:
-        state = _empty_state(_current_run_id())
+        state = _empty_state()
     if normalized in state[key]:
         return True
     state[key] = [*state[key], normalized]
@@ -217,12 +235,12 @@ def _record(orchestrator: Any, key: str, major: Any) -> bool:
 
 
 def record_build_without_success(orchestrator: Any, major: Any) -> bool:
-    """A build or test of this run on Java ``major`` ended without success."""
+    """A build or test on Java ``major`` ended without success."""
     return _record(orchestrator, "builds_without_success", major)
 
 
 def record_failed_install(orchestrator: Any, major: Any) -> bool:
-    """Installing or activating Java ``major`` failed in this run."""
+    """Installing or activating Java ``major`` failed."""
     return _record(orchestrator, "failed_installs", major)
 
 
@@ -252,32 +270,117 @@ def held_java(
     major, basis = survey_choice(requirements)
     if not choice_is_held(major, basis, requirements.get("unresolved")):
         return None
+    if requirements.get("unresolved") and not _inside_resolved_range(requirements, major):
+        return None
     if released(state, major):
         return None
     return HeldJava(str(major), str(basis), choice_reason(str(basis), manifest))
 
 
-def hold_end_sentence(major: str) -> str:
-    return f"After a build on Java {major} has failed, a JDK you provision is kept."
+def _inside_resolved_range(requirements: Mapping[str, Any], major: Any) -> bool:
+    """Whether the declarations SAG did resolve allow ``major`` (True when
+    they bound nothing)."""
+    from .java_versions import java_requirements_range
+
+    bound = java_requirements_range(dict(requirements))
+    if bound is None:
+        return True
+    return bound.contains((int(str(major)), 0, 0, 0))
+
+
+def kept_clause(declared: Optional[str] = None) -> str:
+    """Which JDK the model provisions is kept once the hold has ended.
+
+    ``declared`` is the declared range in words ("17 or newer"); "" names the
+    range without spelling it (the line already does); None: no range bounds
+    what is kept (nothing declared, or a declaration SAG cannot resolve, where
+    the pre-flight preserves any active JDK).
+    """
+    if declared is None:
+        return "a JDK you provision is kept"
+    if not declared:
+        return "a JDK you provision inside the declared range is kept"
+    return f"a JDK you provision inside the declared range ({declared}) is kept"
+
+
+def declared_range_text(requirements: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The declared range in words for `kept_clause`, or None when no range
+    bounds what is kept."""
+    from .java_versions import describe_declared_java, java_requirements_range
+
+    if not isinstance(requirements, Mapping) or requirements.get("unresolved"):
+        return None
+    bound = java_requirements_range(dict(requirements))
+    if bound is None or bound.empty or (bound.lower is None and bound.upper is None):
+        return None
+    return describe_declared_java(dict(requirements))
+
+
+def hold_end_sentence(major: str, declared: Optional[str] = None) -> str:
+    return f"After a build on Java {major} has failed, {kept_clause(declared)}."
+
+
+def released_sentence(major: str, reason: Any, declared: Optional[str] = None) -> str:
+    """What is true once the hold on ``major`` has ended, by what ended it."""
+    if reason == "install":
+        return f"Java {major} could not be installed, so {kept_clause(declared)}."
+    return f"A build on Java {major} did not succeed, so {kept_clause(declared)}."
+
+
+def _majors_text(majors: Sequence[str]) -> str:
+    return ", ".join(majors[:-1]) + f" and {majors[-1]}" if len(majors) > 1 else majors[0]
 
 
 def java_line_sentence(
-    major: Any, *, released_now: bool = False, task_major: Optional[str] = None
+    major: Any,
+    *,
+    released_now: Any = False,
+    task_major: Any = None,
+    declared: Optional[str] = None,
 ) -> str:
-    """What the java line says will happen with the choice."""
-    held = str(task_major or major or "").strip()
+    """What the java line says will happen with the choice.
+
+    ``released_now``: False, or why the hold ended ("build", "install"; True
+    reads as "build"). ``task_major``: a bound task's JDK, or the several JDKs
+    its steps name (then nothing is held).
+    """
+    if isinstance(task_major, (list, tuple)):
+        task_majors = tuple(str(value) for value in task_major if value is not None)
+    else:
+        task_majors = (str(task_major),) if task_major else ()
+    if len(task_majors) > 1:
+        return (
+            f"The pinned task's steps run on Java {_majors_text(task_majors)}, so builds are "
+            "not held on one JDK."
+        )
+    single = task_majors[0] if task_majors else None
+    held = str(single or major or "").strip()
     if not held:
         return ""
     if released_now:
-        return (
-            f"A build on Java {held} did not succeed in this run, so a JDK you provision is kept."
-        )
-    if task_major and str(task_major) != str(major or ""):
+        reason = "build" if released_now is True else released_now
+        return released_sentence(held, reason, declared)
+    if single and single != str(major or ""):
         return (
             f"Builds run on Java {held}, the JDK the pinned task's steps run on, "
             "until a build on it has failed."
         )
     return f"Builds run on Java {held} until a build on it has failed."
+
+
+def hold_view(orchestrator: Any, chosen_major: Any) -> tuple[Optional[str], Any]:
+    """(why the hold on the JDK builds run on has ended, or None; the bound
+    task's JDK, or the several its steps name) for the sites that show it."""
+    if orchestrator is None:
+        return None, None
+    task_majors = task_java_majors(orchestrator)
+    if len(task_majors) > 1:
+        return None, task_majors
+    task_major = task_majors[0] if task_majors else None
+    held = task_major or chosen_major
+    if not held:
+        return None, task_major
+    return release_reason(read_hold_state(orchestrator), held), task_major
 
 
 def majors_differ(requested: Any, held: Any) -> bool:
@@ -289,13 +392,19 @@ __all__: Sequence[str] = (
     "HeldJava",
     "choice_is_held",
     "choice_reason",
+    "declared_range_text",
     "held_java",
     "hold_end_sentence",
+    "hold_view",
     "java_line_sentence",
+    "kept_clause",
     "read_hold_state",
     "record_build_without_success",
     "record_failed_install",
+    "release_reason",
     "released",
+    "released_sentence",
     "survey_choice",
     "task_java_major",
+    "task_java_majors",
 )

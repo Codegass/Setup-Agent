@@ -34,10 +34,13 @@ setup step with `if:` (or inside a local action called under `if:`) adds to
 them, since it may not have run, and an unconditional setup step whose version
 cannot be read leaves the launcher unknown. Each test-running build step
 counts the JDKs it can be launched on; JDKs the job sets up but launches no
-such step on go to ``other_majors``. A build step that sets `JAVA_HOME` itself
-(`env: JAVA_HOME:`, `JAVA_HOME=... mvn`, `export JAVA_HOME`) is listed under
-``skipped`` and counts nothing. A reusable workflow's `java-version` input
-counts as the JDK its tested build runs on.
+such step on go to ``other_majors``. A build step that runs with a `JAVA_HOME`
+the YAML sets (`env: JAVA_HOME:` on the step, the job or the workflow;
+`JAVA_HOME=... mvn`; `export JAVA_HOME`) is listed under ``skipped`` and counts
+nothing. A step that writes `JAVA_HOME` to `$GITHUB_ENV` leaves the launcher
+unknown for the steps after it, until the next unconditional setup step. A
+reusable workflow's `java-version` input counts as the JDK its tested build
+runs on.
 
 How a `run:` script is read:
 
@@ -643,14 +646,35 @@ def _job_steps(
 
 
 # A build step that points JAVA_HOME somewhere itself: which JDK it runs on
-# cannot be read from the YAML. `TOOLCHAIN_JAVA_HOME=` is another variable.
-_SETS_JAVA_HOME_RE = re.compile(r"(?:^|[\s;&|(])(?:export\s+)?JAVA_HOME=|\bexport\s+JAVA_HOME\b")
+# cannot be read from the YAML. Only an assignment counts: one at the start of
+# a command (after `;`, `&&`, `|`, `(`, `then`, `do`, `else` or `env`, and
+# after other assignments), or a name `export` sets. `echo JAVA_HOME=...` and
+# `grep JAVA_HOME= ...` only print or search it, and `TOOLCHAIN_JAVA_HOME=` is
+# another variable.
+_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_]*=\S*\s+"
+_SETS_JAVA_HOME_RE = re.compile(
+    r"(?:^|[;&|(]|\b(?:then|do|else|env)\b)\s*"
+    rf"(?:{_ASSIGNMENT})*JAVA_HOME="
+    r"|\bexport\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:=\S*)?\s+)*JAVA_HOME(?![A-Za-z0-9_])",
+    re.MULTILINE,
+)
+# A step that hands JAVA_HOME to every later step: `echo "JAVA_HOME=..." >>
+# $GITHUB_ENV` (any quoting of the file name).
+_JAVA_HOME_TO_GITHUB_ENV_RE = re.compile(
+    r"JAVA_HOME=[^\n]*>>\s*[\"']?\$\{?GITHUB_ENV\b", re.MULTILINE
+)
 
 
-def _sets_java_home(script: Any, step_env: Mapping[Any, Any]) -> bool:
-    if "JAVA_HOME" in step_env:
+def _sets_java_home(script: Any, env: Mapping[Any, Any]) -> bool:
+    """Whether a build step runs with a JAVA_HOME the YAML sets for it: in the
+    step's, the job's or the workflow's `env:`, or in its own script."""
+    if "JAVA_HOME" in env:
         return True
     return isinstance(script, str) and bool(_SETS_JAVA_HOME_RE.search(script))
+
+
+def _writes_java_home_to_github_env(script: Any) -> bool:
+    return isinstance(script, str) and bool(_JAVA_HOME_TO_GITHUB_ENV_RE.search(script))
 
 
 def _read_workflow(
@@ -732,17 +756,27 @@ def _read_workflow(
                         # the launcher is then unknown, and names nothing.
                         launcher = list(values)
                 script = step.get("run")
-                if collector.runs_tested_build(
-                    script, {**workflow_env, **context.env_layers[0], **step_env}
-                ):
-                    if _sets_java_home(script, step_env):
+                step_scope_env = {**workflow_env, **context.env_layers[0], **step_env}
+                if collector.runs_tested_build(script, step_scope_env):
+                    if _sets_java_home(script, step_scope_env):
                         collector.skip(
                             path,
                             job_id,
                             "a build step sets JAVA_HOME itself; its JDK is not read",
                         )
-                        continue
-                    launched.extend(value for value in launcher if value not in launched)
+                    else:
+                        launched.extend(value for value in launcher if value not in launched)
+                if _writes_java_home_to_github_env(script):
+                    # Later steps run on whatever that JAVA_HOME names, which
+                    # the YAML does not say: the launcher is unknown until the
+                    # next unconditional setup step.
+                    collector.skip(
+                        path,
+                        job_id,
+                        "a step writes JAVA_HOME to $GITHUB_ENV; the JDK later steps run on "
+                        "is not read",
+                    )
+                    launcher = []
         # A code-scanning job builds to analyse, not to test.
         tested = launched if not scanning else []
         for value in setup_values:

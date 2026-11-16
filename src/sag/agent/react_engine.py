@@ -3380,17 +3380,12 @@ class ReActEngine:
             getattr(self, "physical_validator", None), "docker_orchestrator", None
         )
 
-    def _java_hold_view(self, facts: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
-        """(whether the hold on the JDK builds run on has ended, a pinned task's JDK)."""
-        from sag.tools.internal.java_hold import read_hold_state, released, task_java_major
+    def _java_hold_view(self, facts: Mapping[str, Any]) -> tuple[Optional[str], Any]:
+        """(why the hold on the JDK builds run on has ended, or None; a pinned
+        task's JDK, or the several its steps name)."""
+        from sag.tools.internal.java_hold import hold_view
 
-        orchestrator = self._hold_orchestrator()
-        if orchestrator is None:
-            return False, None
-        task_major = task_java_major(orchestrator)
-        held = task_major or (facts or {}).get("java_version")
-        state = read_hold_state(orchestrator)
-        return bool(held and state and released(state, held)), task_major
+        return hold_view(self._hold_orchestrator(), (facts or {}).get("java_version"))
 
     def _java_choice_survey_line(self) -> Optional[str]:
         """The survey's java line as one ``Survey:`` line, or None."""

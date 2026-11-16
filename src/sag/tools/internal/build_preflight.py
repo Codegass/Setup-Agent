@@ -39,14 +39,18 @@ from sag.runtime.paths import BUILD_REQUIREMENTS_PATH
 from sag.runtime.project_user import project_user_kwargs
 from sag.tools.internal.java_hold import (
     HeldJava,
+    choice_reason,
+    declared_range_text,
     held_java,
     hold_end_sentence,
+    kept_clause,
     record_failed_install,
-    task_java_major,
+    task_java_majors,
 )
 from sag.tools.internal.java_versions import (
     JAVA_CHOICE_BASIS_TEXT,
     choose_java_major,
+    describe_declared_java,
     java_constraint_matches,
     java_major,
     java_requirement_candidate,
@@ -1392,8 +1396,9 @@ class JdkPreflight:
     required major is the choice, the active JDK matches only when it is that
     major, and otherwise the choice is installed and activated through the
     provision route before the build runs. A pinned task's launcher JDK comes
-    first, a floor the build tool printed (the repair path) next, the hold on
-    the choice last. Once a build on the held major has failed, or installing
+    first (when its steps name one; steps on different JDKs hold nothing), a
+    floor the build tool printed (the repair path) next, the hold on the
+    choice last. Once a build on the held major has failed, or installing
     it has failed, an active JDK inside the declared range is kept again.
     Gradle manifests carry no requirements: their exact-major path below
     already forces the build file's major at every dispatch; Maven now
@@ -1421,7 +1426,11 @@ class JdkPreflight:
         the pre-flight line cites (the CI files); the choice itself is the
         survey's, computed from ``requirements``."""
         try:
-            task_major = task_java_major(self.orchestrator) if requirements is not None else None
+            task_majors = task_java_majors(self.orchestrator) if requirements is not None else ()
+            # A task whose steps run on different JDKs holds nothing: each
+            # step runs on the JDK the model activates for it.
+            several = len(task_majors) > 1
+            task_major = task_majors[0] if len(task_majors) == 1 else None
             if runtime_constraints:
                 combined = dict(requirements or {})
                 combined["runtime"] = [
@@ -1445,7 +1454,7 @@ class JdkPreflight:
                     source,
                     manifest=manifest,
                     task_major=task_major,
-                    hold=True,
+                    hold=not several,
                 )
             if required_version and source == "maven-enforcer":
                 return self._run_constraints(
@@ -1509,7 +1518,7 @@ class JdkPreflight:
                 task_major=task_major,
             )
         if held is not None and not (bound is not None and bound.empty):
-            outcome = self._hold(held, active_runtime)
+            outcome = self._hold(held, active_runtime, declared_range_text(requirements))
             if not (outcome.matched or outcome.provisioned):
                 # The held major could not be made active, which ends the
                 # hold: the JDK that is active is judged as it was before
@@ -1537,11 +1546,32 @@ class JdkPreflight:
                 narration="[pre-flight] java_constraint_conflict: declared Maven JVM bounds and compiler "
                 "release have no common runtime; no automatic JDK change",
             )
+        header = None
         if observed:
             # The hold has ended (or a floor joined the range): the survey's
             # choice is installed only when the active JDK lies outside the
             # range; an active JDK inside it is kept.
-            candidate = choose_java_major(requirements, observed_major=observed_major).major
+            choice = choose_java_major(requirements, observed_major=observed_major)
+            candidate = choice.major
+            active_inside = self._inside(active_runtime, bound)
+            if candidate is None and active_inside:
+                # No choice (nothing declared and nothing named): an active
+                # JDK inside the range is a match, judged by `_run` so the
+                # registered-versus-active check still runs.
+                candidate = active
+            elif candidate is not None and hold and observed_major is None and not active_inside:
+                # The header names the range as the reason and the choice's
+                # basis as the pick, never a build-file source for a CI choice.
+                was = (
+                    f"Java {active} is outside the declared range "
+                    f"({describe_declared_java(requirements)})"
+                    if active
+                    else "No JDK is active"
+                )
+                header = (
+                    f"[pre-flight] {was}; installing Java {candidate}: "
+                    f"{choice_reason(str(choice.basis), manifest)}."
+                )
         else:
             # The repair path: a floor the build tool printed is met by the
             # smallest step that satisfies it.
@@ -1559,8 +1589,17 @@ class JdkPreflight:
                 narration="[pre-flight] no proved installable JDK candidate for the declared constraints",
             )
         else:
-            outcome = self._run(candidate, source, constraint=bound, active_runtime=active_runtime)
+            outcome = self._run(
+                candidate, source, constraint=bound, active_runtime=active_runtime, header=header
+            )
         return self._with_toolchain_note(requirements, outcome)
+
+    @staticmethod
+    def _inside(runtime: Mapping[str, Any], bound) -> bool:
+        from sag.tools.internal.java_versions import _java_version_tuple
+
+        version = _java_version_tuple(runtime.get("version"))
+        return bound is not None and version is not None and bound.contains(version)
 
     @staticmethod
     def _with_toolchain_note(
@@ -1591,7 +1630,9 @@ class JdkPreflight:
         outcome.mismatch = not inside
         outcome.active_version = runtime.get("major") or outcome.active_version
 
-    def _hold(self, held: HeldJava, active_runtime: Dict[str, str]) -> PreflightOutcome:
+    def _hold(
+        self, held: HeldJava, active_runtime: Dict[str, str], declared: Optional[str] = None
+    ) -> PreflightOutcome:
         """Make the held major the active JDK before the build runs.
 
         The active JDK matches only when it is that major. When it is not,
@@ -1618,7 +1659,8 @@ class JdkPreflight:
         if outcome.provisioned:
             outcome.narration = (
                 f"[pre-flight] This build runs on Java {held.major}: {held.reason}. "
-                f"{was}; Java {held.major} is now active. {hold_end_sentence(held.major)}"
+                f"{was}; Java {held.major} is now active. "
+                f"{hold_end_sentence(held.major, declared)}"
             )
             return outcome
         record_failed_install(self.orchestrator, held.major)
@@ -1631,7 +1673,7 @@ class JdkPreflight:
         outcome.narration = (
             f"[pre-flight] This build should run on Java {held.major}: {held.reason}. "
             f"Java {held.major} could not be made active ({detail}). {was}; the build runs on "
-            f"{runs_on}, and from now on a JDK you provision is kept."
+            f"{runs_on}, and from now on {kept_clause(declared)}."
         )
         return outcome
 
@@ -1642,7 +1684,10 @@ class JdkPreflight:
         *,
         constraint=None,
         active_runtime: Optional[Dict[str, str]] = None,
+        header: Optional[str] = None,
     ) -> PreflightOutcome:
+        """``header``: the line that says why a JDK is installed, in place of
+        the "Required: Java N (source: ...)" one."""
         # The activation check needs something to compare AGAINST, so it reads
         # the overlay first and probes only when a runtime was registered. A
         # container with no registered java behaves exactly as before: no
@@ -1688,7 +1733,7 @@ class JdkPreflight:
                 conflicts=(JAVA_RUNTIME_CONFLICT,) if conflict else (),
             )
 
-        header = (
+        header = header or (
             f"[pre-flight] Required: Java {required} (source: {source}). "
             f"Active: Java {active or 'unknown'}."
         )

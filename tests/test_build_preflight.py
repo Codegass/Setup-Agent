@@ -413,7 +413,23 @@ def test_enforcer_bare_lower_bound_does_not_downgrade_current_java():
     assert not any("apt-get" in command for command in orch.commands)
 
 
-def test_maven_java_constraints_preserve_enforcer_and_compiler_separately():
+def _provision_fails(monkeypatch):
+    # An install that fails, stated outright (the fakes here cannot model it).
+    monkeypatch.setattr(JdkPreflight, "_provision", lambda self, version: None)
+
+
+def _provision_works(monkeypatch):
+    import sag.tools.internal.build_preflight as bp
+
+    def provision(self, version):
+        self.orchestrator.java_output = f'openjdk version "{version}.0.1"'
+        return f"/usr/lib/jvm/java-{version}-openjdk-arm64"
+
+    monkeypatch.setattr(JdkPreflight, "_provision", provision)
+    monkeypatch.setattr(bp, "_register_overlay", lambda *args, **kwargs: True)
+
+
+def test_maven_java_constraints_preserve_enforcer_and_compiler_separately(monkeypatch):
     from sag.tools.internal import java_versions
 
     pom = """<project><properties><maven.compiler.release>17</maven.compiler.release>
@@ -429,8 +445,13 @@ def test_maven_java_constraints_preserve_enforcer_and_compiler_separately():
     # 11-or-newer and release 17 allow: the pre-flight holds it (until
     # 2026-11-15 the active 17, inside the range, was kept).
     orch = ProvisionOrch('openjdk version "17.0.9"')
+    _provision_fails(monkeypatch)
     outcome = JdkPreflight(orch).run("11", requirements=requirements)
     assert outcome.held_major == "25"
+    assert outcome.provisioned is False
+    assert "Java 25 could not be made active" in outcome.narration
+    # The hold ended; the active 17 is inside 11-or-newer with release 17.
+    assert outcome.matched is True
 
 
 def test_literal_local_java_property_is_resolved_before_preflight():
@@ -670,6 +691,7 @@ def test_setup_keeps_a_satisfying_java_when_the_held_choice_cannot_be_installed(
     from sag.tools.internal.project_setup_tool import ProjectSetupTool
 
     orch = ProvisionOrch('openjdk version "17.0.9"')
+    _provision_fails(monkeypatch)
     tool = ProjectSetupTool(orch)
     tool._detected_java_requirements = (
         "/workspace/demo",
@@ -691,6 +713,64 @@ def test_setup_keeps_a_satisfying_java_when_the_held_choice_cannot_be_installed(
     assert result["java_requirement_status"] == "satisfied"
     assert "This build should run on Java 25" in result["output"]
     assert not any("openjdk" in command or "default-jdk" in command for command in orch.commands)
+
+
+def _setup_tool_for(orch, requirements, monkeypatch):
+    from sag.tools.internal.project_setup_tool import ProjectSetupTool
+
+    tool = ProjectSetupTool(orch)
+    tool._detected_java_requirements = ("/workspace/demo", requirements)
+    monkeypatch.setattr(tool, "_register_maven_runtime_overlay", lambda: None)
+    monkeypatch.setattr(tool, "_provision_required_maven_if_needed", lambda directory: None)
+    monkeypatch.setattr(
+        orch, "_execute_command", lambda *args: {"success": True, "exit_code": 0, "output": ""}
+    )
+    return tool
+
+
+def test_setup_installs_the_held_choice_when_it_can(monkeypatch):
+    orch = ProvisionOrch('openjdk version "17.0.9"')
+    _provision_works(monkeypatch)
+    tool = _setup_tool_for(
+        orch,
+        {
+            "runtime": [{"constraint": "11", "source": "pom.xml:requireJavaVersion"}],
+            "compiler_release": "17",
+            "compiler_source": "pom.xml:maven.compiler.release",
+            "compiler_toolchain": False,
+        },
+        monkeypatch,
+    )
+    result = tool._install_dependencies_for_project_type({"type": "maven"}, "/workspace/demo", "17")
+    assert result["success"]
+    assert result["java_version"] == "25"
+    assert result["java_requirement_status"] == "satisfied"
+    assert "This build runs on Java 25" in result["output"]
+    assert "Java 25 made active" in result["installed"]
+    assert not any("openjdk" in command or "default-jdk" in command for command in orch.commands)
+
+
+def test_setup_with_a_compiler_toolchain_succeeds_when_the_hold_made_the_choice_active(
+    monkeypatch,
+):
+    orch = ProvisionOrch('openjdk version "21.0.2"')
+    _provision_works(monkeypatch)
+    tool = _setup_tool_for(
+        orch,
+        {
+            "runtime": [{"constraint": "[17,)", "source": "pom.xml:requireJavaVersion"}],
+            "compiler_release": None,
+            "compiler_source": None,
+            "compiler_toolchain": True,
+            "unresolved": [],
+            "ci_java_majors": ["17"],
+        },
+        monkeypatch,
+    )
+    result = tool._install_dependencies_for_project_type({"type": "maven"}, "/workspace/demo", "17")
+    assert result["success"], result
+    assert result["java_version"] == "17"
+    assert result["java_requirement_status"] == "unknown"
 
 
 def test_runner_observation_cannot_relax_declared_upper_bound():

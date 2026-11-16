@@ -600,6 +600,8 @@ def test_httpcomponents_core_launches_maven_on_17_and_installs_the_matrix_as_too
 
 
 def test_google_java_format_two_mutually_exclusive_setup_steps():
+    # A regression pin: the launcher rule leaves this result unchanged (both
+    # setup steps are conditional, so each adds; no build runs between them).
     # .github/workflows/ci.yml of google/google-java-format at
     # 81650924a7e3cb10bc156f822018417642f1fe31: an `if:` oracle-actions step
     # for EA (no java-version) and an `if:` setup-java step for 25 and 21.
@@ -609,6 +611,9 @@ def test_google_java_format_two_mutually_exclusive_setup_steps():
 
 
 def test_spring_grpc_a_conditional_second_setup_step_adds_to_the_launcher():
+    # A regression pin: builds run both before and after the conditional step,
+    # so this result is the same whether it adds or replaces; the synthetic
+    # test below is the one that tells the two apart.
     # .github/workflows/check-samples-gradle.yml of spring-projects/spring-grpc
     # at db8698e9ea679b8319b9e07716c664788e856b2b: matrix 25 and 17, then an
     # `if: matrix.javaVersion == 25` JDK 24 for one Gradle step. The 17 cell's
@@ -716,3 +721,99 @@ def test_a_variable_that_only_ends_in_java_home_is_not_a_java_home_of_the_build(
         "      - run: TOOLCHAIN_JAVA_HOME=/opt/jdk-11 mvn -B verify\n"
     )
     assert read_ci_java_versions(_workflow(text)).majors == (17,)
+
+
+def test_a_conditional_resolvable_setup_step_adds_to_the_launcher():
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        "      - if: ${{ github.event_name == 'push' }}\n        uses: actions/setup-java@v4\n"
+        "        with:\n          java-version: 21\n"
+        "      - run: mvn -B verify\n"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == (17, 21)
+    assert result.other_majors == ()
+
+
+@pytest.mark.parametrize(
+    "build_step",
+    [
+        "      - run: |\n          echo JAVA_HOME=$JAVA_HOME\n          mvn -B verify\n",
+        "      - run: |\n          echo \"JAVA_HOME=$JAVA_HOME\"\n          mvn -B verify\n",
+        "      - run: |\n          grep JAVA_HOME= build.env || true\n          mvn -B verify\n",
+        "      - run: mvn -B verify -Dtoolchain.home=$JAVA_HOME_11_X64\n",
+    ],
+)
+def test_a_build_step_that_only_mentions_java_home_still_counts(build_step):
+    text = (
+        "jobs:\n  build:\n    strategy:\n      matrix:\n        java: [11, 17]\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n"
+        "          java-version: ${{ matrix.java }}\n"
+        f"{build_step}"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == (11, 17)
+    assert not any("JAVA_HOME" in reason for reason in result.skipped)
+
+
+@pytest.mark.parametrize(
+    "build_step",
+    [
+        "      - run: env JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: MAVEN_OPTS=-Xmx1g JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: cd core && JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: |\n          if true; then JAVA_HOME=/opt/jdk-11 mvn -B verify; fi\n",
+        "      - run: |\n          export MAVEN_OPTS=-X JAVA_HOME=/opt/jdk-11\n          mvn -B verify\n",
+    ],
+)
+def test_more_forms_of_a_build_step_setting_java_home(build_step):
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        f"{build_step}"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == ()
+    assert any("JAVA_HOME" in reason for reason in result.skipped)
+
+
+@pytest.mark.parametrize("target", ['>> $GITHUB_ENV', '>> "$GITHUB_ENV"', ">> ${GITHUB_ENV}"])
+def test_an_earlier_step_that_writes_java_home_to_github_env_leaves_the_launcher_unknown(target):
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 11\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        f"      - run: echo \"JAVA_HOME=$JAVA_HOME_11_X64\" {target}\n"
+        "      - run: mvn -B verify\n"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == ()
+    assert result.other_majors == (11, 17)
+    assert any("GITHUB_ENV" in reason for reason in result.skipped)
+
+
+def test_a_setup_step_after_a_github_env_java_home_names_the_launcher_again():
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 11\n"
+        "      - run: echo \"JAVA_HOME=/opt/jdk\" >> $GITHUB_ENV\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n"
+        "      - run: mvn -B verify\n"
+    )
+    assert read_ci_java_versions(_workflow(text)).majors == (21,)
+
+
+@pytest.mark.parametrize("level", ["job", "workflow"])
+def test_a_java_home_set_for_the_whole_job_leaves_the_launcher_unknown(level):
+    job_env = "    env:\n      JAVA_HOME: /opt/jdk-11\n" if level == "job" else ""
+    workflow_env = "env:\n  JAVA_HOME: /opt/jdk-11\n" if level == "workflow" else ""
+    text = (
+        f"{workflow_env}jobs:\n  build:\n{job_env}    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        "      - run: mvn -B verify\n"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == ()
+    assert result.other_majors == (17,)
+    assert any("JAVA_HOME" in reason for reason in result.skipped)

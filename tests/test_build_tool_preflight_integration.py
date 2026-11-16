@@ -72,7 +72,7 @@ def _domain_id(root):
     return "dom-" + hashlib.sha256(root.encode("utf-8")).hexdigest()[:12]
 
 
-def _domain_requirements(*roots, java_version="11", java_version_source=None):
+def _domain_requirements(*roots, java_version="11", java_version_source=None, **extra):
     domains = [{"root": root, "system": "maven"} for root in roots]
     facts = [
         {
@@ -95,6 +95,7 @@ def _domain_requirements(*roots, java_version="11", java_version_source=None):
         build_islands=domains,
         build_domains=domains,
         domain_facts=facts,
+        **extra,
     )
 
 
@@ -1633,3 +1634,103 @@ def test_explicit_gradle_source_matches_real_runner_without_hidden_test_flags():
     assert "ignoreFailures" not in actual
     assert captured[0]["effective_action"] == ":client:test"
     assert result.metadata["receipt_id"].startswith("inv-gradle-")
+
+
+# --- the JDK hold through the real Maven tool and the stored runner floor ----------
+
+
+class _HoldPersistingMavenOrch(MavenScriptedOrch):
+    """The Maven double, with the hold's file kept and the dispatch flag set,
+    as the Docker orchestrator sets it for a runner it started."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.files = {}
+
+    def read_file(self, path):
+        if path == JAVA_HOLD_PATH:
+            self.commands.append(f"read_file {path}")
+            content = self.files.get(path)
+            return None if content is None else {"success": True, "exit_code": 0, "content": content}
+        return super().read_file(path)
+
+    def write_file(self, path, content):
+        self.files[path] = content
+        return {"success": True, "exit_code": 0}
+
+    def execute_command(self, cmd, workdir=None, timeout=None):
+        result = super().execute_command(cmd, workdir=workdir, timeout=timeout)
+        if cmd.startswith("mvn"):
+            result = {**result, "runner_dispatched": True}
+        return result
+
+
+def test_the_maven_tool_holds_the_survey_choice_and_a_failed_build_on_it_ends_the_hold(
+    monkeypatch,
+):
+    _patch_provision(monkeypatch)
+    orch = _HoldPersistingMavenOrch(
+        java="11",
+        manifest={
+            "java_version": "17",
+            "java_version_source": "maven-compiler",
+            "java_requirements": {
+                **_structured_java(runtime="[11,)", release=None),
+                "unresolved": [],
+                "ci_java_majors": ["17"],
+                "java_version_file_major": None,
+            },
+        },
+        build_output="BUILD FAILURE: test failures",
+        build_ok=False,
+    )
+    result = _internal_maven_tool(orch).execute(command="test", working_directory="/workspace/proj")
+    assert orch.java == "17"
+    assert "[pre-flight] This build runs on Java 17" in (result.output or "")
+    assert json.loads(orch.files[JAVA_HOLD_PATH])["builds_without_success"] == ["17"]
+
+
+def test_a_pinned_tasks_hold_does_not_confirm_a_stored_floor_on_another_jdk(monkeypatch):
+    from types import SimpleNamespace
+
+    _patch_provision(monkeypatch)
+    # A Maven survey's requirements (the task's JDK is held only with them):
+    # 11 or newer, the CI builds on 11, so the choice is 11.
+    manifest = _domain_requirements(
+        "/workspace/proj",
+        "/workspace/proj/auxiliary",
+        java_version_source="maven-compiler",
+        java_requirements={
+            **_structured_java(runtime="[11,)", release=None),
+            "unresolved": [],
+            "ci_java_majors": ["11"],
+            "java_version_file_major": None,
+        },
+    )
+    orch = RuntimeScriptedOrch(java="11", manifest=manifest)
+    first_backend = ContractCapturingBackendTool(
+        ToolResult.completed_failure(
+            output=REAL_MAVEN_JAVA_FAIL,
+            error="failed",
+            metadata={"receipt_id": "inv-maven-compile-0001"},
+        ),
+        ToolResult.completed_success(output="BUILD SUCCESS"),
+    )
+    _tool(orch, maven=first_backend).execute(action="compile", working_directory="/workspace/proj")
+    (stored,) = json.loads(orch.files[DEFAULT_OVERLAY_JSON])["tools"]["java"][
+        "runtime_requirements"
+    ]
+    assert stored["required_major"] == "17"
+    assert stored["active_runtime"]["major"] == "17"
+
+    # A pinned task on 21 outranks the stored floor; the floor's record is
+    # not confirmed against the task's JDK.
+    orch.acceptance_task = SimpleNamespace(steps=[SimpleNamespace(java_major=21)])
+    _tool(orch, maven=ScriptedBackendTool()).execute(
+        action="compile", working_directory="/workspace/proj"
+    )
+    assert orch.java == "21"
+    (stored,) = json.loads(orch.files[DEFAULT_OVERLAY_JSON])["tools"]["java"][
+        "runtime_requirements"
+    ]
+    assert stored["active_runtime"]["major"] == "17"

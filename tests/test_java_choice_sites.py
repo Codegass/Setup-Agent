@@ -410,12 +410,16 @@ def _analyze_java_line(analysis):
     return next(line for line in text.splitlines() if "ava version" in line)
 
 
+# The fact sheet states the facts; the `project` facade adds what builds run
+# on, from the hold's state (tests/test_java_choice_seen.py).
+
+
 def test_analyze_line_when_the_ci_names_majors():
-    assert _analyze_java_line(_CI_FACTS) == "☕ " + CI_LINE + HELD_25
+    assert _analyze_java_line(_CI_FACTS) == "☕ " + CI_LINE
 
 
 def test_analyze_line_when_the_ci_names_nothing():
-    assert _analyze_java_line(NO_CI_FACTS) == "☕ " + NO_CI_LINE + HELD_25
+    assert _analyze_java_line(NO_CI_FACTS) == "☕ " + NO_CI_LINE
 
 
 def test_analyze_line_when_there_is_no_choice():

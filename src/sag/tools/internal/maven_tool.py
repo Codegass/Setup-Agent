@@ -1336,16 +1336,18 @@ class MavenTool(BaseTool):
         return tool_result
 
     def _note_build_result(self, result: Mapping[str, Any], major) -> None:
-        """Record a finished build of this run that did not succeed, on the
-        Java major ``major()`` names (asked only then).
+        """Record a finished build that did not succeed, on the Java major
+        ``major()`` names (asked only then).
 
-        A detached handoff has not finished, and a refusal before dispatch
-        never ran; neither is recorded.
+        Only a runner the orchestrator says it started counts, and only once
+        it has finished: a build that completed inside the soft window
+        (``completed_detached``) has, a detached handoff has not, and a
+        refusal before dispatch never ran.
         """
         if (
             result.get("exit_code") != 0
-            and not result.get("dispatch_status")
-            and result.get("runner_dispatched") is not False
+            and result.get("dispatch_status") not in DETACHED_HANDOFF_STATUSES
+            and result.get("runner_dispatched") is True
         ):
             ran_on = major()
             if ran_on:
