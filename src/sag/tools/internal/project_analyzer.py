@@ -1,5 +1,6 @@
 """Project analyzer tool for physical project surveying."""
 
+import hashlib
 import json
 import re
 import shlex
@@ -47,6 +48,20 @@ PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
 # that survey read (`ProjectAnalyzerTool._answer_from_survey`).
 SURVEY_ANSWER_PATH = "/workspace/.setup_agent/survey_answer.json"
 SURVEY_ANSWER_SCHEMA_VERSION = 1
+# The file lives in the container, where the bash tool can write. The host
+# keeps the sha256 of the bytes it wrote on the orchestrator object of this
+# run, and only those exact bytes answer: a record changed in the container,
+# or left by another run (a `continue` run in the same container), never does.
+SURVEY_ANSWER_DIGEST_ATTRIBUTE = "_sag_survey_answer_sha256"
+
+
+def _vouch_for_survey_answer(orchestrator: Any, digest: Optional[str]) -> None:
+    """Keep (or, with None, withdraw) the host's digest of the survey answer.
+    An orchestrator that keeps no attribute vouches for nothing."""
+    try:
+        setattr(orchestrator, SURVEY_ANSWER_DIGEST_ATTRIBUTE, digest)
+    except Exception as exc:
+        logger.debug(f"survey answer digest not kept: {exc}")
 
 
 # Bumped when the survey's fact semantics change: an older-version manifest is
@@ -609,15 +624,24 @@ class ProjectAnalyzerTool(BaseTool):
                     ),
                 }
             )
+        raw = json.dumps(record, sort_keys=True)
+        # Withdrawn first: a record that did not land, or is not usable, is
+        # vouched for by nothing.
+        _vouch_for_survey_answer(self.docker_orchestrator, None)
         try:
             write_container_text_atomic(
                 self.docker_orchestrator,
                 SURVEY_ANSWER_PATH,
-                json.dumps(record, sort_keys=True),
+                raw,
                 validate_json=True,
             )
         except Exception as exc:
             logger.debug(f"survey answer not kept: {exc}")
+            return
+        if usable:
+            _vouch_for_survey_answer(
+                self.docker_orchestrator, hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            )
 
     def _answer_from_survey(self, validated: str) -> Optional[Dict[str, Any]]:
         """The fact sheet the last survey gave, when the checkout is certainly
@@ -629,10 +653,17 @@ class ProjectAnalyzerTool(BaseTool):
         prints nothing, so no file in the checkout differs from the commit);
         the digest of the files the survey reads, which also covers the
         parent POMs beside the checkout, is unchanged; the manifest and the
-        trunk still carry that survey's stamps. Any of these that cannot be
-        read is not certain. The cost is a handful of container commands (a
-        file read, `git rev-parse`, one digest, `git status`, the manifest
-        and document-map reads), against a survey of 29 s to 543 s.
+        trunk still carry that survey's stamps; and the record's bytes are
+        the ones this run's host wrote (their sha256 is kept on the host, not
+        in the container). Any of these that cannot be read is not certain.
+        The cost is a handful of container commands (a file read, `git
+        rev-parse`, one digest, `git status`, the manifest and document-map
+        reads), against a survey of 29 s to 543 s.
+
+        Build output counts as a change: once a build has left `target/` (or
+        `build/`), `git status --ignored` prints it and every later analyze
+        surveys again. The saving is for an analyze made before the first
+        build, the smoke's case.
         """
         from sag.agent.invocation_receipts import target_sha
         from sag.agent.physical_survey import config_fingerprint
@@ -641,7 +672,14 @@ class ProjectAnalyzerTool(BaseTool):
         orchestrator = self.docker_orchestrator
         try:
             raw = read_container_text(orchestrator, SURVEY_ANSWER_PATH, exact_bytes=True)
-            record = json.loads(raw) if raw else None
+            vouched = getattr(orchestrator, SURVEY_ANSWER_DIGEST_ATTRIBUTE, None)
+            if not raw or not vouched:
+                return None
+            if hashlib.sha256(raw.encode("utf-8")).hexdigest() != vouched:
+                # Not the bytes this process wrote: a process in the container
+                # changed them, or another run left them.
+                return None
+            record = json.loads(raw)
             if not (
                 isinstance(record, dict)
                 and record.get("schema_version") == SURVEY_ANSWER_SCHEMA_VERSION

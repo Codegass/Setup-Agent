@@ -1370,11 +1370,11 @@ class BuildTool(BaseTool):
         if steering:
             preamble_lines.append(steering)
         held_major = getattr(outcome, "held_major", None)
-        if (
+        ran_on_held = (
             held_major
             and java_major(str((dispatch_runtime or {}).get("major") or "")) == held_major
-            and self._ended_without_success(actual_executions[0].result)
-        ):
+        )
+        if ran_on_held and self._ended_without_success(actual_executions[0].result):
             # Only a build that ran on the held major ends the hold; after a
             # failed install the build ran on another JDK, and the pre-flight
             # line already said so.
@@ -1382,6 +1382,17 @@ class BuildTool(BaseTool):
             preamble_lines.append(
                 f"[pre-flight] This build on Java {held_major} did not succeed, so builds are no "
                 f"longer held on it: from now on {kept}."
+            )
+        elif (
+            ran_on_held
+            and self._ended_after_dispatch(actual_executions[0].result)
+            and self._refused_by_maven_version(actual_executions[0].result)
+        ):
+            # Every hold sentence says "until a build on it has failed"; this
+            # one failed, and the hold stands, so the answer says why.
+            preamble_lines.append(
+                f"[pre-flight] This build was refused for its Maven version, not its JDK, so "
+                f"builds are still held on Java {held_major}."
             )
 
         # --- contract-vs-receipt assessment (Plan 6 Stage C, spec §C5) ------
@@ -1423,15 +1434,30 @@ class BuildTool(BaseTool):
         dispatch (a Maven version not installed, no pom.xml) never ran. A
         detached handoff has not finished; a build the controller ends later
         is recorded where it ends it. A build Maven's own version contract
-        refused (``MAVEN_VERSION_ERROR``) stopped for the Maven that ran it,
-        not for its JDK, so it does not count either: the hold stands.
+        refused stopped for the Maven that ran it, not for its JDK, so it does
+        not count either: the hold stands.
         """
+        return (
+            BuildTool._ended_after_dispatch(result)
+            and not BuildTool._refused_by_maven_version(result)
+        )
+
+    @staticmethod
+    def _ended_after_dispatch(result: Any) -> bool:
+        """A dispatched build that finished and did not succeed, for any reason."""
         return (
             isinstance(result, ToolResult)
             and result.invocation_status is InvocationStatus.COMPLETED
             and result.operation_outcome is OperationOutcome.FAILED
             and (result.metadata or {}).get("runner_dispatched") is True
-            and not refused_by_maven_version(result.error_code)
+        )
+
+    @staticmethod
+    def _refused_by_maven_version(result: Any) -> bool:
+        """The Maven tool classified the build MAVEN_VERSION_ERROR and read
+        from its log that Maven's version contract is what ended it."""
+        return isinstance(result, ToolResult) and refused_by_maven_version(
+            result.error_code, result.metadata
         )
 
     def _note_build_result(self, result: Any, major: Any) -> None:

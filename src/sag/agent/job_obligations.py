@@ -1260,16 +1260,30 @@ def note_terminal_exit(orchestrator: Any, obligation: Mapping[str, Any], exit_co
 
     The JDK it ran on is the one its dispatch recorded. The hold belongs to
     the container, so a build an earlier command in it left running counts
-    too. Never raises.
+    too. A build whose log shows Maven's own version contract ended it is
+    not recorded, by the same reading the Maven tool and the build facade
+    use (`maven_version_contract_ended_build`); a log that cannot be read
+    is no such showing. Never raises.
     """
     try:
         from sag.tools.internal.java_hold import record_build_without_success
+        from sag.tools.internal.maven_version_refusal import (
+            maven_version_contract_ended_build,
+        )
 
         if exit_code == 0:
             return
         major = (obligation.get("effective_jdk") or {}).get("major")
-        if major:
-            record_build_without_success(orchestrator, major)
+        if not major:
+            return
+        try:
+            log = _read_complete_log(orchestrator, obligation.get("log_path")) or ""
+        except Exception as exc:
+            logger.debug(f"detached build log unreadable for the JDK hold: {exc}")
+            log = ""
+        if maven_version_contract_ended_build(log):
+            return
+        record_build_without_success(orchestrator, major)
     except Exception as exc:  # the hold never breaks reconciliation
         logger.debug(f"JDK hold not updated from a detached exit: {exc}")
 

@@ -8,6 +8,57 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The tool's own Maven install and the JDK hold, after review (2026-11-16)
+
+- **A POM range the default Maven misses gets the newest Maven inside it.**
+  The tool took the line nearest the range's lower bound, so `[3.2.5,3.9)`
+  installed Maven 3.3.9 (which current plugins refuse by their own
+  prerequisite, a failure that ends the JDK hold), and `(,3.9)` refused the
+  build although Maven 3.8.8 fits. It now installs the version the wrapper
+  names when the range admits it, else the default, else the newest
+  distribution the route installs that lies inside the range. When none does,
+  the call fails naming the range and every distribution tried. A bare
+  `<version>3.9.10</version>` is read as the minimum the enforcer reads it
+  as, and a wrapper pin the route cannot install gets the default with a
+  sentence saying so. A failed route's facts (the distribution it could
+  install, the requirement) are in the error.
+- **Every answer of a build call that installed Maven says so.** The build's
+  result carries `auto_installed` and `maven_install` (the floor, the reason,
+  the distribution's URL and version) on success too, and the `[toolchain]`
+  line now also reaches a build handed off at the window (logging-flume's
+  first build), one that timed out, and one whose installed Maven the
+  resolver could not find.
+- **Only a build Maven's version contract ended keeps the hold.** The tool
+  names `MAVEN_VERSION_ERROR` whenever the enforcer's Maven line is in the
+  log, also when the rule did not stop the build and it went on to fail on
+  the held JDK. One reading of the log (`maven_version_contract_ended_build`)
+  now decides it at all three places that record a failed build (the Maven
+  tool, the build facade through the tool's `maven_version_refused`, and a
+  detached build's exit, which reads the job log): the detected Maven lies
+  outside the stated range, every goal that failed is the enforcer's, no
+  compiler error or failed test follows, and nothing the handler names
+  instead (Java, no compiler, memory, network) is in the log. A log that
+  cannot be read ends the hold, as before. When the hold stands, the build's
+  answer says "This build was refused for its Maven version, not its JDK, so
+  builds are still held on Java N."
+- **The analyze answer is vouched for by the host.** The kept survey answer
+  lives in the container, where the bash tool can write. The host now keeps
+  the sha256 of the bytes it wrote, and only those exact bytes answer: a
+  record changed in the container, or one a `continue` run finds from an
+  earlier process, is surveyed again. Build output counts as a change to the
+  tree (`git status --ignored` prints `target/`), so the saving is for an
+  analyze made before the first build, the smoke's case.
+- **Pinned by tests:** the POM ranges above, the range the route is handed,
+  a wrapper pin outside the range, a bare version, an unknown pin, a
+  present-but-not-executable wrapper, the route failing or raising, the
+  production resolver running the build on the installed Maven, the install
+  run as root under a project user; the facade over the real Maven tool with
+  commons-pool's log; a non-fatal Maven line followed by a compile failure or
+  failed tests; each failure the handler names instead; a detached exit; and
+  for the analyze answer each of its guards, a tree that changed during the
+  survey, the status check against a real git repository, and the cached
+  text through the project facade, held and released.
+
 ### The Maven the tool installs, and what the smoke found (2026-11-16)
 
 - **The Maven the build tool installs by itself is the provision route's.**

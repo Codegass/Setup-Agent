@@ -140,6 +140,19 @@ def floor_from_requirement(requirement: Any) -> Optional[str]:
     return normalize_maven_floor(match.group(0)) if match else None
 
 
+def installable_maven_distributions() -> Tuple[str, ...]:
+    """Every distribution this harness can install, newest first: each line's
+    release and the explicit patches. Each is its own floor
+    (`maven_distribution_for_floor(v) == v`)."""
+    return tuple(
+        sorted(
+            set(MAVEN_DISTRIBUTIONS.values()) | MAVEN_EXPLICIT_PATCHES,
+            key=maven_version_tuple,
+            reverse=True,
+        )
+    )
+
+
 def maven_installable_floors() -> str:
     """Supported line defaults and exact patches, for actionable refusals."""
     return ", ".join(sorted(set(MAVEN_DISTRIBUTIONS) | MAVEN_EXPLICIT_PATCHES, key=maven_version_tuple))

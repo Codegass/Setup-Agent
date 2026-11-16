@@ -243,19 +243,32 @@ def record_build_without_success(orchestrator: Any, major: Any) -> bool:
 # enforcer `requireMavenVersion` rule, the Maven a plugin requires): the build
 # stopped because of the Maven that ran it, before any compiler ran.
 MAVEN_VERSION_CONTRACT_ERROR = "MAVEN_VERSION_ERROR"
+# Set by the Maven tool on a MAVEN_VERSION_ERROR result: True only when the
+# log shows Maven's version contract is what ended the build
+# (`maven_version_refusal.maven_version_contract_ended_build`). The handler
+# gives the code whenever the enforcer's Maven line is in the log, also when
+# the build went on and failed for another reason.
+MAVEN_VERSION_REFUSED_KEY = "maven_version_refused"
 
 
-def refused_by_maven_version(error_code: Any) -> bool:
+def refused_by_maven_version(error_code: Any, metadata: Any = None) -> bool:
     """Whether a build that did not succeed was refused for the Maven that ran
     it, not for the JDK it ran on.
 
     Such a build is not recorded as a build without success: it says nothing
-    about the held JDK, so the hold stands. Only the tool's own classification
-    counts (``MAVEN_VERSION_ERROR``); a build that failed before compilation
-    for another reason (an enforcer rule on the Java version among them) still
-    ends the hold.
+    about the held JDK, so the hold stands. Both must hold: the tool's own
+    classification (``MAVEN_VERSION_ERROR``), and its reading of the log that
+    the version contract is what ended the build
+    (``metadata[MAVEN_VERSION_REFUSED_KEY]`` is True). A build that failed
+    before compilation for another reason (an enforcer rule on the Java
+    version among them) still ends the hold, and so does a build that went on
+    past a non-fatal Maven line and failed there.
     """
-    return error_code == MAVEN_VERSION_CONTRACT_ERROR
+    return (
+        error_code == MAVEN_VERSION_CONTRACT_ERROR
+        and isinstance(metadata, Mapping)
+        and metadata.get(MAVEN_VERSION_REFUSED_KEY) is True
+    )
 
 
 def record_failed_install(orchestrator: Any, major: Any) -> bool:
