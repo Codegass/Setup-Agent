@@ -473,3 +473,51 @@ def test_a_failed_install_fails_the_call_with_the_routes_output_and_no_apt_fallb
         "the distribution's own Maven package was not installed instead" in suggestion
         for suggestion in (result.suggestions or ())
     )
+
+
+@pytest.mark.parametrize(
+    "pom_range, installed",
+    [
+        # Maven's exact pin; the default is that version.
+        ("[3.9.9]", "3.9.9"),
+        # An exact pin of another distribution the harness installs.
+        ("[3.9.11]", "3.9.11"),
+        # Two sets; the default lies in the second.
+        ("[3.8.1,3.9.0),(3.9.0,)", "3.9.9"),
+        # Two sets that leave out the default.
+        ("(,3.9.9),(3.9.9,)", "3.9.16"),
+    ],
+)
+def test_an_exact_pin_or_a_range_of_several_sets_installs_a_maven_inside_it(pom_range, installed):
+    orch = NoMavenOrchestrator(pom=_enforcer_pom(pom_range))
+
+    result = _tool(orch, installed_version=installed).execute(
+        command="test", working_directory=PROJECT
+    )
+
+    assert result.succeeded is True, result.error
+    assert orch.maven.downloads == [installed]
+    assert orch.ran("apt-get") == []
+    assert f"Apache Maven {installed} was installed and made active" in result.output
+    assert result.metadata["maven_install"]["requirement"] == pom_range
+
+
+def test_a_pom_range_the_harness_cannot_read_installs_the_default_and_says_it_was_not_read():
+    # Properties on both bounds: the POM's range is not something the
+    # harness can check a distribution against, so it is not claimed that
+    # no distribution satisfies it.
+    orch = NoMavenOrchestrator(pom=_enforcer_pom("[${maven.min},${maven.max})"))
+
+    result = _tool(orch).execute(command="test", working_directory=PROJECT)
+
+    assert result.succeeded is True, result.error
+    assert orch.maven.downloads == ["3.9.9"]
+    assert orch.ran("apt-get") == []
+    assert (
+        "the project's pom.xml states the Maven range [${maven.min},${maven.max}), which "
+        "this harness cannot read, so the default was installed without checking it"
+    ) in result.output
+    install = result.metadata["maven_install"]
+    assert install["requirement"] is None
+    assert install["unread_requirement"] == "[${maven.min},${maven.max})"
+    assert "distributions_tried" not in install

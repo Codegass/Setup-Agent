@@ -789,17 +789,82 @@ class ToolchainManager:
         # for unsupported expressions. Unknown cannot satisfy a hard constraint.
         return all(java_constraint_matches(bound, version) is True for bound in constraints)
 
+    def reads_requirement(self, requirement: Optional[ToolVersionRequirement]) -> bool:
+        """Whether this matcher can read the requirement at all.
+
+        A requirement it cannot read (a `${...}` property for a bound, a set
+        that is not closed, a bound that is not a version) is refused by
+        `matches_requirement` for every version, so a caller must not take
+        that refusal to mean no version satisfies it.
+        """
+        if requirement is None or requirement.kind == "preferred":
+            return True
+        raw = requirement.raw.strip()
+        if "${" in raw:
+            return False
+        if requirement.kind == "range" and raw.startswith(("[", "(")):
+            sets = self._range_sets(raw)
+            return sets is not None and all(
+                not bound or self._is_version(bound)
+                for _, lower, upper, _ in sets
+                for bound in (lower, upper)
+            )
+        bounds = [re.sub(r"^(?:>=|<=|>|<)", "", clause.strip()) for clause in raw.split(",")]
+        return all(self._is_version(bound.strip()) for bound in bounds)
+
+    @staticmethod
+    def _is_version(text: str) -> bool:
+        return re.fullmatch(r"\d+(?:[._-][0-9A-Za-z]+)*", text) is not None
+
+    @staticmethod
+    def _range_sets(raw_range: str) -> Optional[List[Tuple[bool, str, str, bool]]]:
+        """Maven's version range as its sets: (lower inclusive, lower, upper,
+        upper inclusive) each. `[3.9.9]` is one set of one version, and
+        `[3.8.1,3.9.0),(3.9.0,)` two sets a version may lie in either of.
+        None when the text is not a range of that shape."""
+        sets: List[Tuple[bool, str, str, bool]] = []
+        rest = raw_range.strip()
+        while rest:
+            match = re.match(r"([\[\(])([^\]\)\[\(]*)([\]\)])\s*(,\s*)?", rest)
+            if match is None:
+                return None
+            opening, inside, closing, separator = match.groups()
+            if "," in inside:
+                lower, upper = (part.strip() for part in inside.split(",", 1))
+                if "," in upper:
+                    return None
+            elif opening == "[" and closing == "]" and inside.strip():
+                lower = upper = inside.strip()
+            else:
+                return None
+            sets.append((opening == "[", lower, upper, closing == "]"))
+            rest = rest[match.end() :]
+            if rest and not separator:
+                return None
+            if separator and not rest:
+                return None
+        return sets or None
+
     def _matches_range(self, version: str, raw_range: str) -> bool:
         if not raw_range.startswith(("[", "(")):
             return self._matches_relational_range(version, raw_range)
 
-        match = re.match(r"^([\[\(])\s*([^,]*)\s*,\s*([^\]\)]*)\s*([\]\)])$", raw_range)
-        if not match:
+        sets = self._range_sets(raw_range)
+        if sets is None:
             return False
-        lower_inclusive = match.group(1) == "["
-        upper_inclusive = match.group(4) == "]"
-        lower = match.group(2).strip()
-        upper = match.group(3).strip()
+        return any(
+            self._inside_set(version, lower_inclusive, lower, upper, upper_inclusive)
+            for lower_inclusive, lower, upper, upper_inclusive in sets
+        )
+
+    def _inside_set(
+        self,
+        version: str,
+        lower_inclusive: bool,
+        lower: str,
+        upper: str,
+        upper_inclusive: bool,
+    ) -> bool:
         if lower:
             cmp_lower = self._compare_versions(version, lower)
             if cmp_lower < 0 or (cmp_lower == 0 and not lower_inclusive):

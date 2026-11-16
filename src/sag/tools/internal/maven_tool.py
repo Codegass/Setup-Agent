@@ -2685,7 +2685,7 @@ class MavenTool(BaseTool):
         instead (apt's Maven 3.8.7 is refused at once by about half the
         development projects).
         """
-        floor, requirement, reason = self._maven_to_install(
+        floor, requirement, reason, unread_requirement = self._maven_to_install(
             working_directory, requirements, runner_choice
         )
         if floor is None:
@@ -2743,6 +2743,11 @@ class MavenTool(BaseTool):
             "maven_version_floor": floor,
             "requirement": requirement.raw if requirement else None,
             "reason": reason or None,
+            **(
+                {"unread_requirement": unread_requirement.raw}
+                if unread_requirement is not None
+                else {}
+            ),
             **dict(installed.metadata or {}),
             **({"route_facts": route_facts} if route_facts else {}),
             "error_code": installed.error_code,
@@ -2794,9 +2799,12 @@ class MavenTool(BaseTool):
         working_directory: Optional[str],
         requirements: Optional[Mapping[str, Any]],
         runner_choice: Optional[Mapping[str, Any]],
-    ) -> tuple[Optional[str], Optional[ToolVersionRequirement], str]:
+    ) -> tuple[
+        Optional[str], Optional[ToolVersionRequirement], str, Optional[ToolVersionRequirement]
+    ]:
         """(the floor to ask the provision route for, the POM's Maven range or
-        None, why the floor is not the default in plain words or "").
+        None, why the floor is not the default in plain words or "", the POM's
+        Maven range when this harness cannot read it, else None).
 
         The order: the version the project's Maven wrapper names, when the
         route can install it; else the route's default. When the POM states
@@ -2805,7 +2813,10 @@ class MavenTool(BaseTool):
         range's lower bound would pick the oldest, Maven 3.3.9 for
         `[3.2.5,3.9)`, which current plugins refuse by their own
         prerequisite). When no installable distribution lies inside the
-        range, the floor is None and the call fails saying so.
+        range, the floor is None and the call fails saying so. That is said
+        only of a range the matcher can read: one it cannot (a `${...}`
+        property for a bound) is not checked, the floor stands, and the
+        reason says the range was not read.
         """
         choice = dict(runner_choice or {})
         pinned = choice.get("pinned_version")
@@ -2839,6 +2850,16 @@ class MavenTool(BaseTool):
             if working_directory
             else None
         )
+        if requirement is not None and not ToolchainManager(None).reads_requirement(requirement):
+            # A range this harness cannot read (a `${...}` property for a
+            # bound) refuses every version, so it says nothing about which
+            # distribution fits: the floor above stands, the route is not
+            # asked to check the range, and the answer says it was not read.
+            unread = (
+                f"the project's pom.xml states the Maven range {requirement.raw}, which this "
+                "harness cannot read, so the default was installed without checking it"
+            )
+            return floor, None, (f"{reason}; {unread}" if reason else unread), requirement
         if requirement is not None:
             matcher = ToolchainManager(None)
             if not matcher.matches_requirement(maven_distribution_for_floor(floor), requirement):
@@ -2852,10 +2873,10 @@ class MavenTool(BaseTool):
                     None,
                 )
                 if inside is None:
-                    return None, requirement, ""
+                    return None, requirement, "", None
                 floor = inside
                 reason = f"the project's pom.xml requires Maven {requirement.raw}"
-        return floor, requirement, reason
+        return floor, requirement, reason, None
 
     def _analyze_maven_output(self, output: str, exit_code: int) -> Dict[str, Any]:
         """Analyze Maven output for key information."""

@@ -8,6 +8,23 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The tool's own Maven install, what the review check left open (2026-11-16)
+
+- **A Maven range is read in every spelling Maven allows, or said to be
+  unread.** The version matcher read only one set with two bounds, so Maven's
+  exact pin `[3.9.9]` and a range of several sets (`[3.8.1,3.9.0),(3.9.0,)`)
+  refused every version, 3.9.9 too. With no Maven installed, the build call
+  then failed saying no distribution the harness installs satisfies the
+  range, and listed 3.9.9 among those tried. The matcher now reads both
+  spellings: a pin admits that one version, and a version inside any of the
+  sets is inside the range. This holds wherever the matcher is used (the
+  tool's own install, the provision route's check, resolution, the reading of
+  a Maven version refusal). A range it still cannot read, with a `${...}`
+  property for a bound, is no longer taken to mean nothing fits: the default
+  is installed, the route is not asked to check it, the answer says the range
+  was not read, and `maven_install.unread_requirement` records it. The
+  no-fit failure is now stated only of a range the matcher could read.
+
 ### The tool's own Maven install and the JDK hold, after review (2026-11-16)
 
 - **A POM range the default Maven misses gets the newest Maven inside it.**
