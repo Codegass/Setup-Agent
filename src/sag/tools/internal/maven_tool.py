@@ -89,6 +89,36 @@ def _reactor_receipt_fields(output: Optional[str]) -> Dict[str, Any]:
     return {"module_outcomes": _reactor_module_outcomes(output)}
 
 
+def acceptance_task_refusal(orchestrator: Any, code: str) -> ToolResult:
+    """The answer to a Maven call the fixed-task check could not let through.
+
+    While the run's record names no commit for the checkout, the answer says
+    so and names the call that records it; every other code stays as it was.
+    """
+    from sag.agent.acceptance_task import TASK_RUN_PIN_TARGET_SHA_MISSING
+
+    error, suggestions = code, []
+    if code == TASK_RUN_PIN_TARGET_SHA_MISSING:
+        root = getattr(orchestrator, "acceptance_task_root", None) or "/workspace"
+        task = getattr(orchestrator, "acceptance_task", None)
+        repository = getattr(orchestrator, "acceptance_task_repository", None) or "<repository URL>"
+        ref = getattr(orchestrator, "checkout_ref", None) or getattr(task, "sha", None)
+        call = f"project(action='clone', repo_url='{repository}'"
+        call += f", ref='{ref}')" if ref else ")"
+        error = (
+            f"This run's record names no commit for the checkout at {root} yet, so this "
+            f"Maven call cannot be checked against the fixed task ({code})."
+        )
+        suggestions = [f"{call} records the checkout's commit in this run's record"]
+    return ToolResult.completed_failure(
+        output="",
+        error=error,
+        error_code="ACCEPTANCE_TASK_UNAVAILABLE",
+        suggestions=suggestions,
+        metadata={"runner_dispatched": False},
+    )
+
+
 class MavenTool(BaseTool):
     """Maven build tool with enhanced error handling and raw output access."""
 
@@ -301,12 +331,7 @@ class MavenTool(BaseTool):
         try:
             task_version = task_maven_requirement(self.orchestrator, current_contract())
         except ValueError as exc:
-            return ToolResult.completed_failure(
-                output="",
-                error=str(exc),
-                error_code="ACCEPTANCE_TASK_UNAVAILABLE",
-                metadata={"runner_dispatched": False},
-            )
+            return acceptance_task_refusal(self.orchestrator, str(exc))
         if (
             task_version
             and requested_version

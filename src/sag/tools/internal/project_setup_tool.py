@@ -34,6 +34,25 @@ from .python_env import detect_installer, ensure_venv_pip, venv_repair_note
 _JVM_BINDING_MARKERS = ("pom.xml", "build.gradle", "build.gradle.kts")
 
 
+def commit_named_by_ref(execute: Any, clone_path: str, requested_ref: str, **kwargs: Any) -> str:
+    """The commit ``requested_ref`` names in the checkout at ``clone_path``, or "".
+
+    A full 40-hex commit id names itself and needs no git call. Any other ref
+    is resolved locally with ``rev-parse --verify``; nothing is fetched.
+    """
+
+    ref = str(requested_ref or "").strip()
+    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
+        return ref.lower()
+    ref_spec = shlex.quote(f"{ref}^{{commit}}")
+    result = execute(
+        f"git -C {shlex.quote(clone_path)} rev-parse --verify --quiet {ref_spec}", **kwargs
+    ) or {}
+    if result.get("exit_code") != 0:
+        return ""
+    return str(result.get("output") or "").strip().lower()
+
+
 def detect_jvm_binding_dir(project_type: Dict[str, Any], directory: str) -> Optional[str]:
     """Return the nested JVM-binding directory for a python-primary repo, else None.
 
@@ -1875,15 +1894,11 @@ class ProjectSetupTool(BaseTool):
         }
         if requested_ref:
             metadata["ref"] = requested_ref
-            ref_spec = shlex.quote(f"{requested_ref}^{{commit}}")
-            ref_result = self.orchestrator.execute_command(
-                f"git -C {shlex.quote(clone_path)} rev-parse --verify --quiet {ref_spec}",
+            ref_commit = commit_named_by_ref(
+                self.orchestrator.execute_command,
+                clone_path,
+                requested_ref,
                 workdir=working_directory,
-            )
-            ref_commit = (
-                str(ref_result.get("output") or "").strip()
-                if ref_result.get("exit_code") == 0
-                else ""
             )
             ref_matches = bool(resolved_commit) and ref_commit == resolved_commit
             metadata["ref_matches"] = ref_matches

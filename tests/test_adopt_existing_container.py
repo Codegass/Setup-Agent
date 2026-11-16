@@ -15,9 +15,11 @@ pinned set unseen.
 import base64
 import hashlib
 import io
+import json
 import re
 import shlex
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +30,7 @@ from rich.console import Console
 import sag.config as config_module
 import sag.config.logger as logger_module
 import sag.main as main_module
+from sag.config import get_session_logger
 from sag.agent.agent import SetupAgent
 from sag.agent.task_provisioning import ProvisionAction, assess_provision_result
 from sag.agent.verdict_finalizer import ReportDeliveryStatus, RunTermination, RunTerminationStatus
@@ -733,16 +736,24 @@ def test_an_adopted_run_pin_keeps_the_first_commit_it_recorded(monkeypatch):
     assert boundaries == ["task_start"]
 
 
-def test_a_default_run_pin_follows_each_recorded_commit_as_before(monkeypatch):
+def test_a_default_run_pin_also_keeps_the_first_commit_it_recorded(monkeypatch):
+    """This used to pin the opposite: a default run's pin followed every later
+    clone answer. The pin is first-write-wins in every configuration now, so a
+    model can never move it to another commit by cloning again."""
     import sag.agent.worktree_evidence as worktree_evidence
 
-    monkeypatch.setattr(worktree_evidence, "record_worktree_boundary", lambda o, name: None)
+    boundaries = []
+    monkeypatch.setattr(
+        worktree_evidence, "record_worktree_boundary", lambda o, name: boundaries.append(name)
+    )
     agent = _pin_agent(adopted=False)
 
     agent._record_target_repo_sha(COMMIT)
     agent._record_target_repo_sha("f" * 40)
 
-    assert agent.pins == [COMMIT, "f" * 40]
+    assert agent.pins == [COMMIT]
+    assert agent._observed_target_repo_sha == COMMIT
+    assert boundaries == ["task_start"]
 
 
 def test_adopted_execs_carry_the_environment_container_creation_sets(docker_world, monkeypatch):
@@ -982,6 +993,11 @@ class FilesystemResponder:
             return 0, b"", b""
         if "test -d /workspace/.setup_agent" in command:
             return 0, b"EXISTS\n", b""
+        # The framework's checkout is already in the adopted container.
+        if command == "test -e /workspace/commons-cli/.git":
+            return 0, b"", b""
+        if command == "git -C /workspace/commons-cli rev-parse HEAD":
+            return 0, (COMMIT + "\n").encode("ascii"), b""
         if "setup-report-*.md" in command:
             return 0, b"/workspace/setup-report-commons-cli.md\n", b""
         try:
@@ -1000,10 +1016,22 @@ def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
     container = docker_world.place("running", FilesystemResponder())
     loops = []
     jobs = []
+    starts = []
 
     def model_loop(self, *args, **kwargs):
         loops.append(args)
         orchestrator = self.orchestrator
+        # Before any model turn the run pin already names the checkout's
+        # commit, and the task_start worktree snapshot exists.
+        pin = json.loads(self._run_pin_host_path.read_text(encoding="utf-8"))
+        starts.append(pin["target_repo_sha"])
+        evidence = Path(get_session_logger().session_log_dir) / "worktree-evidence"
+        starts.append(
+            sorted(
+                json.loads(path.read_text(encoding="utf-8"))["boundary"]
+                for path in evidence.glob("wt-*.json")
+            )
+        )
         # What the loop's tools reach: a plain exec, a detached job with its
         # poll and inspect, an archive read, and the container info.
         assert orchestrator.execute_command("echo plain")["exit_code"] == 0
@@ -1041,6 +1069,8 @@ def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
     assert result.exception is None or isinstance(result.exception, SystemExit), result.output
     assert "Setup failed" not in result.output, result.output
     assert jobs and jobs[0].get("docker_exec_id"), jobs
+    # The harness read the framework's checkout itself: no clone call needed.
+    assert starts == [COMMIT, ["task_start"]], starts
     assert cli_calls == []
     names = docker_world.record.names
     assert names & FORBIDDEN == set(), sorted(names & FORBIDDEN)

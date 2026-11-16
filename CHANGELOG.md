@@ -8,6 +8,35 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The harness records the checkout's commit at start (2026-11-16)
+
+- **A checkout already in the container is pinned before the model's first
+  turn.** `sag project` reads HEAD of `/workspace/<project>` itself, with the
+  same reader the receipts use, and records it in the run pin together with
+  the `task_start` worktree snapshot. With `--ref` it records only a HEAD that
+  is the commit the ref names (a full commit id compares directly); at another
+  commit nothing is recorded and the clone answer reports the difference, as
+  before. The host log says which happened. No checkout: nothing is read or
+  said. In the development run of 2026-11-13 four of 32 adopted attempts never
+  called `project clone`; their pin had no commit, every Maven call was refused
+  (`task_run_pin_unavailable`) and the build gate aborted the run
+  (`receipt_binding_target_sha_missing`), twice after a green build. In all
+  four the HEAD at start was the run's `--ref`.
+- **The pin keeps its first commit in every configuration.** A later clone
+  answer at another commit no longer moves a default run's pin; the
+  disagreement is a host log warning, as in an adopted container. Only a
+  clone answer for `/workspace/<project>` can pin: a clone into another
+  directory does not.
+- **A pin that still names no commit says so.** The provision gate does not
+  accept a success claim while the run's record names no commit for the
+  checkout, and names the `project(action='clone', ...)` call, with the run's
+  repository and ref, that records it. An unreadable record keeps today's
+  handling. The Maven tool refuses only when a fixed task is declared; the
+  refusal then says what is missing and suggests the same call. The card
+  reads that case as `task_run_pin_target_sha_missing`, "the record that
+  fixes this run's inputs names no commit for the checkout", instead of "could
+  not be read".
+
 ### The JDK to use is the one the project's own CI builds and tests on (2026-11-13)
 
 - **The survey reads the repository's CI configuration.** For a Java project

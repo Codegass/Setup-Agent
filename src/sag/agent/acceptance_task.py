@@ -21,6 +21,7 @@ from sag.agent.control_events import canonical_sha256
 # Snapshot-level reason strings, named for enumeration. Values are unchanged.
 TASK_EXECUTION_SCOPE_UNAVAILABLE = "task_execution_scope_unavailable"
 TASK_RUN_PIN_UNAVAILABLE = "task_run_pin_unavailable"
+TASK_RUN_PIN_TARGET_SHA_MISSING = "task_run_pin_target_sha_missing"
 TASK_DEFINITION_MISSING_OR_CHANGED = "task_definition_missing_or_changed"
 TASK_REPOSITORY_OR_REVISION_MISMATCH = "task_repository_or_revision_mismatch"
 TASK_CURRENT_CHECKOUT_MISMATCH = "task_current_checkout_mismatch"
@@ -31,6 +32,7 @@ TASK_REASON_CODES: frozenset[str] = frozenset(
     {
         TASK_EXECUTION_SCOPE_UNAVAILABLE,
         TASK_RUN_PIN_UNAVAILABLE,
+        TASK_RUN_PIN_TARGET_SHA_MISSING,
         TASK_DEFINITION_MISSING_OR_CHANGED,
         TASK_REPOSITORY_OR_REVISION_MISMATCH,
         TASK_CURRENT_CHECKOUT_MISMATCH,
@@ -156,8 +158,16 @@ def load_acceptance_task(path: str | Path) -> AcceptanceTask:
 
 
 def pinned_acceptance_task(scope) -> AcceptanceTask | None:
-    """Read the task from the existing host-authorized run pin, not model text."""
+    """Read the task from the existing host-authorized run pin, not model text.
+
+    A pin that names no commit yet still says whether a task is declared:
+    without one there is nothing to check, so nothing is refused.
+    """
     if not scope.available:
+        if scope.status == "target_sha_missing":
+            if not scope.acceptance_task_declared:
+                return None
+            raise ValueError(TASK_RUN_PIN_TARGET_SHA_MISSING)
         raise ValueError(TASK_RUN_PIN_UNAVAILABLE)
     if not scope.acceptance_task_declared:
         return None
@@ -308,7 +318,11 @@ def build_task_completion(
     elif task is None:
         return None  # Historical runs did not declare this completion contract.
     if not scope.available:
-        return unavailable(TASK_RUN_PIN_UNAVAILABLE)
+        return unavailable(
+            TASK_RUN_PIN_TARGET_SHA_MISSING
+            if scope.status == "target_sha_missing"
+            else TASK_RUN_PIN_UNAVAILABLE
+        )
     if task is None or expected != task.sha256 or not scope.acceptance_task_declared:
         return unavailable(TASK_DEFINITION_MISSING_OR_CHANGED)
     if task.repo != repository_identity(repository) or task.sha != scope.target_sha:

@@ -6253,7 +6253,11 @@ class ReActEngine:
         callback = getattr(self, "_target_repo_sha_callback", None)
         if resolved_commit and callable(callback):
             try:
-                callback(str(resolved_commit))
+                # The directory the answer is about decides whether it can pin.
+                callback(
+                    str(resolved_commit),
+                    checkout_path=str((result.metadata or {}).get("clone_path") or ""),
+                )
             except Exception as exc:
                 logger.warning(f"Could not update target repository run pin: {exc}")
 

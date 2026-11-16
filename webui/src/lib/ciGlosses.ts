@@ -47,6 +47,7 @@ export const REASON_GLOSS: Record<string, string> = {
   // Required task
   "task_execution_scope_unavailable": "the run recorded no command scope to check the task against",
   "task_run_pin_unavailable": "the record that fixes this run's inputs could not be read",
+  "task_run_pin_target_sha_missing": "the record that fixes this run's inputs names no commit for the checkout",
   "task_definition_missing_or_changed": "the task definition is missing or no longer matches",
   "task_repository_or_revision_mismatch": "the task names a different repository or commit",
   "task_current_checkout_mismatch": "the workspace is not at the task's frozen commit",

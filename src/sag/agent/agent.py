@@ -3,7 +3,9 @@
 import json
 import os
 import platform
+import posixpath
 import re
+import shlex
 import subprocess
 import threading
 import uuid
@@ -190,6 +192,7 @@ class SetupAgent:
                 self.orchestrator.acceptance_task = None
                 self.orchestrator.acceptance_task_root = None
                 self.orchestrator.acceptance_task_repository = None
+                self.orchestrator.checkout_ref = None
                 self.orchestrator.worktree_evidence_recorder = None
                 self.orchestrator.benchmark_requirements = None
                 self.orchestrator.benchmark_evaluation_protocol = None
@@ -565,27 +568,94 @@ class SetupAgent:
             self.agent_logger.warning(f"Could not persist run pin: {exc}")
             return False
 
-    def _record_target_repo_sha(self, target_repo_sha: str) -> None:
-        # Rewrite the pin with the observed SHA (the startup write left it
-        # None); the collector's current-run validation requires the real SHA.
-        if getattr(self.orchestrator, "adopted", False) and getattr(
-            self, "_observed_target_repo_sha", None
-        ):
-            # In a container this run was given, the first clone answer is
-            # the framework's checkout; a later clone of the same directory
-            # reports wherever the model has since moved HEAD, which is not
-            # the commit the run was set to work on.
+    def _record_target_repo_sha(
+        self, target_repo_sha: str, *, checkout_path: str | None = None
+    ) -> None:
+        """Record the commit this run works on in the run pin, once.
+
+        The harness's own read of the project checkout passes no
+        ``checkout_path``. A clone answer passes the directory it reports on,
+        and only an answer for ``/workspace/<project_name>`` can pin: a clone
+        into another directory is not the checkout this run is graded on.
+        """
+        if checkout_path is not None:
+            expected = f"/workspace/{getattr(self, 'project_name', '')}"
+            reported = posixpath.normpath(str(checkout_path)) if checkout_path else ""
+            if reported != expected:
+                self.agent_logger.info(
+                    f"Run pin not set from a clone answer for {checkout_path or 'no directory'}; "
+                    f"only the checkout at {expected} is this run's"
+                )
+                return
+        if getattr(self, "_observed_target_repo_sha", None):
+            # The first recorded commit stays, in every configuration: a later
+            # clone answer reports wherever HEAD has since been moved, which
+            # is not the commit the run was set to work on.
             if target_repo_sha != self._observed_target_repo_sha:
                 self.agent_logger.warning(
                     f"Run pin keeps target commit {self._observed_target_repo_sha}; "
                     f"a later clone answer reported {target_repo_sha}"
                 )
             return
+        # Rewrite the pin with the observed SHA (the startup write left it
+        # None); the collector's current-run validation requires the real SHA.
         self._observed_target_repo_sha = target_repo_sha
         self._write_run_pin(target_repo_sha=target_repo_sha)
         from sag.agent.worktree_evidence import record_worktree_boundary
 
         record_worktree_boundary(self.orchestrator, "task_start")
+
+    def _record_checkout_commit_at_start(
+        self, project_name: str, project_ref: Optional[str]
+    ) -> None:
+        """Pin the commit of a checkout that is already there when the run starts.
+
+        A container can hold the project's checkout before the model's first
+        turn (one the run was given, or one left from earlier work). Its commit
+        is read here with the harness's own HEAD reader, so the pin no longer
+        waits for the model to call ``project clone``. With a ref, the commit
+        is recorded only when HEAD is the commit that ref names; otherwise the
+        clone answer reports the difference, as before. No checkout: nothing
+        is read, nothing is recorded, nothing is said.
+        """
+        from sag.agent.invocation_receipts import target_sha
+        from sag.tools.internal.project_setup_tool import commit_named_by_ref
+
+        checkout = f"/workspace/{project_name}"
+        execute = getattr(self.orchestrator, "execute_control_command", None)
+        if not callable(execute):
+            return
+        try:
+            probe = execute(f"test -e {shlex.quote(checkout + '/.git')}") or {}
+        except Exception as exc:
+            self.agent_logger.debug(f"Checkout probe at start unavailable: {exc}")
+            return
+        if probe.get("exit_code") != 0:
+            return  # No checkout yet: the clone answer records the commit.
+        head = str(target_sha(execute, checkout) or "").lower()
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            self.agent_logger.info(
+                f"The checkout at {checkout} has no readable commit at start; "
+                "the run pin waits for the clone answer"
+            )
+            return
+        if project_ref:
+            named = commit_named_by_ref(execute, checkout, project_ref)
+            if named != head:
+                self.agent_logger.info(
+                    f"The checkout at {checkout} is at {head}, not at the commit "
+                    f"{project_ref} names; the run pin waits for the clone answer"
+                )
+                return
+            self.agent_logger.info(
+                f"The checkout at {checkout} is at {head}, the commit {project_ref} names; "
+                "recorded in the run pin at start"
+            )
+        else:
+            self.agent_logger.info(
+                f"The checkout at {checkout} is at {head}; recorded in the run pin at start"
+            )
+        self._record_target_repo_sha(head)
 
     def _finalize_run_pin(self) -> None:
         """Rewrite the pin once the loop is done.
@@ -913,6 +983,7 @@ class SetupAgent:
             self.orchestrator.acceptance_task = acceptance_task
             self.orchestrator.acceptance_task_root = f"/workspace/{project_name}"
             self.orchestrator.acceptance_task_repository = project_url
+            self.orchestrator.checkout_ref = project_ref
             self.orchestrator.benchmark_requirements = deepcopy(requirements_definition)
             self.orchestrator.benchmark_evaluation_protocol = deepcopy(evaluation_protocol)
             self.orchestrator.benchmark_source_root = None
@@ -977,6 +1048,12 @@ class SetupAgent:
                         requirements=requirements_definition,
                         execute=self.orchestrator.execute_control_command,
                     )
+
+            # Step 1.55: A checkout already in the container is pinned now, by
+            # the harness's own read, before the model's first turn. The
+            # recorder above must exist first: the pin takes the task_start
+            # worktree snapshot.
+            self._record_checkout_commit_at_start(project_name, project_ref)
 
             # Step 1.6: Set repository URL for ReAct engine
             self.react_engine.set_repository_url(project_url, repository_ref=project_ref)

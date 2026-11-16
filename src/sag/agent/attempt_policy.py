@@ -1480,18 +1480,25 @@ def resolve_current_build_receipt_scope(
             run_id=expected_run,
             project_root=normalized_project,
         )
+    # Read before the commit check: whether a task is declared is a fact of the
+    # pin even while it names no commit, and the Maven tool refuses only then.
+    task_declared = "acceptance_task" in (pin.get("sanitized_config") or {})
+    task_pin = (pin.get("sanitized_config") or {}).get("acceptance_task")
+    task_digest = task_pin.get("sha256") if isinstance(task_pin, Mapping) else None
+    if not isinstance(task_digest, str) or re.fullmatch(r"[0-9a-f]{64}", task_digest) is None:
+        task_digest = None
     target_sha = str(pin.get("target_repo_sha") or "").strip().lower()
     if not re.fullmatch(r"[0-9a-f]{7,64}", target_sha):
         return CurrentBuildReceiptScope(
             status="target_sha_missing",
             run_id=expected_run,
             project_root=normalized_project,
+            acceptance_task_declared=task_declared,
+            acceptance_task_sha256=task_digest,
+            acceptance_task_definition=(
+                task_pin.get("definition") if isinstance(task_pin, Mapping) else None
+            ),
         )
-    task_declared = "acceptance_task" in (pin.get("sanitized_config") or {})
-    task_pin = (pin.get("sanitized_config") or {}).get("acceptance_task")
-    task_digest = task_pin.get("sha256") if isinstance(task_pin, Mapping) else None
-    if not isinstance(task_digest, str) or re.fullmatch(r"[0-9a-f]{64}", task_digest) is None:
-        task_digest = None
     return CurrentBuildReceiptScope(
         status="available",
         run_id=expected_run,

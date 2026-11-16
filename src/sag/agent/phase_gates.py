@@ -1484,7 +1484,7 @@ def _inspect_phase_evidence(
 ) -> _ValidatorObservation:
     try:
         if phase == "provision":
-            return _inspect_provision(orchestrator, project_name)
+            return _inspect_provision(orchestrator, project_name, validator=validator)
         if phase == "analyze":
             return _inspect_analyze(
                 validator,
@@ -1516,7 +1516,7 @@ def _inspect_phase_evidence(
         )
 
 
-def _inspect_provision(orchestrator, project_name) -> _ValidatorObservation:
+def _inspect_provision(orchestrator, project_name, validator=None) -> _ValidatorObservation:
     if orchestrator is None:
         raise RuntimeError("no orchestrator available")
     workdir = f"/workspace/{project_name}" if project_name else "/workspace"
@@ -1536,12 +1536,54 @@ def _inspect_provision(orchestrator, project_name) -> _ValidatorObservation:
             ),
             code="workspace_missing",
         )
+    missing_commit = _unrecorded_checkout_commit(validator, orchestrator, workdir)
+    if missing_commit is not None:
+        return missing_commit
     return _ValidatorObservation(
         ValidatorState.GREEN,
         reason=f"workspace {workdir} exists",
         evidence_refs=(workdir,),
         code="workspace_present",
         validated_facts={"provision.workspace_ready": True},
+    )
+
+
+def _unrecorded_checkout_commit(validator, orchestrator, workdir) -> _ValidatorObservation | None:
+    """The refusal while this run's record names no commit for its checkout.
+
+    Only a gate whose validator is bound to a run id checks this, and only the
+    exact ``target_sha_missing`` status: a record that is unreadable or
+    belongs to another run stays the harness's problem, handled as before.
+    The model can answer this one, by the clone call that records the commit.
+    """
+
+    run_id = str(getattr(validator, "receipt_run_id", "") or "").strip()
+    if not run_id:
+        return None
+    from sag.agent.attempt_policy import resolve_current_build_receipt_scope
+
+    scope = resolve_current_build_receipt_scope(
+        orchestrator,
+        run_id=run_id,
+        workspace_root=str(getattr(validator, "project_path", "") or "/workspace").strip(),
+        project_root=workdir,
+    )
+    if scope.status != "target_sha_missing":
+        return None
+    repository = getattr(orchestrator, "acceptance_task_repository", None) or "<repository URL>"
+    ref = getattr(orchestrator, "checkout_ref", None)
+    call = f"project(action='clone', repo_url='{repository}'"
+    call += f", ref='{ref}')" if ref else ")"
+    return _ValidatorObservation(
+        ValidatorState.RED,
+        reason=(
+            f"workspace {workdir} exists, but this run's record names no commit for it, "
+            "so no build or test result can be tied to this checkout"
+        ),
+        evidence_refs=(workdir,),
+        validated_facts={"provision.workspace_ready": True},
+        suggestions=(f"{call} records the checkout's commit in this run's record.",),
+        code="target_sha_missing",
     )
 
 
