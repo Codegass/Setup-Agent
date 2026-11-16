@@ -26,16 +26,29 @@ three cannot describe the same run differently.
   answer at another commit no longer moves a default run's pin; the
   disagreement is a host log warning, as in an adopted container. Only a
   clone answer for `/workspace/<project>` can pin: a clone into another
-  directory does not.
+  directory does not. With `--ref`, a clone answer pins only the commit that
+  ref names, so a first clone at the default branch cannot hold the pin
+  against the clone at the ref that follows it. A pin write that failed is
+  written again when the same commit is reported again.
+- **A clone into a checkout already there says which commit it is at, in
+  every configuration.** It used to report one only in an adopted container;
+  a default run that had cloned with git itself got a bare "cloned
+  successfully" that could never pin. A ref that is a full id but not HEAD
+  (an annotated tag object, say) is peeled to its commit before the answer
+  says whether it matches.
 - **A pin that still names no commit says so.** The provision gate does not
   accept a success claim while the run's record names no commit for the
-  checkout, and names the `project(action='clone', ...)` call, with the run's
-  repository and ref, that records it. An unreadable record keeps today's
-  handling. The Maven tool refuses only when a fixed task is declared; the
-  refusal then says what is missing and suggests the same call. The card
-  reads that case as `task_run_pin_target_sha_missing`, "the record that
-  fixes this run's inputs names no commit for the checkout", instead of "could
-  not be read".
+  checkout. Its reason, the text the model reads, says the record takes the
+  commit from the answer to `project(action='clone', ...)` with the run's
+  repository and ref. A failed or blocked provision in that state closes the
+  run on its evidence instead of going on to build a checkout no result can
+  be tied to. An unreadable record keeps today's handling. The Maven tool
+  refuses only when a fixed task is declared; the refusal then says, in its
+  error text, what is missing and the same call. The card reads that case as
+  `task_run_pin_target_sha_missing`, "the record that fixes this run's inputs
+  names no commit for the checkout", instead of "could not be read". The web
+  tab's built bundle does not have that sentence yet; it shows the code until
+  the next web build.
 
 ### The JDK to use is the one the project's own CI builds and tests on (2026-11-13)
 

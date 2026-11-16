@@ -34,23 +34,32 @@ from .python_env import detect_installer, ensure_venv_pip, venv_repair_note
 _JVM_BINDING_MARKERS = ("pom.xml", "build.gradle", "build.gradle.kts")
 
 
-def commit_named_by_ref(execute: Any, clone_path: str, requested_ref: str, **kwargs: Any) -> str:
-    """The commit ``requested_ref`` names in the checkout at ``clone_path``, or "".
+def ref_names_commit(
+    execute: Any, clone_path: str, requested_ref: str, commit: Optional[str], **kwargs: Any
+) -> bool:
+    """Whether ``requested_ref`` names ``commit`` in the checkout at ``clone_path``.
 
-    A full 40-hex commit id names itself and needs no git call. Any other ref
-    is resolved locally with ``rev-parse --verify``; nothing is fetched.
+    A full commit id equal to ``commit`` names it with no git call. Any other
+    ref, a 40-hex id that is not ``commit`` included (it can be an annotated
+    tag object), is peeled to its commit locally with ``rev-parse --verify``;
+    nothing is fetched. With no way to run git, only the direct match counts.
     """
 
     ref = str(requested_ref or "").strip()
-    if re.fullmatch(r"[0-9a-fA-F]{40}", ref):
-        return ref.lower()
+    head = str(commit or "").strip().lower()
+    if not ref or not head:
+        return False
+    if ref.lower() == head:
+        return True
+    if not callable(execute):
+        return False
     ref_spec = shlex.quote(f"{ref}^{{commit}}")
     result = execute(
         f"git -C {shlex.quote(clone_path)} rev-parse --verify --quiet {ref_spec}", **kwargs
     ) or {}
     if result.get("exit_code") != 0:
-        return ""
-    return str(result.get("output") or "").strip().lower()
+        return False
+    return str(result.get("output") or "").strip().lower() == head
 
 
 def detect_jvm_binding_dir(project_type: Dict[str, Any], directory: str) -> Optional[str]:
@@ -1778,19 +1787,9 @@ class ProjectSetupTool(BaseTool):
                 logger.info(f"✅ Clone succeeded despite 'already exists' warning")
                 logger.info(f"✅ Verified git repository at: {target_directory}")
 
-                if not getattr(self.orchestrator, "adopted", False):
-                    # Return success with the verification info
-                    return ToolResult.completed_success(
-                        output=f"Repository cloned successfully to {target_directory}",
-                        metadata={
-                            "repository_url": repository_url,
-                            "target_directory": target_directory,
-                            "verification_details": verification_result["details"],
-                            "clone_warning": "Directory already existed but clone succeeded",
-                        },
-                    )
-                # In a container this run was given, the checkout is the
-                # framework's: say which commit it is at.
+                # The checkout already there is used as it is, in every
+                # configuration, and the answer says which commit it is at:
+                # the run pin takes its commit from this answer.
                 return self._existing_checkout_result(
                     repository_url=repository_url,
                     target_directory=target_directory,
@@ -1869,8 +1868,8 @@ class ProjectSetupTool(BaseTool):
         """The checkout that was already in the target directory, used as it is.
 
         Nothing is fetched, reset, cleaned or checked out: a checkout someone
-        else made (the benchmark framework's, at its frozen commit) stays
-        exactly as it was. The result states which commit it is at, read
+        else made (the benchmark framework's, at its frozen commit, or one made
+        earlier in the run with git itself) stays exactly as it was. The result states which commit it is at, read
         locally, and whether that is the requested ref, so a pinned task can
         tell whether the checkout is the one it asked for.
         """
@@ -1894,13 +1893,13 @@ class ProjectSetupTool(BaseTool):
         }
         if requested_ref:
             metadata["ref"] = requested_ref
-            ref_commit = commit_named_by_ref(
+            ref_matches = ref_names_commit(
                 self.orchestrator.execute_command,
                 clone_path,
                 requested_ref,
+                resolved_commit,
                 workdir=working_directory,
             )
-            ref_matches = bool(resolved_commit) and ref_commit == resolved_commit
             metadata["ref_matches"] = ref_matches
             if not ref_matches:
                 output += (

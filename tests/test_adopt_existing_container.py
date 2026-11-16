@@ -689,24 +689,49 @@ def test_an_existing_checkout_at_another_commit_is_reported_and_left_as_it_is():
 # --- review follow-ups -----------------------------------------------------
 
 
-def test_a_default_run_cloning_into_an_existing_checkout_answers_as_before():
-    """Without adoption the existing-checkout answer is main's, byte for byte."""
+def test_a_default_run_cloning_into_an_existing_checkout_says_which_commit_it_is_at():
+    """This used to pin main's answer byte for byte, with no commit in it. The
+    run pin takes its commit from a clone answer, and the provision gate names
+    that call while the pin has none, so the answer for a checkout already
+    there carries its commit in every configuration."""
 
     orchestrator = ExistingCheckoutOrchestrator(adopted=False)
 
     result = _clone_existing(orchestrator)
 
     assert result.succeeded, result.error
-    assert result.output == "Repository cloned successfully to commons-cli"
-    assert set(result.metadata) == {
-        "repository_url",
-        "target_directory",
-        "verification_details",
-        "clone_warning",
-    }
-    assert "resolved_commit" not in result.metadata
+    assert result.metadata["resolved_commit"] == COMMIT
+    assert result.metadata["clone_path"] == "/workspace/commons-cli"
+    assert result.metadata["ref_matches"] is True
     for command in orchestrator.commands:
-        assert "rev-parse" not in command, command
+        for verb in ("fetch", "reset", "clean", "checkout", "chown", "submodule"):
+            assert verb not in command, command
+
+
+TAG_OBJECT = "b" * 40  # the id of an annotated tag object, not of a commit
+
+
+@pytest.mark.parametrize("ref", ["rel/commons-cli-1.9.0", TAG_OBJECT])
+def test_an_existing_checkout_at_the_commit_a_tag_names_matches_it(ref):
+    orchestrator = ExistingCheckoutOrchestrator(ref_commit=COMMIT)
+
+    result = _clone_existing(orchestrator, ref=ref)
+
+    assert result.metadata["ref_matches"] is True
+    assert "is at" not in result.output
+    verifies = [c for c in orchestrator.commands if "--verify" in c]
+    assert len(verifies) == 1, orchestrator.commands
+
+
+@pytest.mark.parametrize("ref", ["rel/commons-cli-1.9.0", TAG_OBJECT])
+def test_an_existing_checkout_at_another_commit_than_a_tag_names_says_so(ref):
+    orchestrator = ExistingCheckoutOrchestrator(ref_commit="f" * 40)
+
+    result = _clone_existing(orchestrator, ref=ref)
+
+    assert result.metadata["ref_matches"] is False
+    assert f"is at {COMMIT}" in result.output
+    assert len([c for c in orchestrator.commands if "--verify" in c]) == 1
 
 
 def _pin_agent(adopted):
@@ -715,7 +740,7 @@ def _pin_agent(adopted):
     agent.agent_logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
     agent._observed_target_repo_sha = None
     agent.pins = []
-    agent._write_run_pin = lambda target_repo_sha=None: agent.pins.append(target_repo_sha)
+    agent._write_run_pin = lambda target_repo_sha=None: agent.pins.append(target_repo_sha) or True
     return agent
 
 
@@ -1007,8 +1032,16 @@ class FilesystemResponder:
         return answer["exit_code"], str(answer.get("output") or "").encode("utf-8"), b""
 
 
+@pytest.mark.parametrize(
+    "ref_args, pinned",
+    [
+        ([], True),
+        (["--ref", COMMIT], True),  # the checkout is at the run's ref
+        (["--ref", "f" * 40], False),  # it is not: the pin waits for the clone answer
+    ],
+)
 def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
-    monkeypatch, tmp_path, docker_world
+    monkeypatch, tmp_path, docker_world, ref_args, pinned
 ):
     """`SetupAgent` and `project --record` as they are; only the model loop is stubbed."""
 
@@ -1032,6 +1065,7 @@ def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
                 for path in evidence.glob("wt-*.json")
             )
         )
+        starts.append(getattr(orchestrator, "checkout_ref", None))
         # What the loop's tools reach: a plain exec, a detached job with its
         # poll and inspect, an archive read, and the container info.
         assert orchestrator.execute_command("echo plain")["exit_code"] == 0
@@ -1063,14 +1097,16 @@ def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
 
     monkeypatch.setattr(main_module.subprocess, "run", no_docker_cli)
 
-    result = CliRunner().invoke(main_module.cli, ["project", REPO_URL, "--record"])
+    result = CliRunner().invoke(main_module.cli, ["project", REPO_URL, "--record", *ref_args])
 
     assert loops, result.output
     assert result.exception is None or isinstance(result.exception, SystemExit), result.output
     assert "Setup failed" not in result.output, result.output
     assert jobs and jobs[0].get("docker_exec_id"), jobs
     # The harness read the framework's checkout itself: no clone call needed.
-    assert starts == [COMMIT, ["task_start"]], starts
+    run_ref = ref_args[1] if ref_args else None
+    expected = [COMMIT, ["task_start"], run_ref] if pinned else [None, [], run_ref]
+    assert starts == expected, starts
     assert cli_calls == []
     names = docker_world.record.names
     assert names & FORBIDDEN == set(), sorted(names & FORBIDDEN)

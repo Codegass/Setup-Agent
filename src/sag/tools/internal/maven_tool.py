@@ -93,21 +93,20 @@ def acceptance_task_refusal(orchestrator: Any, code: str) -> ToolResult:
     """The answer to a Maven call the fixed-task check could not let through.
 
     While the run's record names no commit for the checkout, the answer says
-    so and names the call that records it; every other code stays as it was.
+    so and, in its error text (the part the model reads), which call's answer
+    records the commit; every other code stays as it was.
     """
     from sag.agent.acceptance_task import TASK_RUN_PIN_TARGET_SHA_MISSING
+    from sag.agent.phase_gates import checkout_commit_call
 
     error, suggestions = code, []
     if code == TASK_RUN_PIN_TARGET_SHA_MISSING:
         root = getattr(orchestrator, "acceptance_task_root", None) or "/workspace"
-        task = getattr(orchestrator, "acceptance_task", None)
-        repository = getattr(orchestrator, "acceptance_task_repository", None) or "<repository URL>"
-        ref = getattr(orchestrator, "checkout_ref", None) or getattr(task, "sha", None)
-        call = f"project(action='clone', repo_url='{repository}'"
-        call += f", ref='{ref}')" if ref else ")"
+        call = checkout_commit_call(orchestrator)
         error = (
             f"This run's record names no commit for the checkout at {root} yet, so this "
-            f"Maven call cannot be checked against the fixed task ({code})."
+            f"Maven call cannot be checked against the fixed task ({code}). The record "
+            f"takes its commit from the answer to {call} while {root} is at that commit."
         )
         suggestions = [f"{call} records the checkout's commit in this run's record"]
     return ToolResult.completed_failure(

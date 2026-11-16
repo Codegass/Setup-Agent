@@ -97,9 +97,11 @@ def test_bigtop_repair_is_dependency_valid_and_append_only():
 
 
 def test_a_session_whose_commit_came_from_a_clone_answer_still_replays(tmp_path):
-    """Before 2026-11-16 a run's commit reached the pin only through a tool
-    answer carrying `resolved_commit`. The harness now also reads it at start;
-    a recorded session of the old shape replays to the same snapshot."""
+    """A guard only, not coverage of the start read: replay reads neither
+    `resolved_commit` nor `clone_path` and replays recorded validator
+    observations instead of grading provision again, so it passed before the
+    2026-11-16 change and must keep passing after it. It keeps a tool answer
+    carrying those keys from ever disturbing a replay."""
     rows = [
         json.loads(line)
         for line in (FIXTURES / "paramiko.jsonl").read_text(encoding="utf-8").splitlines()

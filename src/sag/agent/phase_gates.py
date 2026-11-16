@@ -1554,7 +1554,11 @@ def _unrecorded_checkout_commit(validator, orchestrator, workdir) -> _ValidatorO
     Only a gate whose validator is bound to a run id checks this, and only the
     exact ``target_sha_missing`` status: a record that is unreadable or
     belongs to another run stays the harness's problem, handled as before.
-    The model can answer this one, by the clone call that records the commit.
+    The model can answer this one: a clone answer for the checkout, at the
+    run's ref, records the commit. That is stated in the reason, the text the
+    model reads, as a fact of how the record is made. The workspace is not
+    reported ready, so a provision closed in this state ends the run on its
+    evidence instead of building a checkout no result can be tied to.
     """
 
     run_id = str(getattr(validator, "receipt_run_id", "") or "").strip()
@@ -1570,21 +1574,30 @@ def _unrecorded_checkout_commit(validator, orchestrator, workdir) -> _ValidatorO
     )
     if scope.status != "target_sha_missing":
         return None
-    repository = getattr(orchestrator, "acceptance_task_repository", None) or "<repository URL>"
-    ref = getattr(orchestrator, "checkout_ref", None)
-    call = f"project(action='clone', repo_url='{repository}'"
-    call += f", ref='{ref}')" if ref else ")"
+    call = checkout_commit_call(orchestrator)
     return _ValidatorObservation(
         ValidatorState.RED,
         reason=(
             f"workspace {workdir} exists, but this run's record names no commit for it, "
-            "so no build or test result can be tied to this checkout"
+            "so no build or test result can be tied to this checkout; the record takes "
+            f"its commit from the answer to {call} while {workdir} is at that commit"
         ),
         evidence_refs=(workdir,),
-        validated_facts={"provision.workspace_ready": True},
+        validated_facts={"provision.workspace_ready": False},
         suggestions=(f"{call} records the checkout's commit in this run's record.",),
         code="target_sha_missing",
     )
+
+
+def checkout_commit_call(orchestrator) -> str:
+    """The clone call, with this run's repository and ref, whose answer pins the commit."""
+
+    repository = getattr(orchestrator, "acceptance_task_repository", None) or "<repository URL>"
+    ref = getattr(orchestrator, "checkout_ref", None)
+    if not ref:
+        ref = getattr(getattr(orchestrator, "acceptance_task", None), "sha", None)
+    call = f"project(action='clone', repo_url='{repository}'"
+    return call + (f", ref='{ref}')" if ref else ")")
 
 
 def _state_from_evidence_status(value: Any) -> ValidatorState:

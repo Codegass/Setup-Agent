@@ -115,6 +115,7 @@ class SetupAgent:
         self._run_pin_host_path = None
         self._run_pin_mirror = None
         self._observed_target_repo_sha = None
+        self._run_pin_commit_written = False
         self._setup_evaluation_protocol = None
         if getattr(self, "orchestrator", None) is not None:
             self.orchestrator.worktree_evidence_recorder = None
@@ -184,6 +185,7 @@ class SetupAgent:
         self.react_engine = None
         self._run_pin_template = None
         self._observed_target_repo_sha = None
+        self._run_pin_commit_written = False
         if workflow_mode != "setup":
             self._setup_ci_target = None
             self._setup_acceptance_task = None
@@ -577,6 +579,8 @@ class SetupAgent:
         ``checkout_path``. A clone answer passes the directory it reports on,
         and only an answer for ``/workspace/<project_name>`` can pin: a clone
         into another directory is not the checkout this run is graded on.
+        When the run was given a ref, a clone answer pins only a commit that
+        ref names, so a clone at another commit never fixes the pin there.
         """
         if checkout_path is not None:
             expected = f"/workspace/{getattr(self, 'project_name', '')}"
@@ -585,6 +589,13 @@ class SetupAgent:
                 self.agent_logger.info(
                     f"Run pin not set from a clone answer for {checkout_path or 'no directory'}; "
                     f"only the checkout at {expected} is this run's"
+                )
+                return
+            run_ref = getattr(self.orchestrator, "checkout_ref", None)
+            if run_ref and not self._ref_names_commit(expected, run_ref, target_repo_sha):
+                self.agent_logger.info(
+                    f"Run pin not set from a clone answer at {target_repo_sha}: "
+                    f"that is not the commit {run_ref} names"
                 )
                 return
         if getattr(self, "_observed_target_repo_sha", None):
@@ -596,14 +607,32 @@ class SetupAgent:
                     f"Run pin keeps target commit {self._observed_target_repo_sha}; "
                     f"a later clone answer reported {target_repo_sha}"
                 )
+            elif not getattr(self, "_run_pin_commit_written", False):
+                # The first write of this commit failed: the same commit
+                # reported again writes it again.
+                self._run_pin_commit_written = bool(
+                    self._write_run_pin(target_repo_sha=target_repo_sha)
+                )
             return
         # Rewrite the pin with the observed SHA (the startup write left it
         # None); the collector's current-run validation requires the real SHA.
         self._observed_target_repo_sha = target_repo_sha
-        self._write_run_pin(target_repo_sha=target_repo_sha)
+        self._run_pin_commit_written = bool(self._write_run_pin(target_repo_sha=target_repo_sha))
         from sag.agent.worktree_evidence import record_worktree_boundary
 
         record_worktree_boundary(self.orchestrator, "task_start")
+
+    def _ref_names_commit(self, checkout: str, ref: str, commit: str) -> bool:
+        """Whether ``ref`` names ``commit`` in ``checkout``; a failed read is a no."""
+        from sag.tools.internal.project_setup_tool import ref_names_commit
+
+        try:
+            return ref_names_commit(
+                getattr(self.orchestrator, "execute_control_command", None), checkout, ref, commit
+            )
+        except Exception as exc:
+            self.agent_logger.debug(f"Could not resolve {ref} in {checkout}: {exc}")
+            return False
 
     def _record_checkout_commit_at_start(
         self, project_name: str, project_ref: Optional[str]
@@ -616,10 +645,10 @@ class SetupAgent:
         waits for the model to call ``project clone``. With a ref, the commit
         is recorded only when HEAD is the commit that ref names; otherwise the
         clone answer reports the difference, as before. No checkout: nothing
-        is read, nothing is recorded, nothing is said.
+        is read, nothing is recorded, nothing is said. A read that cannot run
+        is never an error: the pin then waits for the clone answer.
         """
         from sag.agent.invocation_receipts import target_sha
-        from sag.tools.internal.project_setup_tool import commit_named_by_ref
 
         checkout = f"/workspace/{project_name}"
         execute = getattr(self.orchestrator, "execute_control_command", None)
@@ -627,12 +656,13 @@ class SetupAgent:
             return
         try:
             probe = execute(f"test -e {shlex.quote(checkout + '/.git')}") or {}
+            if probe.get("exit_code") != 0:
+                return  # No checkout yet: the clone answer records the commit.
+            head = str(target_sha(execute, checkout) or "").lower()
         except Exception as exc:
-            self.agent_logger.debug(f"Checkout probe at start unavailable: {exc}")
+            self.agent_logger.debug(f"Checkout read at start unavailable: {exc}")
             return
-        if probe.get("exit_code") != 0:
-            return  # No checkout yet: the clone answer records the commit.
-        head = str(target_sha(execute, checkout) or "").lower()
+        # The run pin takes only a full 40-hex commit id.
         if not re.fullmatch(r"[0-9a-f]{40}", head):
             self.agent_logger.info(
                 f"The checkout at {checkout} has no readable commit at start; "
@@ -640,8 +670,7 @@ class SetupAgent:
             )
             return
         if project_ref:
-            named = commit_named_by_ref(execute, checkout, project_ref)
-            if named != head:
+            if not self._ref_names_commit(checkout, project_ref, head):
                 self.agent_logger.info(
                     f"The checkout at {checkout} is at {head}, not at the commit "
                     f"{project_ref} names; the run pin waits for the clone answer"

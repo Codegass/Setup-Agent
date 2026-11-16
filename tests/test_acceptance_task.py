@@ -770,3 +770,29 @@ def test_task_step_bounds_reject_ambiguous_inputs(tmp_path, change):
                 "steps": [{**run.task.steps[0].model_dump(mode="json"), **change}],
             }
         )
+
+
+def test_a_declared_task_over_a_pin_with_no_commit_reads_as_naming_no_commit(tmp_path):
+    """Not "could not be read": the record is there, it names no commit."""
+    from sag.agent.acceptance_task import TASK_RUN_PIN_TARGET_SHA_MISSING
+
+    run = task_run(tmp_path, "mvn test")
+    pin = complete_run_pin(run.state.run_id, None)
+    pin["sanitized_config"]["acceptance_task"] = {
+        "sha256": run.task.sha256,
+        "definition": run.task.model_dump(mode="json"),
+    }
+    add_published_mutable_json(
+        run.fs,
+        run.fs,
+        path="/workspace/.setup_agent/run-pin.json",
+        record_kind="run_pin",
+        record_id=RUN_PIN_LOGICAL_ARTIFACT_ID,
+        logical_artifact_id=RUN_PIN_LOGICAL_ARTIFACT_ID,
+        payload=pin,
+    )
+
+    closed = completion(run)
+
+    assert closed.status == "unavailable"
+    assert closed.reasons == (TASK_RUN_PIN_TARGET_SHA_MISSING,)

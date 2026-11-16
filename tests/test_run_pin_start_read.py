@@ -81,7 +81,7 @@ def _agent(orchestrator, project_name="commons-cli"):
         debug=lambda *a, **k: None,
     )
     agent.pins = []
-    agent._write_run_pin = lambda target_repo_sha=None: agent.pins.append(target_repo_sha)
+    agent._write_run_pin = lambda target_repo_sha=None: agent.pins.append(target_repo_sha) or True
     return agent
 
 
@@ -131,6 +131,11 @@ def test_a_ref_that_names_head_is_pinned_at_start(boundaries, ref, refs):
     assert boundaries == ["task_start"]
     verifies = [c for c in container.commands if "--verify" in c]
     assert bool(verifies) == bool(refs), container.commands
+    # The host log says which of the two happened.
+    assert any(
+        COMMIT in line and ref in line and "recorded" in line and "not" not in line
+        for line in agent.logs
+    ), agent.logs
 
 
 @pytest.mark.parametrize(
@@ -458,3 +463,341 @@ def test_a_pin_without_a_commit_has_its_own_true_gloss():
         "the record that fixes this run's inputs names no commit for the checkout"
     )
     assert "could not be read" not in REASON_GLOSS[TASK_RUN_PIN_TARGET_SHA_MISSING]
+
+
+# --- after review: what the model reads, and what the named call does ---------
+
+CLONE_CALL = (
+    "project(action='clone', repo_url='https://github.com/apache/bigtop.git', "
+    f"ref='{'a' * 40}')"
+)
+
+
+@pytest.fixture
+def output_storage(tmp_path):
+    from sag.agent.output_storage import OutputStorageManager
+    from sag.tools.base import bind_tool_result_output_storage
+
+    with bind_tool_result_output_storage(
+        OutputStorageManager(tmp_path / "output"), task_id="pin", tool_name="test"
+    ):
+        yield
+
+
+def test_the_model_reads_what_records_the_commit_in_the_provision_refusal(
+    tmp_path, output_storage
+):
+    """The judge's suggestions are dropped for a model-owned repair, so the
+    fact of what records the commit must be in the reason the model reads."""
+    from sag.agent.phase_machine import PhaseMachine
+    from sag.agent.tool_orchestration import format_tool_result
+    from sag.tools.phase_tool import PhaseTool
+
+    orch = _null_pin_orch(tmp_path)
+    tool = PhaseTool(
+        machine=PhaseMachine(),
+        validator=_validator(),
+        orchestrator=orch,
+        project_name="bigtop",
+        gate_fn=check_phase_claim,
+    )
+
+    result = tool.execute(
+        action="done", outcome="success", key_results="checkout verified", evidence=[WORKSPACE]
+    )
+    seen = format_tool_result("phase", result)
+
+    assert result.error_code == "target_sha_missing"
+    assert "names no commit" in seen
+    assert CLONE_CALL in seen
+
+
+def test_the_model_reads_what_records_the_commit_in_the_maven_refusal(tmp_path, monkeypatch):
+    import sag.tools.internal.maven_tool as maven_module
+    from sag.agent.tool_orchestration import format_tool_result
+
+    orch = _null_pin_orch(tmp_path, sanitized_config=_task_definition())
+    monkeypatch.setattr(maven_module, "current_contract", lambda: CONTRACT)
+    tool = maven_module.MavenTool(orch)
+    monkeypatch.setattr(tool, "_choose_maven_runner", lambda *a, **k: (False, {}, "", None))
+
+    result = tool.execute(command="verify", working_directory=WORKSPACE, _env_preflight=False)
+    seen = format_tool_result("build", result)
+
+    assert result.error_code == "ACCEPTANCE_TASK_UNAVAILABLE"
+    assert result.metadata["runner_dispatched"] is False
+    assert "names no commit" in seen
+    assert TASK_RUN_PIN_TARGET_SHA_MISSING in seen
+    assert CLONE_CALL in seen
+
+
+def test_the_maven_tool_goes_on_past_the_task_check_without_a_task(tmp_path, monkeypatch):
+    import sag.tools.internal.maven_tool as maven_module
+
+    orch = _null_pin_orch(tmp_path)
+    monkeypatch.setattr(maven_module, "current_contract", lambda: CONTRACT)
+    tool = maven_module.MavenTool(orch)
+    monkeypatch.setattr(tool, "_choose_maven_runner", lambda *a, **k: (False, {}, "", None))
+
+    class Dispatching(Exception):
+        pass
+
+    def resolve(**kwargs):
+        raise Dispatching
+
+    monkeypatch.setattr(tool, "_resolve_maven_executable", resolve)
+    with pytest.raises(Dispatching):
+        tool.execute(command="verify", working_directory=WORKSPACE, _env_preflight=False)
+
+
+@pytest.mark.parametrize("signal", ["done", "blocked"])
+def test_a_provision_closed_without_a_commit_does_not_go_on_to_analyze(tmp_path, signal):
+    """A failed or blocked close is the honest answer the model has; the run
+    then closes on its evidence instead of building an unpinned checkout."""
+    from sag.agent.evidence_state import RunEvidenceState
+    from sag.agent.phase_machine import PhaseMachine
+    from sag.agent.phase_transitions import PhaseTransitionPolicy, RepairBudgets
+
+    orch = _null_pin_orch(tmp_path)
+    claim = PhaseClaim(
+        phase="provision",
+        signal=signal,
+        claimed_outcome=PhaseOutcome.FAILED,
+        key_results="the checkout has no recorded commit",
+        evidence_refs=(WORKSPACE,),
+    )
+    gate = check_phase_claim(
+        "provision", claim, validator=_validator(), orchestrator=orch, project_name="bigtop"
+    )
+    assert gate.accepted is True
+    assert gate.code == "target_sha_missing"
+    machine = PhaseMachine()
+    state = RunEvidenceState(run_id="run-current")
+    for key, value in gate.validated_facts.items():
+        state.set_fact(
+            key,
+            value,
+            evidence_ref=gate.evidence_refs[0],
+            source_phase="provision",
+            source_attempt_id=machine.current_attempt_id,
+        )
+    record = machine.close_attempt(gate)
+
+    decision = PhaseTransitionPolicy().decide(
+        record, state=state, budgets=RepairBudgets.available()
+    )
+
+    assert decision.route.kind == "evidence_close"
+    assert decision.route.target != "analyze"
+
+
+class DefaultCheckoutOrch(AdoptedEvidenceOrch):
+    """A fresh container where the model cloned with bash: the directory is
+    there, nothing pinned it, and `project clone` finds it already present."""
+
+    adopted = False
+
+    def execute_command(self, command, workdir=None, timeout=None, truncate_output=None):
+        if command.startswith("git clone "):
+            self.commands.append(command)
+            return {
+                "success": False,
+                "exit_code": 128,
+                "output": "fatal: destination path 'bigtop' already exists and is not an empty directory.",
+            }
+        if command == f"test -d '{WORKSPACE}/.git' && echo 'HAS_GIT' || echo 'NO_GIT'":
+            return {"success": True, "exit_code": 0, "output": "HAS_GIT"}
+        if "git status" in command:
+            return {"success": True, "exit_code": 0, "output": "HEAD detached\nVALID_REPO"}
+        return super().execute_command(
+            command, workdir=workdir, timeout=timeout, truncate_output=truncate_output
+        )
+
+
+def _engine(tmp_path, callback):
+    from sag.agent.control_events import ControlEventSink
+    from sag.agent.react_engine import ReActEngine
+
+    engine = object.__new__(ReActEngine)
+    engine.control_event_sink = ControlEventSink(
+        tmp_path / "control_events.jsonl",
+        clock=lambda: "2026-11-16T12:00:00Z",
+        id_factory=lambda sequence: f"live-{sequence}",
+    )
+    engine.phase_machine = None
+    engine.steps = []
+    engine._active_native_tool_call_id = "call_clone_1"
+    engine._target_repo_sha_callback = callback
+    return engine
+
+
+def _answer_through_the_engine(engine, params, result):
+    from sag.agent.invocation_contracts import clear_action_context
+
+    clear_action_context()
+    envelope_id = engine._emit_control_action_envelope("project", params)
+    engine._emit_control_tool_result(
+        envelope_id=envelope_id,
+        execution_id="execution-clone-1",
+        tool="project",
+        params=params,
+        result=result,
+    )
+    clear_action_context()
+
+
+def _publishing_agent(orch, project_name="bigtop"):
+    agent = _agent(orch, project_name=project_name)
+
+    def write(target_repo_sha=None):
+        _publish_pin(orch, target_repo_sha)
+        agent.pins.append(target_repo_sha)
+        return True
+
+    agent._write_run_pin = write
+    return agent
+
+
+def test_in_a_default_container_the_named_clone_call_records_the_commit(
+    tmp_path, boundaries, output_storage
+):
+    from sag.tools.internal.project_setup_tool import ProjectSetupTool
+
+    orch = DefaultCheckoutOrch(tmp_path, run_pin=False)
+    _publish_pin(orch, None)
+    orch.acceptance_task_root = WORKSPACE
+    orch.acceptance_task_repository = "https://github.com/apache/bigtop.git"
+    orch.checkout_ref = "a" * 40
+    assert _gate("provision", orch).code == "target_sha_missing"
+    agent = _publishing_agent(orch)
+    engine = _engine(tmp_path, agent._record_target_repo_sha)
+    params = {
+        "action": "clone",
+        "repository_url": "https://github.com/apache/bigtop.git",
+        "ref": "a" * 40,
+    }
+
+    result = ProjectSetupTool(orch).execute(**params)
+    _answer_through_the_engine(engine, params, result)
+
+    assert result.succeeded, result.error
+    assert result.metadata["resolved_commit"] == "a" * 40
+    assert agent.pins == ["a" * 40]
+    assert boundaries == ["task_start"]
+    gate = _gate("provision", orch)
+    assert gate.accepted is True and gate.code == "workspace_present"
+
+
+class FreshCloneContainer:
+    """A container with no checkout: `git clone` succeeds and HEAD is read after."""
+
+    adopted = False
+
+    def __init__(self, head=COMMIT, refs=None, checkout_ref=None):
+        self.head = head
+        self.refs = dict(refs or {})
+        self.checkout_ref = checkout_ref
+        self.commands = []
+
+    def execute_command(self, command, workdir=None, **kwargs):
+        self.commands.append(command)
+        if command == "which git":
+            return {"success": True, "exit_code": 0, "output": "/usr/bin/git\n"}
+        if command == f"git -C {ROOT} rev-parse HEAD":
+            return {"success": True, "exit_code": 0, "output": self.head + "\n"}
+        if command.startswith(f"git -C {ROOT} rev-parse --verify --quiet "):
+            ref = shlex.split(command)[-1].removesuffix("^{commit}")
+            commit = self.refs.get(ref)
+            return {"success": bool(commit), "exit_code": 0 if commit else 1, "output": (commit or "") + "\n"}
+        return {"success": True, "exit_code": 0, "output": ""}
+
+    def execute_control_command(self, command, workdir=None, **kwargs):
+        return self.execute_command(command, workdir=workdir, **kwargs)
+
+
+@pytest.mark.parametrize("ref", [None, COMMIT])
+def test_a_real_fresh_clone_answer_pins_through_the_engine(
+    tmp_path, boundaries, output_storage, ref
+):
+    from sag.tools.internal.project_setup_tool import ProjectSetupTool
+
+    container = FreshCloneContainer(checkout_ref=ref)
+    agent = _agent(container)
+    engine = _engine(tmp_path, agent._record_target_repo_sha)
+    params = {"action": "clone", "repository_url": REPO_URL, **({"ref": ref} if ref else {})}
+
+    result = ProjectSetupTool(container).execute(**params)
+    _answer_through_the_engine(engine, params, result)
+
+    assert result.succeeded, result.error
+    assert result.metadata["clone_path"] == ROOT
+    assert agent.pins == [COMMIT]
+    assert boundaries == ["task_start"]
+
+
+def test_a_clone_answer_that_is_not_at_the_runs_ref_pins_nothing(boundaries):
+    container = CheckoutContainer()
+    container.checkout_ref = OTHER
+    agent = _agent(container)
+
+    agent._record_target_repo_sha(COMMIT, checkout_path=ROOT)
+
+    assert agent.pins == []
+    assert agent._observed_target_repo_sha is None
+    assert boundaries == []
+    assert any(COMMIT in line and OTHER in line for line in agent.logs), agent.logs
+
+
+def test_a_wrong_first_clone_does_not_hold_the_pin_against_the_runs_ref(boundaries):
+    """Default configuration, `--ref v1`: the model's first clone left the
+    default branch's tip; it clones again at the ref and that commit pins."""
+    container = CheckoutContainer(adopted=False, refs={"v1": COMMIT})
+    container.checkout_ref = "v1"
+    agent = _agent(container)
+
+    agent._record_target_repo_sha(OTHER, checkout_path=ROOT)
+    assert agent.pins == []
+    agent._record_target_repo_sha(COMMIT, checkout_path=ROOT)
+
+    assert agent.pins == [COMMIT]
+    assert boundaries == ["task_start"]
+
+
+def test_a_failed_first_pin_write_is_tried_again_by_the_same_commit(boundaries):
+    agent = _agent(CheckoutContainer())
+    outcomes = iter([False, True])
+    agent._write_run_pin = lambda target_repo_sha=None: (
+        agent.pins.append(target_repo_sha) or next(outcomes)
+    )
+
+    agent._record_checkout_commit_at_start("commons-cli", None)
+    agent._record_target_repo_sha(COMMIT, checkout_path=ROOT)
+    agent._record_target_repo_sha(COMMIT, checkout_path=ROOT)
+
+    assert agent.pins == [COMMIT, COMMIT]  # one failed write, one retry, then none
+    assert boundaries == ["task_start"]
+
+
+def test_a_sha256_head_at_start_pins_nothing(boundaries):
+    agent = _agent(CheckoutContainer(head="b" * 64))
+
+    agent._record_checkout_commit_at_start("commons-cli", None)
+
+    assert agent.pins == []
+    assert agent._observed_target_repo_sha is None
+    assert boundaries == []
+
+
+def test_a_ref_lookup_that_cannot_run_at_start_is_not_an_error(boundaries):
+    class VerifyBreaks(CheckoutContainer):
+        def execute_control_command(self, command, **kwargs):
+            if "--verify" in command:
+                raise RuntimeError("container is not running")
+            return super().execute_control_command(command, **kwargs)
+
+    agent = _agent(VerifyBreaks())
+
+    agent._record_checkout_commit_at_start("commons-cli", "rel/commons-cli-1.9.0")
+
+    assert agent.pins == []
+    assert boundaries == []
