@@ -41,7 +41,7 @@ from sag.runtime.env_overlay import (
     RUNTIME_REQUIREMENT_CONFLICT,
     EnvOverlayStore,
 )
-from sag.tools.base import BaseTool, ToolResult
+from sag.tools.base import BaseTool, InvocationStatus, OperationOutcome, ToolResult
 from sag.tools.internal.build_preflight import (
     REQUIREMENTS_PATH,
     JdkPreflight,
@@ -51,6 +51,7 @@ from sag.tools.internal.build_preflight import (
     classify_runner_java_requirement,
     read_live_build_requirements,
 )
+from sag.tools.internal.java_hold import record_build_without_success
 from sag.tools.internal.java_versions import java_constraint_matches
 
 from .backends import (
@@ -844,6 +845,7 @@ class BuildTool(BaseTool):
                 runtime_resolution.get("required_major"),
                 requirements=java_requirements,
                 runtime_constraints=runtime_resolution.get("runtime_constraints"),
+                manifest=requirements,
                 source=(
                     str(runtime_resolution.get("authority") or "unknown")
                     + ":"
@@ -1139,6 +1141,8 @@ class BuildTool(BaseTool):
             actual_executions.append(_execute_backend())
         execution_contracts.append(contract)
         inner = actual_executions[-1].result
+        if outcome is not None:
+            self._note_build_result(inner, (dispatch_runtime or {}).get("major"))
 
         # Bounded retry (spec §1c): one physical failure may authorize at most
         # one retry.  The runner's version wording is persisted BEFORE the
@@ -1351,10 +1355,21 @@ class BuildTool(BaseTool):
                                 execution_contracts.append(retry_contract)
                                 contract = retry_contract
                                 inner = actual_executions[-1].result
+                                self._note_build_result(inner, needed)
 
         steering = self._java_provision_steering(inner, outcome, jdk_retry_meta)
         if steering:
             preamble_lines.append(steering)
+        held_major = getattr(outcome, "held_major", None)
+        if (
+            held_major
+            and (outcome.matched or outcome.provisioned)
+            and self._ended_without_success(actual_executions[0].result)
+        ):
+            preamble_lines.append(
+                f"[pre-flight] This build on Java {held_major} did not succeed, so builds are no "
+                "longer held on it: from now on a JDK you provision is kept."
+            )
 
         # --- contract-vs-receipt assessment (Plan 6 Stage C, spec §C5) ------
         # What the dispatch MEANT is decided here, against the contract that
@@ -1385,6 +1400,25 @@ class BuildTool(BaseTool):
             jdk_retry_meta,
             contract,
         ).with_execution_trace(actual_executions)
+
+    @staticmethod
+    def _ended_without_success(result: Any) -> bool:
+        """A dispatched build that finished and did not succeed.
+
+        A detached handoff has not finished; a refusal before dispatch never
+        ran. A build the controller ends later is recorded where it ends it.
+        """
+        return (
+            isinstance(result, ToolResult)
+            and result.invocation_status is InvocationStatus.COMPLETED
+            and result.operation_outcome is OperationOutcome.FAILED
+            and (result.metadata or {}).get("runner_dispatched") is not False
+        )
+
+    def _note_build_result(self, result: Any, major: Any) -> None:
+        """Record a build of this run on Java ``major`` that did not succeed."""
+        if major and self._ended_without_success(result):
+            record_build_without_success(self.docker_orchestrator, major)
 
     @staticmethod
     def _java_provision_steering(

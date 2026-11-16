@@ -50,6 +50,7 @@ from .build_utils import (
 )
 from .command_tracker import CommandTracker
 from .dispatch_argv import maven_action_tokens
+from .java_hold import record_build_without_success
 from .maven_versions import (
     floor_from_requirement,
     maven_distribution_for_floor,
@@ -277,6 +278,7 @@ class MavenTool(BaseTool):
                 requirements.get("java_version"),
                 source=requirements.get("java_version_source") or "unknown",
                 requirements=requirements.get("java_requirements"),
+                manifest=requirements,
             )
             if "java_constraint_conflict" in outcome.conflicts:
                 return ToolResult.completed_failure(
@@ -752,6 +754,10 @@ class MavenTool(BaseTool):
                 result,
                 duration=time.monotonic() - _build_t0,
             )
+            if outcome is not None:
+                self._note_build_result(
+                    result, lambda: outcome.active_version or active_java_major(self.orchestrator)
+                )
 
             # Bounded retry: a version-shaped failure means the requirement in
             # the error text is authoritative; re-provision from it and rerun
@@ -791,6 +797,7 @@ class MavenTool(BaseTool):
                             result,
                             duration=time.monotonic() - retry_t0,
                         )
+                        self._note_build_result(result, lambda: needed)
                         final_runner_dispatched = result.get("runner_dispatched") is True
                         runner_dispatched_any = runner_dispatched_any or final_runner_dispatched
             _build_elapsed = time.monotonic() - _build_t0
@@ -1327,6 +1334,22 @@ class MavenTool(BaseTool):
         if runner_choice:
             tool_result.metadata["maven_runner_choice"] = runner_choice
         return tool_result
+
+    def _note_build_result(self, result: Mapping[str, Any], major) -> None:
+        """Record a finished build of this run that did not succeed, on the
+        Java major ``major()`` names (asked only then).
+
+        A detached handoff has not finished, and a refusal before dispatch
+        never ran; neither is recorded.
+        """
+        if (
+            result.get("exit_code") != 0
+            and not result.get("dispatch_status")
+            and result.get("runner_dispatched") is not False
+        ):
+            ran_on = major()
+            if ran_on:
+                record_build_without_success(self.orchestrator, ran_on)
 
     def _record_execution_receipt(
         self,

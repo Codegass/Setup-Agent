@@ -547,18 +547,13 @@ class ProjectSetupTool(BaseTool):
         if project_type["build_files"]:
             output += f"📋 Build Files: {', '.join(project_type['build_files'])}\n"
 
-        # Detect Java version requirement for Java projects
+        # Detect the Java requirements for Java projects. The JDK to use is
+        # not narrated here: the `project` facade adds the survey's java line
+        # to every clone answer, from the survey, so a fresh clone and an
+        # existing checkout say the same thing.
         java_version_required = None
         if project_type["type"] in ["maven", "gradle"]:
             java_version_required = self._detect_java_version_requirement(clone_path, project_type)
-            if java_version_required:
-                output += f"☕ Java Version Required: {java_version_required}"
-                basis = getattr(self, "_detected_java_basis", None)
-                if project_type["type"] == "maven" and basis:
-                    from .java_versions import JAVA_CHOICE_BASIS_TEXT
-
-                    output += f" ({JAVA_CHOICE_BASIS_TEXT.get(basis, basis)})"
-                output += "\n"
 
         metadata = {
             "repository_url": repository_url,
@@ -965,7 +960,6 @@ class ProjectSetupTool(BaseTool):
 
         from sag.agent.physical_survey import read_ci_java_versions_from_checkout
 
-        from .build_preflight import active_java_runtime
         from .java_versions import choose_java_major, maven_java_requirements
 
         requirements = maven_java_requirements(list(zip(all_pom_contents, pom_locations)))
@@ -975,8 +969,8 @@ class ProjectSetupTool(BaseTool):
             str(ci.version_file_major) if ci.version_file_major is not None else None
         )
         self._detected_java_requirements = (project_path, requirements)
-        active = active_java_runtime(self.orchestrator)
-        choice = choose_java_major(requirements, active_version=active.get("version"))
+        # The survey's rule on the same requirements: the active JDK has no say.
+        choice = choose_java_major(requirements)
         self._detected_java_basis = choice.basis
         return choice.major
 

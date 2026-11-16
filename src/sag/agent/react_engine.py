@@ -1991,6 +1991,30 @@ class ReActEngine:
             self._job_barrier_progress_by_job = states
         return states
 
+    def _note_controller_ended_build(self, job: Mapping[str, Any], result: Any) -> None:
+        """A build the controller ended on Java N ends the hold on N.
+
+        It leaves no receipt (the controller stopped it), so the JDK hold
+        (`java_hold`) learns it here, from the JDK its dispatch recorded.
+        Never raises.
+        """
+        try:
+            cleanup = getattr(result, "cleanup", None)
+            if cleanup is None or not (
+                getattr(cleanup, "term_sent", False) or getattr(cleanup, "kill_sent", False)
+            ):
+                return
+            major = (job.get("effective_jdk") or {}).get("major")
+            orchestrator = getattr(self, "orchestrator", None) or getattr(
+                getattr(self, "physical_validator", None), "docker_orchestrator", None
+            )
+            if major and orchestrator is not None:
+                from sag.tools.internal.java_hold import record_build_without_success
+
+                record_build_without_success(orchestrator, major)
+        except Exception as exc:
+            logger.debug(f"JDK hold not updated from a controller-ended build: {exc}")
+
     def _record_job_stall_observation(
         self,
         job: Mapping[str, Any],
@@ -2348,6 +2372,7 @@ class ReActEngine:
                     sleep=sleep,
                 )
                 self._record_job_stall_observation(job, result)
+                self._note_controller_ended_build(job, result)
                 if result.progress is not None and result.progress.code == "observed":
                     progress_state["snapshot"] = result.progress.snapshot
                 if result.code == "progress_observed":
@@ -3038,6 +3063,11 @@ class ReActEngine:
         survey_state = ""
         if phase in ("analyze", "build", "test"):
             survey_state = self._ensure_project_facts()
+        elif phase == "provision" and self._checkout_at_requested_ref():
+            # The checkout is already there at the run's ref: the model sees
+            # the JDK choice before it installs one. No checkout: nothing is
+            # surveyed and nothing is said.
+            survey_state = self._ensure_project_facts()
         # Project-aware objective: by build/test time the analyzer has recorded
         # the detected build system on the trunk, so a Python project gets the
         # Python evidence contract instead of the Java one.
@@ -3086,6 +3116,11 @@ class ReActEngine:
             inventory_guidance = self._document_inventory_guidance()
             if inventory_guidance:
                 lines.extend(["", inventory_guidance])
+        if phase in ("provision", "build", "test") and survey_state in ("created", "present"):
+            java_line = self._java_choice_survey_line()
+            if java_line:
+                anchor = lines.index(f"Objective: {objective}") + 1
+                lines.insert(anchor, java_line)
         if phase == "provision":
             # What the harness already did from the pinned task, right under
             # the objective. Every line starts with "Provisioned: ", which the
@@ -3333,10 +3368,74 @@ class ReActEngine:
             from .survey_brief import render_survey_brief
 
             trunk = self.context_manager.load_trunk_context()
-            return render_survey_brief(getattr(trunk, "environment_summary", None) or {})
+            summary = getattr(trunk, "environment_summary", None) or {}
+            released, task_major = self._java_hold_view(summary.get("survey_facts") or {})
+            return render_survey_brief(summary, released=released, task_major=task_major)
         except Exception as exc:
             logger.debug(f"survey brief unavailable: {exc}")
             return []
+
+    def _hold_orchestrator(self):
+        return getattr(self, "orchestrator", None) or getattr(
+            getattr(self, "physical_validator", None), "docker_orchestrator", None
+        )
+
+    def _java_hold_view(self, facts: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+        """(whether the hold on the JDK builds run on has ended, a pinned task's JDK)."""
+        from sag.tools.internal.java_hold import read_hold_state, released, task_java_major
+
+        orchestrator = self._hold_orchestrator()
+        if orchestrator is None:
+            return False, None
+        task_major = task_java_major(orchestrator)
+        held = task_major or (facts or {}).get("java_version")
+        state = read_hold_state(orchestrator)
+        return bool(held and state and released(state, held)), task_major
+
+    def _java_choice_survey_line(self) -> Optional[str]:
+        """The survey's java line as one ``Survey:`` line, or None."""
+        try:
+            from .survey_brief import render_java_survey_line
+
+            trunk = self.context_manager.load_trunk_context()
+            facts = (getattr(trunk, "environment_summary", None) or {}).get("survey_facts") or {}
+            if not isinstance(facts, Mapping) or not facts:
+                return None
+            released, task_major = self._java_hold_view(facts)
+            return render_java_survey_line(facts, released=released, task_major=task_major) or None
+        except Exception as exc:
+            logger.debug(f"java survey line unavailable: {exc}")
+            return None
+
+    def _checkout_at_requested_ref(self) -> bool:
+        """Whether /workspace/<project> holds a checkout at the run's ref (any
+        commit when the run names no ref). Never raises."""
+        from sag.agent.invocation_receipts import target_sha
+        from sag.tools.internal.project_setup_tool import ref_names_commit
+
+        orchestrator = self._hold_orchestrator()
+        execute = getattr(orchestrator, "execute_control_command", None)
+        if not callable(execute):
+            return False
+        try:
+            name = self._project_name_for_gate()
+        except Exception:
+            return False
+        if not name:
+            return False
+        checkout = f"/workspace/{name}"
+        try:
+            probe = execute(f"test -e {shlex.quote(checkout + '/.git')}") or {}
+            if probe.get("exit_code") != 0:
+                return False
+            head = str(target_sha(execute, checkout) or "").lower()
+            if not head:
+                return False
+            ref = getattr(orchestrator, "checkout_ref", None)
+            return ref_names_commit(execute, checkout, ref, head) if ref else True
+        except Exception as exc:
+            logger.debug(f"checkout at start unreadable: {exc}")
+            return False
 
     def _document_inventory_guidance(self) -> str:
         """Bounded Analyze inventory projection; never a document allowlist."""

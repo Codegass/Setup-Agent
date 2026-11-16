@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, List
 
+from sag.tools.internal.java_hold import java_line_sentence
 from sag.tools.internal.java_versions import JAVA_CHOICE_BASIS_TEXT
 
 SURVEY_LINE_PREFIX = "Survey: "
@@ -20,6 +21,12 @@ MAX_SURVEY_BRIEF_CHARS = 900
 
 _CLOSING_LINE = (
     "Survey: these are observed facts recorded by the harness, not a plan or a runner choice."
+)
+# With a JDK choice the java line is not only an observation: builds run on
+# that JDK (`java_hold`), and the closing line says so.
+_CHOICE_CLOSING_LINE = (
+    "Survey: apart from the java version to use, these are observed facts recorded by the "
+    "harness, not a plan or a runner choice."
 )
 # Per-line cap so one long fact cannot crowd every later line out of the budget.
 _LINE_CAP = 300
@@ -113,13 +120,39 @@ def _ci_part(facts: Mapping[str, Any]) -> str:
     return f"CI builds on {', '.join(versions)}" + (f" in {', '.join(files)}" if files else "")
 
 
-def render_java_choice(facts: Mapping[str, Any]) -> str:
+def has_java_choice(facts: Mapping[str, Any]) -> bool:
+    """Whether the facts carry the Maven survey's JDK choice (a major and its basis)."""
+    return _has(facts.get("java_version")) and _has(facts.get("java_version_basis"))
+
+
+def render_java_choice(
+    facts: Mapping[str, Any], *, released: bool = False, task_major: Any = None
+) -> str:
     """One line: the JDK to use and why, with what the CI and the build files say.
 
     The Maven survey records a choice basis and the declared range; a fact set
     without them (Gradle, or an older survey) keeps the build-config number and
-    adds the CI's JDKs when known.
+    adds the CI's JDKs when known. With a choice, the line ends with what will
+    happen: builds run on it until a build on it has failed (``released``: one
+    has, so a JDK the model provisions is kept). A bound pinned task's launcher
+    JDK (``task_major``) is the one builds run on.
     """
+    body = _java_choice_body(facts)
+    sentence = _hold_sentence(facts, released=released, task_major=task_major)
+    return f"{body}. {sentence}" if body and sentence else body
+
+
+def _hold_sentence(facts: Mapping[str, Any], *, released: bool, task_major: Any) -> str:
+    if not has_java_choice(facts):
+        return ""
+    return java_line_sentence(
+        _text(facts["java_version"], 40),
+        released_now=released,
+        task_major=str(task_major) if task_major else None,
+    )
+
+
+def _java_choice_body(facts: Mapping[str, Any]) -> str:
     ci = _ci_part(facts)
     if not (_has(facts.get("java_version_basis")) or _has(facts.get("java_declared"))):
         if not _has(facts.get("java_version")):
@@ -167,9 +200,38 @@ def render_java_choice(facts: Mapping[str, Any]) -> str:
     return f"{head} ({'; '.join(parts)})"
 
 
+def render_java_survey_line(
+    facts: Mapping[str, Any],
+    *,
+    released: bool = False,
+    task_major: Any = None,
+    limit: Any = None,
+) -> str:
+    """The java line as one ``Survey:`` line; "" when the facts name no JDK.
+
+    The facts are cut at 300 characters like every survey line; the sentence
+    saying what builds run on follows them whole. With ``limit`` the whole
+    line fits in that many characters, the facts cut first ("" when even the
+    sentence does not fit with a useful part of them).
+    """
+    body = _java_line(facts)
+    if not body:
+        return ""
+    sentence = _hold_sentence(facts, released=released, task_major=task_major)
+    room = _LINE_CAP if limit is None else int(limit)
+    if sentence:
+        room = min(_LINE_CAP, room - len(sentence) - 2) if limit is not None else _LINE_CAP
+        if room < _MIN_CUT_LINE:
+            return ""
+        return f"{_cut(SURVEY_LINE_PREFIX + body, room)}. {sentence}"
+    if room < _MIN_CUT_LINE:
+        return ""
+    return _cut(SURVEY_LINE_PREFIX + body, room)
+
+
 def _java_line(facts: Mapping[str, Any]) -> str:
     parts = []
-    choice = render_java_choice(facts)
+    choice = _java_choice_body(facts)
     if choice:
         parts.append(choice)
     documentation = facts.get("documentation")
@@ -223,12 +285,16 @@ def _cut(line: str, limit: int) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
-def render_survey_brief(environment_summary: Any) -> List[str]:
+def render_survey_brief(
+    environment_summary: Any, *, released: bool = False, task_major: Any = None
+) -> List[str]:
     """The survey facts as ``Survey: `` lines, at most 900 characters in all.
 
     Returns ``[]`` when the trunk carries no ``survey_facts``. A line whose
     facts are missing is left out; lines that do not fit are cut at the end
-    (with ``…``) or dropped, so the closing line always survives.
+    (with ``…``) or dropped, so the closing line always survives. The java
+    line says what builds run on (see `render_java_choice`); the closing line
+    then excepts it.
     """
     if not isinstance(environment_summary, Mapping):
         return []
@@ -243,9 +309,12 @@ def render_survey_brief(environment_summary: Any) -> List[str]:
     }
     if not fact_lines:
         return []
+    if 1 in fact_lines:
+        fact_lines[1] = render_java_survey_line(facts, released=released, task_major=task_major)
+    closing = _CHOICE_CLOSING_LINE if has_java_choice(facts) else _CLOSING_LINE
     # The budget is spent in order of use to the model (documented commands
     # before the dependency sample); the lines are printed in their own order.
-    used = len(_CLOSING_LINE)
+    used = len(closing)
     kept = {}
     for position in sorted(fact_lines, key=_BUDGET_ORDER.index):
         line = fact_lines[position]
@@ -253,7 +322,15 @@ def render_survey_brief(environment_summary: Any) -> List[str]:
         if len(line) > room:
             if room < _MIN_CUT_LINE:
                 continue
-            line = _cut(line, room)
+            if position == 1:
+                # The java line keeps its closing sentence whole.
+                line = render_java_survey_line(
+                    facts, released=released, task_major=task_major, limit=room
+                )
+                if not line:
+                    continue
+            else:
+                line = _cut(line, room)
         kept[position] = line
         used += len(line) + 1
-    return [*(kept[position] for position in sorted(kept)), _CLOSING_LINE]
+    return [*(kept[position] for position in sorted(kept)), closing]

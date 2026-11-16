@@ -352,17 +352,22 @@ NO_CHOICE_LINE = (
 )
 
 
+# With a choice the line also says what happens with it (2026-11-15): builds
+# run on the chosen JDK until a build on it has failed.
+HELD_25 = ". Builds run on Java 25 until a build on it has failed."
+
+
 def _brief_java_line(facts):
     lines = render_survey_brief({"survey_facts": facts})
     return next(line for line in lines if "java version" in line)
 
 
 def test_brief_line_when_the_ci_names_majors():
-    assert _brief_java_line(_CI_FACTS) == "Survey: " + CI_LINE
+    assert _brief_java_line(_CI_FACTS) == "Survey: " + CI_LINE + HELD_25
 
 
 def test_brief_line_when_the_ci_names_nothing():
-    assert _brief_java_line(NO_CI_FACTS) == "Survey: " + NO_CI_LINE
+    assert _brief_java_line(NO_CI_FACTS) == "Survey: " + NO_CI_LINE + HELD_25
 
 
 def test_brief_line_when_there_is_no_choice_invents_no_number():
@@ -379,7 +384,9 @@ def test_brief_line_when_nothing_is_declared():
 
 def test_brief_keeps_the_documented_requirement():
     facts = {**_CI_FACTS, "documentation": {"java_version_requirement": "8"}}
-    assert _brief_java_line(facts) == ("Survey: " + CI_LINE + "; documented requirement: Java 8")
+    assert _brief_java_line(facts) == (
+        "Survey: " + CI_LINE + "; documented requirement: Java 8" + HELD_25
+    )
 
 
 def test_gradle_brief_line_keeps_its_build_config_number_and_shows_the_ci():
@@ -404,11 +411,11 @@ def _analyze_java_line(analysis):
 
 
 def test_analyze_line_when_the_ci_names_majors():
-    assert _analyze_java_line(_CI_FACTS) == "☕ " + CI_LINE
+    assert _analyze_java_line(_CI_FACTS) == "☕ " + CI_LINE + HELD_25
 
 
 def test_analyze_line_when_the_ci_names_nothing():
-    assert _analyze_java_line(NO_CI_FACTS) == "☕ " + NO_CI_LINE
+    assert _analyze_java_line(NO_CI_FACTS) == "☕ " + NO_CI_LINE + HELD_25
 
 
 def test_analyze_line_when_there_is_no_choice():
@@ -437,19 +444,26 @@ def test_preflight_installs_the_ci_choice_when_no_jdk_is_active():
     orch = FakeJdkContainer(installed=())
     outcome = JdkPreflight(orch).run(None, source="maven-compiler", requirements=_requirements())
     assert outcome.provisioned is True
-    assert "[pre-flight] Required: Java 21" in outcome.narration
+    assert outcome.narration.startswith(
+        "[pre-flight] This build runs on Java 21: the project's CI builds and tests on it. "
+        "No JDK was active; Java 21 is now active."
+    )
 
 
-def test_preflight_keeps_an_active_jdk_inside_the_range():
+def test_preflight_replaces_an_active_jdk_inside_the_range_with_the_choice():
+    # Until 2026-11-15 an active JDK inside the range was kept; the build now
+    # runs on the choice until a build on it has failed.
     from test_java_provision_activation_domain import FakeJdkContainer
 
     orch = FakeJdkContainer(installed=("17",), linked_major="17")
     outcome = JdkPreflight(orch).run(None, source="maven-compiler", requirements=_requirements())
-    assert outcome.matched is True
-    assert outcome.provisioned is False
+    assert outcome.provisioned is True
+    assert orch.resolved_major() == "21"
 
 
-def test_preflight_still_installs_nothing_when_a_declaration_is_unresolved():
+def test_preflight_installs_a_ci_choice_when_a_declaration_is_unresolved():
+    # A CI choice does not depend on the declared range, so an unresolved
+    # declaration no longer stops it (until 2026-11-15 nothing was installed).
     from test_java_provision_activation_domain import FakeJdkContainer
 
     orch = FakeJdkContainer(installed=())
@@ -458,8 +472,9 @@ def test_preflight_still_installs_nothing_when_a_declaration_is_unresolved():
         source="maven-compiler",
         requirements=_requirements(unresolved=["profile_activation:java9-compile"]),
     )
-    assert outcome.unknown is True
-    assert outcome.provisioned is False
+    assert outcome.unknown is False
+    assert outcome.provisioned is True
+    assert orch.resolved_major() == "21"
 
 
 def test_the_repair_path_keeps_the_lowest_step_even_with_ci_majors():
@@ -494,10 +509,12 @@ def test_a_bare_enforcer_floor_without_requirements_is_read_as_that_version_or_n
     assert outcome.active_version == "11"
 
 
-def test_a_tool_preflight_with_the_manifest_requirements_keeps_an_in_range_active_jdk():
+def test_a_tool_preflight_with_the_manifest_requirements_holds_the_choice():
     # A survey manifest holds the CHOICE in java_version (25) and the declared
-    # range in java_requirements ([17,)). Passed with its requirements, an
-    # active JDK 21 inside the range is kept, not replaced by 25.
+    # range in java_requirements ([17,)). Passed with its requirements, the
+    # pre-flight holds 25 (until 2026-11-15 an active 21 inside the range was
+    # kept). This container has no JDK 25 to install: the failed install ends
+    # the hold, and the active 21, inside the range, is kept for this build.
     from test_java_provision_activation_domain import FakeJdkContainer
 
     orch = FakeJdkContainer(installed=("21",), linked_major="21")
@@ -508,6 +525,8 @@ def test_a_tool_preflight_with_the_manifest_requirements_keeps_an_in_range_activ
         ci_java_majors=[],
     )
     outcome = JdkPreflight(orch).run("25", source="maven-enforcer", requirements=requirements)
+    assert outcome.held_major == "25"
+    assert "This build should run on Java 25" in outcome.narration
     assert outcome.matched is True
     assert outcome.provisioned is False
 

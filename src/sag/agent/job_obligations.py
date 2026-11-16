@@ -1254,6 +1254,25 @@ def settle_open_obligations(
     return list(reconcile_job_obligations(orchestrator, obligations=obligations).settlements)
 
 
+def note_terminal_exit(orchestrator: Any, obligation: Mapping[str, Any], exit_code: int) -> None:
+    """A detached build of this run that exited non-zero ends the hold on its JDK.
+
+    The JDK it ran on is the one its dispatch recorded. An obligation another
+    run left behind says nothing about this run's hold. Never raises.
+    """
+    try:
+        from sag.agent.invocation_receipts import active_receipt_run_id
+        from sag.tools.internal.java_hold import record_build_without_success
+
+        if exit_code == 0 or obligation.get("run_id") != active_receipt_run_id():
+            return
+        major = (obligation.get("effective_jdk") or {}).get("major")
+        if major:
+            record_build_without_success(orchestrator, major)
+    except Exception as exc:  # the hold never breaks reconciliation
+        logger.debug(f"JDK hold not updated from a detached exit: {exc}")
+
+
 def reconcile_job_obligations(
     orchestrator: Any,
     obligations: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -1352,6 +1371,7 @@ def reconcile_job_obligations(
                 if not write_obligation(execute, obligation):
                     integrity.append(f"{job_id}:terminal_observation_unpersisted")
                     continue
+                note_terminal_exit(orchestrator, obligation, int(exit_observation.exit_code))
                 terminal_observations.append(
                     TerminalObservation(
                         job_id=job_id,

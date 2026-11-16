@@ -425,10 +425,12 @@ def test_maven_java_constraints_preserve_enforcer_and_compiler_separately():
         {"constraint": "11", "source": "/workspace/demo/pom.xml:requireJavaVersion"}
     ]
     assert requirements["compiler_release"] == "17"
+    # The survey's choice from these requirements is 25, the newest LTS that
+    # 11-or-newer and release 17 allow: the pre-flight holds it (until
+    # 2026-11-15 the active 17, inside the range, was kept).
     orch = ProvisionOrch('openjdk version "17.0.9"')
     outcome = JdkPreflight(orch).run("11", requirements=requirements)
-    assert outcome.matched is True
-    assert not any("apt-get" in command for command in orch.commands)
+    assert outcome.held_major == "25"
 
 
 def test_literal_local_java_property_is_resolved_before_preflight():
@@ -660,7 +662,11 @@ def test_the_provisioning_set_keeps_its_deliberate_downgrade():
     assert classify_runner_java_requirement(out, active_version="11") == "8"
 
 
-def test_setup_preserves_existing_satisfying_java_instead_of_reinstalling(monkeypatch):
+def test_setup_keeps_a_satisfying_java_when_the_held_choice_cannot_be_installed(monkeypatch):
+    # The setup's pre-flight holds the choice (25) like every other: until
+    # 2026-11-15 the active 17, inside the range, was simply kept. This
+    # container cannot install 25, so the hold ends and 17 is kept, without
+    # apt installing a second JDK.
     from sag.tools.internal.project_setup_tool import ProjectSetupTool
 
     orch = ProvisionOrch('openjdk version "17.0.9"')
@@ -683,6 +689,7 @@ def test_setup_preserves_existing_satisfying_java_instead_of_reinstalling(monkey
     assert result["success"]
     assert result["java_version"] == "17"
     assert result["java_requirement_status"] == "satisfied"
+    assert "This build should run on Java 25" in result["output"]
     assert not any("openjdk" in command or "default-jdk" in command for command in orch.commands)
 
 

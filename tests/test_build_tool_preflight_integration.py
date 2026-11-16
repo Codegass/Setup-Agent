@@ -38,6 +38,7 @@ from sag.tools.base import ToolResult
 from sag.tools.build.build_tool import BuildTool
 from sag.tools.internal.build_preflight import REQUIREMENTS_PATH
 from sag.tools.internal.gradle_tool import GradleTool
+from sag.tools.internal.java_hold import JAVA_HOLD_PATH
 
 pytestmark = pytest.mark.usefixtures(
     "facade_contract_authority",
@@ -131,6 +132,8 @@ class ScriptedOrch:
                 "exit_code": 0,
                 "content": json.dumps(self.manifest),
             }
+        if path == JAVA_HOLD_PATH:
+            return None  # No build of this run has ended the JDK hold.
         return {"success": False, "exit_code": 1, "content": ""}
 
     def execute_command(self, cmd, workdir=None, timeout=None):
@@ -276,11 +279,15 @@ def _structured_java(runtime="11", release="17", toolchain=False):
     }
 
 
-def test_facade_keeps_satisfying_jdk_and_freezes_the_observed_runtime():
+def test_facade_runs_on_the_choice_and_freezes_the_observed_runtime(monkeypatch):
+    # Java 11 or newer, release 17, no CI: the survey's choice is 25, the
+    # newest LTS the range allows. The active JDK 17 lies inside the range,
+    # yet the build runs on the choice (until 2026-11-15 it kept 17).
+    _patch_provision(monkeypatch)
     orch = ScriptedOrch(
         java="17",
         manifest={
-            "java_version": "11",
+            "java_version": "25",
             "java_version_source": "maven-enforcer",
             "java_requirements": _structured_java(),
         },
@@ -290,9 +297,12 @@ def test_facade_keeps_satisfying_jdk_and_freezes_the_observed_runtime():
         action="compile", working_directory="/workspace/proj"
     )
     assert result.succeeded
-    assert backend.contracts[0]["effective_jdk"]["major"] == "17"
+    assert orch.java == "25"
+    assert backend.contracts[0]["effective_jdk"]["major"] == "25"
     assert "requirement_major" not in backend.contracts[0]["effective_jdk"]
-    assert not any("apt-get" in command for command in orch.commands)
+    assert "[pre-flight] This build runs on Java 25: it is the newest LTS the build config allows" in (
+        result.output
+    )
 
 
 def test_facade_refuses_exact_runtime_compiler_conflict_before_dispatch():
@@ -912,6 +922,8 @@ class MavenScriptedOrch:
                 "exit_code": 0,
                 "content": json.dumps(self.manifest),
             }
+        if path == JAVA_HOLD_PATH:
+            return None  # No build of this run has ended the JDK hold.
         return {"success": False, "exit_code": 1, "content": ""}
 
     def execute_command(self, cmd, workdir=None, timeout=None):
@@ -1063,11 +1075,12 @@ def test_maven_tool_unscoped_invocation_never_retargets_or_warns():
     assert not any("/workspace/proj/pom.xml" in command for command in orch.commands)
 
 
-def test_gradle_tool_keeps_an_in_range_jdk_when_the_manifest_holds_the_choice(monkeypatch):
+def test_gradle_tool_runs_on_the_choice_when_the_manifest_holds_the_choice(monkeypatch):
     # The Maven survey stores the CHOICE (25) in java_version and the declared
     # range ([17,)) in java_requirements. A direct Gradle run reads the same
-    # manifest: the active JDK 21 lies inside the range and is kept, as the
-    # Maven tool keeps it; java_version is not read as a floor of 25.
+    # manifest and holds the same choice the Maven tool holds: the active JDK
+    # 21 lies inside the range, yet the build runs on 25 (until 2026-11-15 it
+    # kept 21). java_version is still not read as a floor.
     _patch_provision(monkeypatch)
     orch = GradleScriptedOrch(
         java="21",
@@ -1081,7 +1094,8 @@ def test_gradle_tool_keeps_an_in_range_jdk_when_the_manifest_holds_the_choice(mo
         command="build", working_directory="/workspace/proj"
     )
     assert "[pre-flight] Required: Java 25" not in (result.output or "")
-    assert orch.java == "21"
+    assert "[pre-flight] This build runs on Java 25" in (result.output or "")
+    assert orch.java == "25"
 
 
 def test_gradle_tool_unscoped_invocation_never_retargets_from_project_name():

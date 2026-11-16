@@ -40,8 +40,10 @@ def test_the_lts_list_is_one_fixed_constant():
 @pytest.mark.parametrize(
     "requirements, active, major, basis",
     [
-        # 1. An active JDK inside the declared range is kept.
-        (_req(release="8", ci=[8, 11, 17, 21, 25, 26]), "17.0.9", "17", "active-jdk"),
+        # 1. The active JDK has no say: with JDK 17 active the choice is the
+        # CI's newest LTS. (Until 2026-11-15 an active JDK inside the range
+        # was kept; the choice is now the JDK the build is held on.)
+        (_req(release="8", ci=[8, 11, 17, 21, 25, 26]), "17.0.9", "25", "ci-workflow"),
         # 2. The newest LTS the CI builds and tests on, inside the range.
         (_req(release="8", ci=[8, 11, 17, 21, 25, 26]), None, "25", "ci-workflow"),
         (_req(release="8", ci=[17, 21, 24]), None, "21", "ci-workflow"),
@@ -80,7 +82,9 @@ def test_the_lts_list_is_one_fixed_constant():
     ],
 )
 def test_choice_table(requirements, active, major, basis):
-    choice = choose_java_major(requirements, active_version=active)
+    # `active` is the JDK active when the choice is made; the rule never reads it.
+    del active
+    choice = choose_java_major(requirements)
     assert (choice.major, choice.basis) == (major, basis)
     if basis is not None:
         assert choice.reason

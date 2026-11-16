@@ -3,9 +3,15 @@
 Delegates to the existing ProjectSetupTool / ProjectAnalyzerTool /
 SystemTool / EnvTool (stage 1: surface consolidation only)."""
 
-from typing import Any, Dict
+from typing import Any, Dict, Mapping, Optional
+
+from loguru import logger
+
+from sag.agent.survey_brief import has_java_choice, render_java_choice
 
 from .base import BaseTool, ToolResult
+from .internal.java_hold import majors_differ, read_hold_state, released, task_java_major
+from .internal.java_versions import java_major
 
 # SystemTool routes a provision by which parameter is present, and it has one
 # route per toolchain. This is the whole set, each named as the call that
@@ -113,7 +119,17 @@ class ProjectTool(BaseTool):
             if "repo_url" in kwargs:
                 kwargs.setdefault("repository_url", kwargs.pop("repo_url"))
             kwargs.setdefault("action", "clone")
-            return delegate.execute(**kwargs)
+            result = delegate.execute(**kwargs)
+            if isinstance(result, ToolResult) and result.succeeded:
+                # Every clone answer, a fresh clone or a checkout already
+                # there, carries the same java line, from the survey.
+                facts = self._survey_facts()
+                if facts:
+                    hold_ended, task_major = self._hold_view(facts)
+                    line = render_java_choice(facts, released=hold_ended, task_major=task_major)
+                    if line:
+                        result.output = (result.output or "").rstrip("\n") + f"\n☕ {line}\n"
+            return result
         if verb == "provision":
             # SystemTool's verbs are its own action vocabulary: install_java
             # for JDKs, install_maven for an Apache Maven distribution, install
@@ -175,13 +191,33 @@ class ProjectTool(BaseTool):
                         "routes_per_call": 1,
                     },
                 )
+            ignored_requirement = None
             if "maven_version" in kwargs:
                 kwargs.setdefault("action", "install_maven")
             elif "packages" in kwargs:
                 kwargs.setdefault("action", "install")
             else:
                 kwargs.setdefault("action", "install_java")
-            return delegate.execute(**kwargs)
+                if "java_version" in kwargs and "requirement" in kwargs:
+                    # java_version already names the JDK; a requirement on
+                    # this route is dropped, and the answer says so.
+                    ignored_requirement = kwargs.pop("requirement")
+            result = delegate.execute(**kwargs)
+            if not isinstance(result, ToolResult):
+                return result
+            notes = []
+            if ignored_requirement is not None:
+                notes.append(
+                    f"The requirement {str(ignored_requirement)!r} was ignored: it applies only "
+                    "to maven_version; java_version already names the JDK."
+                )
+            if kwargs.get("action") == "install_java" and result.succeeded:
+                held = self._held_note(kwargs.get("java_version"))
+                if held:
+                    notes.append(held)
+            if notes:
+                result.output = "\n".join([(result.output or "").rstrip("\n"), *notes])
+            return result
         if verb == "analyze":
             kwargs.setdefault("action", "analyze")
             return delegate.execute(**kwargs)
@@ -205,6 +241,68 @@ class ProjectTool(BaseTool):
         kwargs.setdefault("action", "register")
         kwargs["activate"] = True
         return delegate.execute(**kwargs)
+
+    def _orchestrator(self) -> Any:
+        for delegate, name in (
+            (self.system_tool, "docker_orchestrator"),
+            (self.analyzer_tool, "docker_orchestrator"),
+            (self.setup_tool, "orchestrator"),
+        ):
+            orchestrator = getattr(delegate, name, None)
+            if orchestrator is not None:
+                return orchestrator
+        return None
+
+    def _survey_facts(self) -> Dict[str, Any]:
+        """The survey's facts for the checkout under /workspace ({} when none).
+
+        Runs the survey guarantee when needed, as the phase intros do; with no
+        checkout it fails quietly and nothing is said.
+        """
+        analyzer = self.analyzer_tool
+        ensure = getattr(analyzer, "ensure_facts", None)
+        if not callable(ensure):
+            return {}
+        try:
+            if ensure("/workspace") not in ("created", "present"):
+                return {}
+            trunk = analyzer.context_manager.load_trunk_context()
+            facts = (getattr(trunk, "environment_summary", None) or {}).get("survey_facts")
+            return dict(facts) if isinstance(facts, Mapping) else {}
+        except Exception as exc:
+            logger.debug(f"survey facts unavailable to the project tool: {exc}")
+            return {}
+
+    def _hold_view(self, facts: Mapping[str, Any]) -> tuple[bool, Optional[str]]:
+        orchestrator = self._orchestrator()
+        if orchestrator is None:
+            return False, None
+        task_major = task_java_major(orchestrator)
+        held = task_major or facts.get("java_version")
+        state = read_hold_state(orchestrator)
+        return bool(held and state and released(state, held)), task_major
+
+    def _held_note(self, requested: Any) -> str:
+        """What builds run on, when the model installed another major than the held one."""
+        orchestrator = self._orchestrator()
+        task_major = task_java_major(orchestrator) if orchestrator is not None else None
+        if task_major:
+            held, which = task_major, "the JDK the pinned task's steps run on"
+        else:
+            facts = self._survey_facts()
+            if not has_java_choice(facts):
+                return ""
+            held, which = str(facts["java_version"]), "the JDK SAG chose"
+        if not majors_differ(requested, held):
+            return ""
+        state = read_hold_state(orchestrator) if orchestrator is not None else None
+        if state is None or released(state, held):
+            return ""
+        return (
+            f"Builds run on Java {held}, {which}, until a build on it has failed; "
+            f"the JDK just installed (Java {java_major(str(requested)) or requested}) "
+            "stays available."
+        )
 
     @staticmethod
     def _accepted_parameters(delegate: Any) -> set:
@@ -306,8 +404,10 @@ class ProjectTool(BaseTool):
                 "requirement": {
                     "type": "string",
                     "description": (
-                        "env, or provision with maven_version: version requirement the measured executable must satisfy "
-                        "(for example '[21,)' for Java or '[3.9,)' for Maven)"
+                        "version requirement the measured executable must satisfy. "
+                        "env: for the executable being registered (for example '[21,)'). "
+                        "provision: only with maven_version (for example '[3.9,)'); "
+                        "java_version already names the JDK."
                     ),
                 },
             },

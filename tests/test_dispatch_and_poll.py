@@ -1760,7 +1760,9 @@ def test_maven_retry_dispatch_failure_preserves_first_real_dispatch(
             self.soft_timeout_calls.append(command)
             return self.results.pop(0)
 
-    def preflight(_self, required, source, *, requirements=None, runtime_constraints=None):
+    def preflight(
+        _self, required, source, *, requirements=None, runtime_constraints=None, manifest=None
+    ):
         if source == "runner-observed:build-error":
             return SimpleNamespace(
                 provisioned=True,

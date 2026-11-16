@@ -37,6 +37,13 @@ from sag.agent.evidence_records import (
 from sag.runtime.container_io import ContainerFileReadError, read_container_text
 from sag.runtime.paths import BUILD_REQUIREMENTS_PATH
 from sag.runtime.project_user import project_user_kwargs
+from sag.tools.internal.java_hold import (
+    HeldJava,
+    held_java,
+    hold_end_sentence,
+    record_failed_install,
+    task_java_major,
+)
 from sag.tools.internal.java_versions import (
     JAVA_CHOICE_BASIS_TEXT,
     choose_java_major,
@@ -1373,10 +1380,30 @@ class PreflightOutcome:
     narration: str = ""
     conflicts: Tuple[str, ...] = ()
     unknown: bool = False
+    # The JDK major the hold made this build run on (None: no hold applied).
+    held_major: Optional[str] = None
 
 
 class JdkPreflight:
-    """Check-and-fix JDK guarantee. Never raises; never blocks (spec §1b)."""
+    """Check-and-fix JDK guarantee. Never raises; never blocks (spec §1b).
+
+    With the survey's requirements (a Maven project), the JDK SAG chose is
+    the JDK the build runs on (`java_hold`): while the hold is on, the
+    required major is the choice, the active JDK matches only when it is that
+    major, and otherwise the choice is installed and activated through the
+    provision route before the build runs. A pinned task's launcher JDK comes
+    first, a floor the build tool printed (the repair path) next, the hold on
+    the choice last. Once a build on the held major has failed, or installing
+    it has failed, an active JDK inside the declared range is kept again.
+    Gradle manifests carry no requirements: their exact-major path below
+    already forces the build file's major at every dispatch; Maven now
+    behaves alike.
+
+    Outside the hold, by design: a build launched through a shell expression
+    or a script, or with an inline `JAVA_HOME=`, does not pass this
+    pre-flight. A script inherits the active JDK, so after a held build it
+    runs on the choice; an inline `JAVA_HOME` is the model's own explicit act.
+    """
 
     def __init__(self, orchestrator):
         self.orchestrator = orchestrator
@@ -1388,8 +1415,13 @@ class JdkPreflight:
         *,
         requirements: Optional[Dict[str, Any]] = None,
         runtime_constraints: Optional[list[str]] = None,
+        manifest: Optional[Mapping[str, Any]] = None,
     ) -> PreflightOutcome:
+        """``manifest`` is the survey manifest the caller read, for the names
+        the pre-flight line cites (the CI files); the choice itself is the
+        survey's, computed from ``requirements``."""
         try:
+            task_major = task_java_major(self.orchestrator) if requirements is not None else None
             if runtime_constraints:
                 combined = dict(requirements or {})
                 combined["runtime"] = [
@@ -1399,9 +1431,22 @@ class JdkPreflight:
                         for constraint in runtime_constraints
                     ),
                 ]
-                return self._run_constraints(combined, required_version, source, observed=False)
+                return self._run_constraints(
+                    combined,
+                    required_version,
+                    source,
+                    observed=False,
+                    task_major=task_major,
+                )
             if requirements is not None:
-                return self._run_constraints(requirements, required_version, source)
+                return self._run_constraints(
+                    requirements,
+                    required_version,
+                    source,
+                    manifest=manifest,
+                    task_major=task_major,
+                    hold=True,
+                )
             if required_version and source == "maven-enforcer":
                 return self._run_constraints(
                     {
@@ -1439,13 +1484,39 @@ class JdkPreflight:
         source: str,
         *,
         observed: bool = True,
+        manifest: Optional[Mapping[str, Any]] = None,
+        task_major: Optional[str] = None,
+        hold: bool = False,
     ) -> PreflightOutcome:
+        """``hold``: the requirements are the survey's (a caller passed them),
+        so its choice is held; a floor synthesized from a bare enforcer value
+        is not a survey's choice."""
         observed_major = (
             required if observed and source.startswith(("runner", "persisted_dynamic")) else None
         )
         bound = java_requirements_range(requirements, observed_major=observed_major)
         active_runtime = active_java_runtime(self.orchestrator)
         active = active_runtime.get("major")
+        # Order of authority: a pinned task's JDK, then a floor the build tool
+        # printed (observed=False, or an observed major), then the hold on the
+        # survey's choice.
+        held = None
+        if task_major or (hold and observed and observed_major is None):
+            held = held_java(
+                self.orchestrator,
+                requirements,
+                manifest=manifest,
+                task_major=task_major,
+            )
+        if held is not None and not (bound is not None and bound.empty):
+            outcome = self._hold(held, active_runtime)
+            if not (outcome.matched or outcome.provisioned):
+                # The held major could not be made active, which ends the
+                # hold: the JDK that is active is judged as it was before
+                # holds existed (inside the declared range or not), without a
+                # second install.
+                self._judge_without_hold(outcome, requirements, bound)
+            return self._with_toolchain_note(requirements, outcome)
         if bound is None or requirements.get("unresolved"):
             return PreflightOutcome(
                 False,
@@ -1467,13 +1538,10 @@ class JdkPreflight:
                 "release have no common runtime; no automatic JDK change",
             )
         if observed:
-            # The static choice: the newest LTS the project's CI builds and
-            # tests on, else the newest LTS the declared range allows.
-            candidate = choose_java_major(
-                requirements,
-                active_version=active_runtime.get("version"),
-                observed_major=observed_major,
-            ).major
+            # The hold has ended (or a floor joined the range): the survey's
+            # choice is installed only when the active JDK lies outside the
+            # range; an active JDK inside it is kept.
+            candidate = choose_java_major(requirements, observed_major=observed_major).major
         else:
             # The repair path: a floor the build tool printed is met by the
             # smallest step that satisfies it.
@@ -1492,12 +1560,79 @@ class JdkPreflight:
             )
         else:
             outcome = self._run(candidate, source, constraint=bound, active_runtime=active_runtime)
+        return self._with_toolchain_note(requirements, outcome)
+
+    @staticmethod
+    def _with_toolchain_note(
+        requirements: Mapping[str, Any], outcome: PreflightOutcome
+    ) -> PreflightOutcome:
         if requirements.get("compiler_toolchain"):
             outcome.unknown = True
             outcome.narration += ("\n" if outcome.narration else "") + (
                 "[pre-flight] Maven JVM checked separately; independent compiler toolchain selection "
                 f"and release {requirements.get('compiler_release') or 'unknown'} remain unverified until execution"
             )
+        return outcome
+
+    def _judge_without_hold(
+        self, outcome: PreflightOutcome, requirements: Mapping[str, Any], bound
+    ) -> None:
+        from sag.tools.internal.java_versions import _java_version_tuple
+
+        if bound is None or requirements.get("unresolved"):
+            outcome.matched = False
+            outcome.mismatch = False
+            outcome.unknown = True
+            return
+        runtime = active_java_runtime(self.orchestrator)
+        version = _java_version_tuple(runtime.get("version"))
+        inside = version is not None and bound.contains(version)
+        outcome.matched = inside
+        outcome.mismatch = not inside
+        outcome.active_version = runtime.get("major") or outcome.active_version
+
+    def _hold(self, held: HeldJava, active_runtime: Dict[str, str]) -> PreflightOutcome:
+        """Make the held major the active JDK before the build runs.
+
+        The active JDK matches only when it is that major. When it is not,
+        the held major is installed and activated through the provision
+        route; an install that fails is reported, ends the hold, and the
+        build runs on what is active.
+        """
+        active = active_runtime.get("major")
+        try:
+            outcome = self._run(held.major, "java-hold", active_runtime=active_runtime)
+        except Exception as exc:  # an install that raises is an install that failed
+            logger.warning(f"JDK pre-flight: installing held Java {held.major} raised: {exc}")
+            outcome = PreflightOutcome(
+                False,
+                active,
+                held.major,
+                mismatch=True,
+                narration=f"\n→ installing JDK {held.major} raised {type(exc).__name__}",
+            )
+        outcome.held_major = held.major
+        if outcome.matched:
+            return outcome
+        was = f"Java {active} was active" if active else "No JDK was active"
+        if outcome.provisioned:
+            outcome.narration = (
+                f"[pre-flight] This build runs on Java {held.major}: {held.reason}. "
+                f"{was}; Java {held.major} is now active. {hold_end_sentence(held.major)}"
+            )
+            return outcome
+        record_failed_install(self.orchestrator, held.major)
+        detail = outcome.narration.split("\n", 1)[-1].lstrip("→ ").strip()
+        # What the build runs on is probed again: a failed install can still
+        # have moved the active JDK.
+        now = active_java_runtime(self.orchestrator).get("major") or outcome.active_version
+        outcome.active_version = now
+        runs_on = f"Java {now}" if now else "the JDK that is active"
+        outcome.narration = (
+            f"[pre-flight] This build should run on Java {held.major}: {held.reason}. "
+            f"Java {held.major} could not be made active ({detail}). {was}; the build runs on "
+            f"{runs_on}, and from now on a JDK you provision is kept."
+        )
         return outcome
 
     def _run(

@@ -112,7 +112,9 @@ def test_maven_clone_output_reports_jdk_fact_without_prescribing_provisioning():
     # clone neither installs a JDK nor selects the model's next action.
     # Release 17 and no CI configuration: the newest LTS in [17,) is 25.
     assert result.metadata["java_version_required"] == "25"
-    assert "Java Version Required: 25" in result.output
+    # The answer names no JDK itself: the `project` facade adds the survey's
+    # java line to every clone answer (2026-11-16), fresh or existing.
+    assert "Java Version Required" not in result.output
     # The declared release 17 is what was read; 25 is the choice it allows.
     assert tool._detected_java_requirements[1]["compiler_release"] == "17"
     assert "project(action=" not in result.output

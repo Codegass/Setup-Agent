@@ -270,7 +270,6 @@ LTS_JAVA_MAJORS = (8, 11, 17, 21, 25)
 _JAVAC_NEWEST_JDK_FOR_LEVEL = ((5, 8), (6, 11), (7, 19))
 
 JAVA_CHOICE_BASIS_TEXT = {
-    "active-jdk": "the active JDK lies inside the declared range",
     "ci-workflow": "the newest LTS the project's CI builds and tests on",
     "version-file": "the version the repository's Java version file names",
     "newest-lts-in-range": "newest LTS in the declared range",
@@ -374,12 +373,12 @@ def choose_java_major(
     *,
     ci_majors: Optional[Any] = None,
     version_file_major: Optional[Any] = None,
-    active_version: Optional[str] = None,
     observed_major: Optional[str] = None,
 ) -> JavaChoice:
     """The JDK to use for a build: the CI's newest LTS, not the lowest allowed.
 
-    In order: an active JDK inside the declared range is kept; else the
+    The choice never depends on the JDK that happens to be active: it is the
+    one the build is held on (`java_hold`). In order: the
     newest LTS among the majors the project's CI builds and tests on that lie
     inside the range (the newest of them when none is an LTS; every CI major
     when the range is unknown or a declaration is unresolved); else the
@@ -399,9 +398,6 @@ def choose_java_major(
     bound = java_requirements_range(requirements, observed_major=observed_major)
     if bound is not None and bound.empty:
         return JavaChoice(None, None)
-    active = _java_version_tuple(active_version)
-    if bound is not None and active is not None and bound.contains(active):
-        return JavaChoice(str(active[0]), "active-jdk")
     unresolved = bool(requirements.get("unresolved"))
     ci = _majors(ci_majors)
     if bound is not None and not unresolved:

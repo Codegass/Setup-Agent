@@ -8,6 +8,67 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The chosen JDK is the one the build runs on, until a build on it has failed (2026-11-16)
+
+- **The build pre-flight holds the choice.** For a Maven project the JDK SAG
+  chose (the survey's `choose_java_major` on the persisted requirements, with
+  no say for the active JDK) is the required major at every dispatch that goes
+  through the pre-flight: the build facade, the Maven and Gradle tools, their
+  retries and the controller-forced test attempt. The active JDK matches only
+  when it is that major; otherwise the choice is installed and activated
+  through the provision route before the build runs, and the build result
+  says so in one line, for example `[pre-flight] This build runs on Java 17:
+  the project's CI builds and tests on it (.github/workflows/maven.yml). Java
+  11 was active; Java 17 is now active. After a build on Java 17 has failed, a
+  JDK you provision is kept.` It no longer claims a build-file source for a CI
+  choice. Unresolved declarations no longer stop a choice made from the CI or a
+  version file; with no such choice the old gate stays ("preserving the active
+  JVM"). In the development run of 2026-11-13, 20 of the 30 SAG attempts with a
+  choice launched their builds on another major; until now an active JDK
+  inside the declared range was always kept.
+- **One order of authority.** A pinned task's launcher JDK comes first, a
+  floor the build tool printed (the repair path, unchanged) next, the hold on
+  the choice last. Gradle manifests keep their exact-major path.
+- **The hold ends after a build on the chosen major has failed.** A build or
+  test of the run on that major that ended without success (failed, a detached
+  build that exited non-zero, or one the stall controller ended), or a failed
+  install of it, ends the hold for the rest of the run; from then on an active
+  JDK inside the declared range is kept, so a JDK the model provisions is
+  honoured. The facts are kept in `/workspace/.setup_agent/java_hold.json`,
+  tied to the run: a new engine in the same run reads them, a new run starts
+  held. An install that fails never blocks the build: it runs on what is
+  active. Not held, by design: a build launched through a shell expression or
+  a script, or with an inline `JAVA_HOME=` (a script inherits the active JDK,
+  so after a held build it runs on the choice).
+- **The CI reader names the JDK the build step is launched on.** The job's
+  steps are read in order: a setup step without `if:` replaces the JDKs the
+  next build step can run on (setup-java puts its last JDK on `JAVA_HOME` and
+  `PATH`), one with `if:` (or inside a local action called under `if:`) adds
+  to them, an unconditional one that cannot be read leaves them unknown, and a
+  build step that sets `JAVA_HOME` itself counts nothing. JDKs a job installs
+  only as Maven toolchains now go to `other_majors`. Over the 32 development
+  checkouts this changes two projects: httpcomponents-client (8, 11, 17, 21
+  becomes 17; choice 21 becomes 17) and httpcomponents-core (8, 11, 17, 21, 25
+  becomes 17; choice 25 becomes 17). The "CI builds on ..." line changes with
+  it.
+- **The model sees the choice before it acts, in every phase.** The java line
+  now says what will happen: `... Builds run on Java 17 until a build on it has
+  failed.` (after a failed build on it: `... so a JDK you provision is kept.`),
+  and the survey block's closing line excepts it. When a checkout at the run's
+  ref is already in the container, the survey runs at PROVISION entry and the
+  PROVISION intro carries the line; with no checkout nothing is surveyed or
+  said. The BUILD and TEST intros carry it as one `Survey:` line. Every clone
+  answer, a fresh clone or a checkout already there, carries the same line from
+  the survey; the clone tool's own "Java Version Required" narration, which let
+  an active JDK win, is gone. When the model provisions another major than the
+  held one, the answer adds one sentence: builds run on the chosen major until
+  a build on it has failed, and the JDK just installed stays available.
+- **`requirement` is offered for Maven only.** The `project` schema no longer
+  suggests `'[21,)' for Java` on provision; a `requirement` that arrives with
+  `java_version` is ignored and the answer says so, instead of failing the
+  call with `SYSTEM_PARAMETER_NOT_APPLICABLE` (18 of 32 runs lost one call to
+  it on 2026-11-13).
+
 ### The harness records the checkout's commit at start (2026-11-16)
 
 - **A checkout already in the container is pinned before the model's first
