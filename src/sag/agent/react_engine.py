@@ -1750,10 +1750,16 @@ class ReActEngine:
         announced.add(job_id)
         status = f"Its exit status {exit_code} is the signal's, not the build's."
         if ending.get("diagnostic_ref"):
+            unchanged = "no log growth, build-output change, test-report change or process change"
             quiet = int(ending.get("quiet_seconds") or 0)
+            observed = (
+                "the dispatch hold handed it over reporting no observable progress, and "
+                f"two samples {STALL_CONFIRMATION_GRACE_SECONDS} s apart then showed {unchanged}"
+                if ending.get("handed_off")
+                else f"{unchanged} for {quiet} s"
+            )
             return [
-                f"[controller ended] job {job_id}: no log growth, build-output change, "
-                f"test-report change or process change for {quiet} s; "
+                f"[controller ended] job {job_id}: {observed}; "
                 f"the controller ended it ({ending.get('signals')}); "
                 f"its diagnostic is at {ending['diagnostic_ref']}. {status}"
             ]
@@ -2339,20 +2345,26 @@ class ReActEngine:
                         progress_states.setdefault(job_id, {})["snapshot"] = (
                             carry_forward_snapshot(prior, result.progress.snapshot)
                         )
-                    if result.code == "terminal_no_wait":
-                        terminal_jobs.append(job_id)
-                    elif result.code == "wall_guard_progressing" or (
+                    process_measured_running = bool(
                         result.progress is not None
                         and result.progress.measured
                         and result.progress.snapshot.measured("process")
                         and result.progress.snapshot.process_state == "running"
-                    ):
+                    )
+                    if result.code == "terminal_no_wait":
+                        terminal_jobs.append(job_id)
+                    elif process_measured_running:
                         verified_live_jobs.append(job_id)
-                    elif stall_control_could_not_measure(result):
-                        # The probe could not measure; the group itself can
-                        # still say whether a member is alive. A live job is
-                        # disclosed live at the deadline, never an integrity
-                        # failure: nothing about it is in doubt but its pace.
+                    elif result.code == "wall_guard_progressing" or stall_control_could_not_measure(
+                        result
+                    ):
+                        # The probe did not read the process list (or could
+                        # not measure at all): log growth since the last
+                        # sample does not show the group is alive NOW. The
+                        # group itself can still say whether a member is
+                        # alive. A live job is disclosed live at the deadline,
+                        # never an integrity failure: nothing about it is in
+                        # doubt but its pace.
                         answers = process_group_answers(execute, job)
                         if answers is True:
                             verified_live_jobs.append(job_id)
@@ -2534,14 +2546,19 @@ class ReActEngine:
                             diagnostic_ref=(
                                 result.diagnostic.evidence_ref if result.diagnostic else ""
                             ),
-                            # Quiet up to the confirmation (or, for a job the
-                            # dispatch hold handed off as stalled, the hold's
-                            # own window), then the confirmation's own quiet.
+                            # What the barrier itself observed: quiet from
+                            # its last progress to the confirmation, then the
+                            # confirmation's own quiet. A job the dispatch
+                            # hold handed off as stalled was never probed by
+                            # the barrier before its confirmation: only the
+                            # confirmation's two samples are the barrier's,
+                            # and the hold's window is the hold's report.
+                            handed_off=last_progress is None,
                             quiet_seconds=(
                                 (
                                     confirmation_started - float(last_progress)
                                     if last_progress is not None
-                                    else stall_seconds
+                                    else 0
                                 )
                                 + STALL_CONFIRMATION_GRACE_SECONDS
                             ),
@@ -2572,7 +2589,9 @@ class ReActEngine:
                         return marker_status
                 continue
 
-            remaining = deadline - now()
+            # A poll whose work ended past the deadline waits not at all: the
+            # next pass starts at once, where the wall guard runs.
+            remaining = max(deadline - now(), 0.0)
             logger.info(
                 f"controller job barrier waiting for {', '.join(running)}: "
                 f"{remaining:.0f}s remain before the report reserve"
@@ -2584,7 +2603,7 @@ class ReActEngine:
                 remaining=remaining,
                 observed_at=observed_at,
             )
-            sleep(min(self._OBLIGATION_POLL_SECONDS, remaining))
+            sleep(max(0.0, min(self._OBLIGATION_POLL_SECONDS, remaining)))
 
     def _finalize_evidence(self, reason: EvidenceCloseReason):
         state = getattr(self, "run_evidence_state", None)

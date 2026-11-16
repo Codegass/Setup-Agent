@@ -13,9 +13,12 @@ from __future__ import annotations
 import shlex
 import subprocess
 
+import pytest
+
 import sag.agent.job_obligations as job_obligations
 from sag.agent.physical_validator import _newest_class_mtime_command
 from sag.runtime import job_log
+from sag.tools.internal import maven_tool
 from sag.tools.internal.maven_tool import MavenTool
 
 LOG = "/tmp/sag_jobs/big.log"
@@ -109,8 +112,11 @@ def test_the_collected_result_of_a_big_log_is_bounded_and_marked(monkeypatch):
 
     assert container.commands == [
         f"head -c {job_log.HEAD_BYTES} {LOG}; printf '\\nSAG_JOB_LOG_MIDDLE_NOT_READ\\n'; "
-        f"tail -c {job_log.TAIL_BYTES} {LOG}"
+        f"tail -c {job_log.TAIL_BYTES} {LOG}",
+        job_log.scope_command(LOG),
     ]
+    # The scope pass did not answer here, so the result carries no scope.
+    assert "log_scope" not in result
     assert result["log_truncated"] is True
     assert result["log_size_bytes"] == 533_011_304
     assert "[SAG: this log is 533011304 bytes;" in result["full_output"]
@@ -231,6 +237,9 @@ def test_a_gradle_module_list_from_a_truncated_log_is_withheld_and_says_why():
                 }
             if command == f"cat {LOG_PATH}":
                 raise AssertionError("the whole log must not be read")
+            if command == job_log.scope_command(LOG_PATH):
+                # The pass for the task rows of the whole log does not answer.
+                return {"success": False, "exit_code": 2, "output": ""}
             return inner(command, **kwargs)
 
     orchestrator.filesystem = BigLog()
@@ -244,3 +253,387 @@ def test_a_gradle_module_list_from_a_truncated_log_is_withheld_and_says_why():
         "status": "unavailable",
         "reasons": ["job_log_truncated"],
     } in receipt["evidence_omissions"]
+
+
+# --- after review: a log read in part is said to be read in part, everywhere --
+#
+# The rule above bounds what is READ. What a parser needs from the unread
+# middle (Maven's project headers, Gradle's task rows) is fetched by one more
+# bounded pass that keeps only those lines, so a module list stays whole; when
+# that pass fails, the list is withheld and the receipt says the log was
+# truncated. A count summed over the text read is never presented as the
+# build's, and the benchmark export never calls such a log complete.
+
+
+def _small_bounds(monkeypatch, *, limit=4096, head=1024, scope_max=None):
+    monkeypatch.setattr(job_log, "LIMIT_BYTES", limit)
+    monkeypatch.setattr(job_log, "HEAD_BYTES", head)
+    monkeypatch.setattr(job_log, "TAIL_BYTES", limit - head)
+    if scope_max is not None:
+        monkeypatch.setattr(job_log, "SCOPE_MAX_BYTES", scope_max)
+
+
+def _shell(command, path):
+    done = subprocess.run(
+        ["/bin/bash", "-c", command.replace(LOG, shlex.quote(str(path)))],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    return {"success": done.returncode == 0, "exit_code": done.returncode, "output": done.stdout}
+
+
+class _RealLog:
+    """Every command naming the log runs under bash against a real file."""
+
+    def __init__(self, path, *, refuse=()):
+        self.path = path
+        self.refuse = tuple(refuse)
+        self.commands = []
+
+    def execute_control_command(self, command, **_kwargs):
+        self.commands.append(command)
+        if any(word in command for word in self.refuse):
+            return {"success": False, "exit_code": 2, "output": ""}
+        return _shell(command, self.path)
+
+
+def _filler(modules, index, filler):
+    # Every module's lines but the last one's are long: the first header is
+    # in the head, the last in the tail, the others in the unread middle, as
+    # in the reviewers' reproduction.
+    return filler if index < len(modules) - 1 else 0
+
+
+def _maven_reactor_log(modules, *, filler=120):
+    lines = ["[INFO] Scanning for projects..."]
+    for index, module in enumerate(modules, 1):
+        lines.append(f"[INFO] Building {module} 1.0 [{index}/{len(modules)}]")
+        lines.append(f"[INFO] Building jar: /w/{module}/target/{module}.jar")
+        lines += [
+            f"[INFO] compiling {module} source file number {k}"
+            for k in range(_filler(modules, index - 1, filler))
+        ]
+        lines.append("[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0")
+    lines.append("[INFO] " + "-" * 72)
+    lines.append("[INFO] Reactor Summary for parent 1.0:")
+    lines += [f"[INFO] {module} ........................ SUCCESS [  1.000 s]" for module in modules]
+    lines += ["[INFO] " + "-" * 72, "[INFO] BUILD SUCCESS", "[INFO] " + "-" * 72]
+    return "\n".join(lines) + "\n"
+
+
+def _gradle_task_log(modules, *, filler=120):
+    lines = []
+    for index, module in enumerate(modules):
+        lines.append(f"> Task :{module}:compileJava")
+        lines += [
+            f"compiling {module} source file number {k}"
+            for k in range(_filler(modules, index, filler))
+        ]
+        lines.append(f"> Task :{module}:test")
+    lines.append("BUILD SUCCESSFUL in 41m 3s")
+    return "\n".join(lines) + "\n"
+
+
+MODULES = ["mod-a", "mod-b", "mod-c"]
+
+
+def test_the_bounded_read_runs_under_a_real_shell_and_reads_the_same_bytes_twice(
+    tmp_path, monkeypatch
+):
+    _small_bounds(monkeypatch)
+    path = tmp_path / "job.log"
+    path.write_text(_maven_reactor_log(MODULES))
+    size = path.stat().st_size
+    container = _RealLog(path)
+
+    first = job_log.read_job_log(
+        container.execute_control_command, LOG, succeeded=lambda r: r["exit_code"] == 0
+    )
+    second = job_log.read_job_log(
+        container.execute_control_command, LOG, succeeded=lambda r: r["exit_code"] == 0
+    )
+
+    raw = path.read_bytes()
+    assert first.truncated is True and first.size_bytes == size
+    assert first.text == second.text
+    assert first.text.startswith(raw[:1024].decode())
+    assert job_log.omission_line(size) in first.text
+    assert first.text.endswith(raw[-3072:].decode())
+    assert job_log.truncated_log_size(first.text) == size
+    assert job_log.truncated_log_size(raw.decode()) is None
+    # The scope text keeps every header from the unread middle, in order.
+    headers = [line for line in first.scope_text.splitlines() if " Building mod-" in line and "[" in line]
+    assert [header.split()[2] for header in headers] == MODULES
+    assert "Building mod-b" not in first.text
+
+
+def test_a_maven_reactor_from_a_truncated_log_keeps_its_module_list(tmp_path, monkeypatch):
+    from sag.tools.internal.maven_tool import _reactor_receipt_fields
+
+    _small_bounds(monkeypatch)
+    path = tmp_path / "job.log"
+    path.write_text(_maven_reactor_log(MODULES))
+    container = _RealLog(path)
+
+    read = job_obligations._read_job_log(container, LOG)
+
+    # The text read alone loses mod-b's header (the reviewers' reproduction).
+    assert _reactor_receipt_fields(read.text)["module_outcomes"] == []
+    fields = _reactor_receipt_fields(read.scope_text)
+    assert [row["module"] for row in fields["module_outcomes"]] == MODULES
+    assert "declared_omissions" not in fields
+
+
+def _settled_with_real_log(monkeypatch, tmp_path, text, *, tool, refuse=()):
+    from test_job_settlement import LOG_PATH, _orchestrator, _receipts, _with_obligation
+
+    from sag.agent.job_obligations import settle_open_obligations
+
+    _small_bounds(monkeypatch)
+    path = tmp_path / "job.log"
+    path.write_text(text)
+    overrides = {"tool": tool}
+    if tool == "maven":
+        overrides["argv"] = "/workspace/polaris/mvnw test"
+    orchestrator = _with_obligation(_orchestrator(), **overrides)
+    inner = orchestrator.filesystem
+
+    class RealLog:
+        def __getattr__(self, name):
+            return getattr(inner, name)
+
+        def __call__(self, command, **kwargs):
+            if LOG_PATH in command:
+                if any(word in command for word in refuse):
+                    return {"success": False, "exit_code": 2, "output": ""}
+                return _shell(command.replace(LOG_PATH, LOG), path)
+            return inner(command, **kwargs)
+
+    orchestrator.filesystem = RealLog()
+    settle_open_obligations(orchestrator)
+    (receipt,) = _receipts(orchestrator)
+    return receipt
+
+
+def _omission(receipt, field="module_outcomes"):
+    return [entry for entry in receipt.get("evidence_omissions") or () if entry["field"] == field]
+
+
+def test_settlement_of_a_truncated_maven_log_keeps_the_module_list(tmp_path, monkeypatch):
+    receipt = _settled_with_real_log(
+        monkeypatch, tmp_path, _maven_reactor_log(MODULES), tool="maven"
+    )
+
+    assert [row["module"] for row in receipt["module_outcomes"]] == MODULES
+    assert _omission(receipt) == []
+
+
+def test_settlement_of_a_truncated_maven_log_whose_scope_pass_failed_says_truncated(
+    tmp_path, monkeypatch
+):
+    receipt = _settled_with_real_log(
+        monkeypatch, tmp_path, _maven_reactor_log(MODULES), tool="maven", refuse=("grep",)
+    )
+
+    assert "module_outcomes" not in receipt
+    assert _omission(receipt) == [
+        {"field": "module_outcomes", "status": "unavailable", "reasons": ["job_log_truncated"]}
+    ]
+
+
+def test_settlement_of_a_truncated_gradle_log_keeps_rows_from_the_middle(tmp_path, monkeypatch):
+    receipt = _settled_with_real_log(
+        monkeypatch, tmp_path, _gradle_task_log(MODULES), tool="gradle"
+    )
+
+    assert [row["module"] for row in receipt["module_outcomes"]] == MODULES
+    assert _omission(receipt) == []
+
+
+def test_a_truncated_gradle_log_with_no_rows_read_still_says_truncated(tmp_path, monkeypatch):
+    # Every task row is in the unread middle and the scope pass fails: the
+    # empty list must not read like a build that printed none.
+    filler = "\n".join(f"line {k} of a long build log" for k in range(200))
+    text = f"{filler}\n" + _gradle_task_log(MODULES, filler=0) + f"{filler}\n" * 2
+    receipt = _settled_with_real_log(monkeypatch, tmp_path, text, tool="gradle", refuse=("grep",))
+
+    assert "module_outcomes" not in receipt
+    assert _omission(receipt) == [
+        {"field": "module_outcomes", "status": "unavailable", "reasons": ["job_log_truncated"]}
+    ]
+
+
+# --- the in-line receipt reads the same scope -------------------------------
+
+
+def _collected(text, *, scope):
+    return {
+        "full_output": text,
+        "output": text,
+        "log_truncated": True,
+        "log_size_bytes": 99_000_000,
+        **({"log_scope": scope} if scope is not None else {}),
+    }
+
+
+def test_the_in_line_maven_receipt_reads_the_scope_of_a_truncated_log():
+    from sag.tools.internal.maven_tool import _reactor_receipt_fields_for
+
+    scope = _maven_reactor_log(MODULES, filler=0)
+    fields = _reactor_receipt_fields_for(_collected("[INFO] BUILD SUCCESS\n", scope=scope))
+    assert [row["module"] for row in fields["module_outcomes"]] == MODULES
+
+    withheld = _reactor_receipt_fields_for(_collected(scope, scope=None))
+    assert withheld["module_outcomes"] == []
+    assert withheld["declared_omissions"] == [
+        {"field": "module_outcomes", "status": "unavailable", "reasons": ["job_log_truncated"]}
+    ]
+
+
+def test_the_in_line_gradle_receipt_reads_the_scope_of_a_truncated_log():
+    from sag.tools.internal.gradle_tool import _gradle_receipt_scope
+
+    scope = _gradle_task_log(MODULES, filler=0) + "> Task :mod-d:test FROM-CACHE\n"
+    outcomes, cached, omissions = _gradle_receipt_scope(
+        _collected("> Task :mod-a:test\n", scope=scope), "/w"
+    )
+    assert [row["module"] for row in outcomes] == [*MODULES, "mod-d"]
+    assert cached == ["/w/mod-d/build/test-results/test"]
+    assert omissions == []
+
+    outcomes, cached, omissions = _gradle_receipt_scope(
+        _collected("> Task :mod-a:test\n> Task :mod-c:test FROM-CACHE\n", scope=None), "/w"
+    )
+    assert outcomes == [] and cached == []
+    assert omissions == [
+        {"field": "module_outcomes", "status": "unavailable", "reasons": ["job_log_truncated"]}
+    ]
+
+    whole = {"full_output": scope, "output": scope}
+    outcomes, cached, omissions = _gradle_receipt_scope(whole, "/w")
+    assert len(outcomes) == 4 and omissions == []
+
+
+# --- counts from a truncated log ---------------------------------------------
+
+
+def test_maven_failure_and_error_counts_from_a_truncated_log_are_withheld_too():
+    tool = MavenTool.__new__(MavenTool)
+    tool._pending_invocation_receipt = {}
+    # The partial sum says no failure; the unread middle may hold some.
+    analysis = tool._analyze_maven_output(
+        "[INFO] Tests run: 30, Failures: 0, Errors: 0, Skipped: 0\n[INFO] BUILD SUCCESS\n", 0
+    )
+    tool._prefer_current_report_counts(analysis)
+    job_log.withhold_truncated_log_counts(
+        analysis,
+        {"log_truncated": True},
+        counts_key="tests_run",
+        derived_keys=maven_tool._DERIVED_COUNT_KEYS,
+    )
+
+    assert analysis["tests_run"] is None
+    assert analysis["test_failure_count"] is None
+    assert analysis["test_error_count"] is None
+    assert analysis["log_test_failure_count"] == 0
+
+    MavenTool._decide_ignored_test_failures(analysis, auto_ignore_test_failures=True)
+    assert analysis["build_success"] is False
+    assert analysis["ignored_test_failures_undecided"] is True
+
+
+@pytest.mark.usefixtures("facade_contract_authority", "exact_internal_runner_authority")
+def test_a_maven_result_from_a_truncated_log_shows_no_console_total(monkeypatch):
+    import test_maven_report_feedback as feedback
+
+    native_override = {"log_truncated": True, "log_size_bytes": 533_011_304}
+    original = feedback.FakeBuildToolOrchestrator
+
+    class Truncated(original):
+        def __init__(self, native):
+            native.update(native_override)
+            super().__init__(native)
+
+    monkeypatch.setattr(feedback, "FakeBuildToolOrchestrator", Truncated)
+    result = feedback.execute_with_metadata({"receipt_id": "test-no-current-reports"}, detached=True)
+
+    assert result.test_stats is None
+    analysis = result.metadata["analysis"]
+    assert analysis["test_failure_count"] is None and analysis["test_error_count"] is None
+    assert analysis["log_tests_run"]["total"] == 32
+    assert "Console test summary: 32" not in result.output
+    assert "only its first and last parts were read" in result.output
+
+
+def test_a_gradle_result_from_a_truncated_log_shows_no_console_total(monkeypatch):
+    import test_gradle_report_feedback as feedback
+
+    original = feedback.FakeBuildToolOrchestrator
+
+    class Truncated(original):
+        def __init__(self, native):
+            native.update({"log_truncated": True, "log_size_bytes": 533_011_304})
+            super().__init__(native)
+
+    monkeypatch.setattr(feedback, "FakeBuildToolOrchestrator", Truncated)
+    result = feedback.execute_with_metadata({"receipt_id": "no-current-reports"}, detached=True)
+
+    assert result.test_stats is None
+    assert "Console test summary: 2" not in result.output
+    assert "only its first and last parts were read" in result.output
+
+
+# --- the output store and the benchmark export -------------------------------
+
+
+def test_the_output_store_does_not_call_a_truncated_text_the_full_log():
+    from sag.tools.internal.build_utils import preserved_build_log
+
+    text = "head\n" + job_log.omission_line(533_011_304) + "\ntail"
+    _stored, metadata = preserved_build_log(
+        text,
+        {"log_path": "/tmp/sag_jobs/0123456789ab.log", "log_truncated": True, "log_size_bytes": 533_011_304},
+    )
+
+    assert metadata["full_log_bytes"] == 533_011_304
+    assert metadata["output_storage_truncated"] is True
+    assert "full_log_sha256" not in metadata
+    assert metadata["stored_bytes"] == len(text.encode())
+
+
+def test_a_truncated_log_is_not_exported_as_a_complete_log(tmp_path, monkeypatch):
+    import sag.benchmark.sag_adapter as sag_adapter
+    from test_benchmark_sag_adapter import prepare
+
+    from sag.benchmark.recorder import load_json
+    from sag.benchmark.requirements import bound_file
+
+    _run, _spec, _protocol, _retained, _closed, base, export = prepare(tmp_path)
+    text = "BUILD\n" + job_log.omission_line(533_011_304) + "\nSUCCESS"
+    monkeypatch.setattr(sag_adapter, "_bound_output", lambda *_a, **_k: text)
+
+    _paths, record, _score = export()
+
+    invocation = load_json(bound_file(base, record["invocations"][0]))
+    assert invocation["log_complete"] is False
+    assert any("533011304 bytes" in error for error in invocation["adapter_errors"])
+
+
+def test_an_absence_check_on_a_truncated_log_proves_no_test_failure_exit(monkeypatch):
+    from sag.agent import evidence_assessments
+
+    receipt = {"receipt_id": "r-1", "exit_code": 1}
+    text = "[ERROR] Failed to execute goal x\n" + job_log.omission_line(533_011_304) + "\n"
+    calls = []
+    original = evidence_assessments.test_outcome_diagnostics_complete
+
+    def spy(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(evidence_assessments, "test_outcome_diagnostics_complete", spy)
+
+    assert evidence_assessments.test_failure_exits(receipt, text) == []
+    # It is refused for the truncation, before any receipt question is asked.
+    assert calls == []

@@ -29,7 +29,12 @@ from sag.evidence import EvidenceAssessment, OperationOutcome, TestStats
 from sag.metrics.maven_reactor import parse_maven_reactor, reactor_scope_issues
 from sag.runtime.container_io import ContainerFileReadError, read_container_text
 from sag.runtime.env_overlay import EnvOverlayStore
-from sag.runtime.job_log import withhold_truncated_log_counts
+from sag.runtime.job_log import (
+    scope_of,
+    truncated_log_note,
+    truncated_scope_omission,
+    withhold_truncated_log_counts,
+)
 from sag.runtime.project_user import project_execute, project_user_kwargs
 from sag.utils.container_io import write_container_text_atomic
 
@@ -58,6 +63,11 @@ from .maven_versions import (
     nearest_installable_floor,
 )
 from .toolchain_manager import ToolchainManager, ToolchainSpec, ToolVersionRequirement
+
+
+# Counts taken from the console's `Tests run` sum; withheld with it when the
+# log was read in part.
+_DERIVED_COUNT_KEYS = ("test_failure_count", "test_error_count")
 
 
 def _reactor_module_outcomes(output: Optional[str]) -> List[Dict[str, str]]:
@@ -89,6 +99,20 @@ def _reactor_receipt_fields(output: Optional[str]) -> Dict[str, Any]:
             ],
         }
     return {"module_outcomes": _reactor_module_outcomes(output)}
+
+
+def _reactor_receipt_fields_for(result: Mapping[str, Any]) -> Dict[str, Any]:
+    """`_reactor_receipt_fields` over what a collected result lets it read.
+
+    A log read whole is read whole. For a truncated one the scope lines and
+    the tail are read; without them no module list is recorded and the
+    receipt says the log was truncated.
+    """
+
+    scope = scope_of(result)
+    if scope is None:
+        return {"module_outcomes": [], "declared_omissions": [truncated_scope_omission()]}
+    return _reactor_receipt_fields(scope)
 
 
 def acceptance_task_refusal(orchestrator: Any, code: str) -> ToolResult:
@@ -836,11 +860,10 @@ class MavenTool(BaseTool):
             # Analyze the output
             analysis = self._analyze_maven_output(full_output, result["exit_code"])
             self._prefer_current_report_counts(analysis)
-            withhold_truncated_log_counts(analysis, result, counts_key="tests_run")
-            if auto_ignore_test_failures and analysis.get("test_failure_count", 0) > 0:
-                analysis["build_success"] = False
-                analysis["error_type"] = analysis.get("error_type") or "TEST_FAILURE"
-                analysis["ignored_test_failures_detected"] = True
+            withhold_truncated_log_counts(
+                analysis, result, counts_key="tests_run", derived_keys=_DERIVED_COUNT_KEYS
+            )
+            self._decide_ignored_test_failures(analysis, auto_ignore_test_failures)
             if requested_requirement_metadata and not analysis.get("maven_version_requirement"):
                 analysis["maven_version_requirement"] = requested_requirement_metadata
 
@@ -903,17 +926,14 @@ class MavenTool(BaseTool):
                         )
                         self._prefer_current_report_counts(detached_analysis)
                         withhold_truncated_log_counts(
-                            detached_analysis, result, counts_key="tests_run"
+                            detached_analysis,
+                            result,
+                            counts_key="tests_run",
+                            derived_keys=_DERIVED_COUNT_KEYS,
                         )
-                        if (
-                            auto_ignore_test_failures
-                            and detached_analysis.get("test_failure_count", 0) > 0
-                        ):
-                            detached_analysis["build_success"] = False
-                            detached_analysis["error_type"] = (
-                                detached_analysis.get("error_type") or "TEST_FAILURE"
-                            )
-                            detached_analysis["ignored_test_failures_detected"] = True
+                        self._decide_ignored_test_failures(
+                            detached_analysis, auto_ignore_test_failures
+                        )
                         if requested_requirement_metadata and not detached_analysis.get(
                             "maven_version_requirement"
                         ):
@@ -1277,12 +1297,35 @@ class MavenTool(BaseTool):
             # coverage denominator is built from this instead of from every
             # source tree on disk, so a scoped build (`-pl`) or a reactor that
             # stopped early is measured against what it tried.
-            **_reactor_receipt_fields(result.get("full_output") or result.get("output")),
+            **_reactor_receipt_fields_for(result),
             # Plan 6 Stage B: bind this dispatch back to the contract the build
             # facade froze for it. Absent when the runner was called outside
             # the facade, and `compliance` is the argv comparison's verdict.
             **contract_receipt_fields(argv),
         )
+
+    @staticmethod
+    def _decide_ignored_test_failures(
+        analysis: Dict[str, Any], auto_ignore_test_failures: bool
+    ) -> None:
+        """With failures ignored by Maven, the tool decides from the counts.
+
+        When the counts were withheld (the log was read in part and no report
+        XML counted the tests), the decision cannot be made, so the build is
+        not called a success.
+        """
+
+        if not auto_ignore_test_failures:
+            return
+        failures = analysis.get("test_failure_count")
+        if failures is None and analysis.get("test_stats_basis") == "truncated_log_summary":
+            analysis["build_success"] = False
+            analysis["ignored_test_failures_undecided"] = True
+            return
+        if (failures or 0) > 0:
+            analysis["build_success"] = False
+            analysis["error_type"] = analysis.get("error_type") or "TEST_FAILURE"
+            analysis["ignored_test_failures_detected"] = True
 
     def _prefer_current_report_counts(self, analysis: Dict[str, Any]) -> None:
         """Present the same invocation's verified XML totals to the model.
@@ -2988,6 +3031,8 @@ class MavenTool(BaseTool):
             )
         else:
             output += "Test counts: unavailable in this result."
+        if truncated_log_note(analysis):
+            output += f"\n{truncated_log_note(analysis)}"
 
         # Show artifacts if created
         if analysis["artifacts_created"]:
@@ -3157,7 +3202,9 @@ class MavenTool(BaseTool):
                     f"Review Surefire report output at {report_path} for full failure context."
                 )
 
-        if analysis.get("test_failure_count", 0) > 0 or analysis.get("test_error_count", 0) > 0:
+        if (analysis.get("test_failure_count") or 0) > 0 or (
+            analysis.get("test_error_count") or 0
+        ) > 0:
             error_code = "TEST_FAILURE"
             error_suggestions.extend(
                 [
@@ -3371,11 +3418,15 @@ class MavenTool(BaseTool):
         if analysis.get("test_runtime_error"):
             error_message += "\nTest JVM did not complete normally"
 
-        if analysis.get("test_failure_count", 0) > 0 or analysis.get("test_error_count", 0) > 0:
+        if (analysis.get("test_failure_count") or 0) > 0 or (
+            analysis.get("test_error_count") or 0
+        ) > 0:
             error_message += (
                 f"\nTest failures: {analysis.get('test_failure_count', 0)}, "
                 f"Test errors: {analysis.get('test_error_count', 0)}"
             )
+        if truncated_log_note(analysis):
+            error_message += f"\n{truncated_log_note(analysis)}"
 
         # Extract key error lines for immediate visibility
         error_output = self._extract_key_error_lines(output)

@@ -42,7 +42,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from loguru import logger
 
 from sag.runtime.container_io import resolve_control_execute
-from sag.runtime.job_log import JobLog, read_job_log
+from sag.runtime.job_log import JobLog, read_job_log, truncated_scope_omission
 from sag.utils.container_io import (
     WRITE_COMPARE_CONFLICT,
     compare_publish_container_text_atomic,
@@ -62,7 +62,6 @@ from .evidence_records import (
 )
 from .invocation_contracts import contract_receipt_fields
 from .invocation_receipts import (
-    JOB_LOG_TRUNCATED,
     RECEIPT_DIR,
     active_receipt_run_id,
     nearest_domain_root,
@@ -1664,8 +1663,13 @@ def _settle_one(
     after = snapshot_reports(execute, [working_directory])
     job_log = _read_job_log(orchestrator, obligation.get("log_path"))
     log = job_log.text if job_log is not None else None
-    log_truncated = bool(job_log is not None and job_log.truncated)
-    module_outcomes, cached_roots = _parse_outcomes(tool, log or "", working_directory)
+    # What the module-list parsers read: the whole log, or for a truncated
+    # one its scope lines and tail (`job_log.JobLog.scope_text`). When that
+    # could not be read, no list is recorded and the receipt says why; the
+    # cached report roots are then none, which can only under-claim.
+    scope = job_log.scope_text if job_log is not None else None
+    scope_lost = bool(job_log is not None and job_log.truncated and scope is None)
+    module_outcomes, cached_roots = _parse_outcomes(tool, scope or "", working_directory)
 
     # Attribution (spec §3.2). The window is this job's own `before` against
     # its own `after`, and the one real caveat is INTERVENING work: another
@@ -1705,26 +1709,26 @@ def _settle_one(
         test_disposition=sealed_test_disposition_status(orchestrator),
     )
 
-    if tool == "maven":
+    if tool == "maven" and not scope_lost:
         from sag.tools.internal.maven_tool import _reactor_receipt_fields
 
-        # The reactor summary is at the log's end, inside the tail a truncated
-        # log keeps; its own boundary check refuses a summary cut in half.
-        reactor_fields = _reactor_receipt_fields(log)
+        # The scope check needs every project header and the summary; the
+        # scope text of a truncated log holds both.
+        reactor_fields = _reactor_receipt_fields(scope)
         module_outcomes = reactor_fields.pop("module_outcomes")
         harvested.update(reactor_fields)
-    elif log_truncated and module_outcomes:
-        # Gradle's task rows are spread over the whole log: a list read from
-        # its head and tail would name only some modules, so none is recorded
-        # and the receipt says why.
+    elif scope_lost:
+        # Task rows and project headers are spread over the whole log: a list
+        # read from its head and tail would name only some modules, so none is
+        # recorded and the receipt says why, whether or not any row was read.
         module_outcomes = []
         harvested["declared_omissions"] = [
-            *(harvested.get("declared_omissions") or ()),
-            {
-                "field": "module_outcomes",
-                "status": "unavailable",
-                "reasons": [JOB_LOG_TRUNCATED],
-            },
+            *(
+                entry
+                for entry in harvested.get("declared_omissions") or ()
+                if entry.get("field") != "module_outcomes"
+            ),
+            truncated_scope_omission(),
         ]
 
     metadata = record_invocation(

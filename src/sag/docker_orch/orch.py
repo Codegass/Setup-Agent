@@ -2453,8 +2453,12 @@ class DockerOrchestrator:
         }
         if job_log.truncated:
             # The tools parse `full_output`; a sum over it is not the build's.
+            # Their module-list parsers read `log_scope` instead (see
+            # `job_log.scope_of`); without one, no list is recorded.
             result["log_truncated"] = True
             result["log_size_bytes"] = job_log.size_bytes
+            if job_log.scope_text is not None:
+                result["log_scope"] = job_log.scope_text
         return result
 
     def _collect_detached_result(

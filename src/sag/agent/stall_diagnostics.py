@@ -75,6 +75,8 @@ UNMEASURED_DIAGNOSTIC_CODES = frozenset(
 # answer is taken as "cannot verify". Only an answer that was read and differs
 # is a mismatch.
 _IDENTITY_READ_ATTEMPTS = 3
+# Where the member listing reads the process entries.
+_PROC_ROOT = "/proc"
 _PROGRESS_PROBE_SECONDS = 20
 _STALL_SEAL_REASON = "repeated_no_progress"
 _SAMPLE_CODES = frozenset({"observed", "progress_probe_incomplete"})
@@ -576,9 +578,9 @@ def process_group_answers(execute: Callable[..., Any], job: Mapping[str, Any]) -
     if identity is None:
         return None
     _job_id, _pid, pgid = identity
-    probe = _execute(execute, f"kill -0 -- -{pgid}", timeout=15)
-    if not _succeeded(probe):
-        return False if probe.get("exit_code") == 1 else None
+    live = _process_group_live(execute, pgid)
+    if live is not True:
+        return live
     alive, _members = _group_alive(execute, pgid, after_kill=False, answered=True)
     return alive
 
@@ -853,7 +855,17 @@ def _signal_registered_group(
 
     grace = max(0, int(grace_seconds))
     interval = max(1, int(poll_seconds))
-    alive, members = _group_alive(execute, pgid, after_kill=False)
+    members: Tuple[Tuple[int, str], ...] = ()
+
+    def check(*, after_kill: bool) -> bool:
+        # A poll whose `kill -0` did not answer keeps the members last listed.
+        nonlocal members
+        alive, listed = _group_alive(execute, pgid, after_kill=after_kill)
+        if listed is not None:
+            members = listed
+        return alive
+
+    alive = check(after_kill=False)
     if not alive:
         return CleanupResult(
             job_id, pgid, "already_terminal", group_live=False, members_left=members
@@ -867,12 +879,12 @@ def _signal_registered_group(
     if not _succeeded(term):
         return CleanupResult(job_id, pgid, "term_failed", group_live=True)
     remaining = grace
-    alive, members = _group_alive(execute, pgid, after_kill=False)
+    alive = check(after_kill=False)
     while alive and remaining > 0:
         step = min(interval, remaining)
         sleep(float(step))
         remaining -= step
-        alive, members = _group_alive(execute, pgid, after_kill=False)
+        alive = check(after_kill=False)
     if not alive:
         return CleanupResult(
             job_id,
@@ -904,12 +916,12 @@ def _signal_registered_group(
     killed = _execute(execute, f"kill -KILL -- -{pgid}", timeout=15)
     kill_sent = _succeeded(killed)
     polls = 0
-    alive, members = _group_alive(execute, pgid, after_kill=kill_sent)
+    alive = check(after_kill=kill_sent)
     # A signal that was not delivered is not waited on: nothing is dying.
     while kill_sent and alive and polls < KILL_WAIT_POLLS:
         sleep(float(KILL_WAIT_POLL_SECONDS))
         polls += 1
-        alive, members = _group_alive(execute, pgid, after_kill=True)
+        alive = check(after_kill=True)
     # A group still alive after the bound keeps today's code and meaning: a
     # real survivor that can still write into the workspace.
     return CleanupResult(
@@ -1274,19 +1286,21 @@ def _probe_prefix(
 def _group_member_command(pgid: int) -> str:
     """List the group's members with their state, from the proc entries only.
 
-    One shell loop with builtins over ``/proc/<pid>/stat``: no ``ps``, no
+    One shell loop with builtins over ``<proc>/<pid>/stat``: no ``ps``, no
     process per entry. Each member prints ``MEMBER:<pid> <state> <sid>
     <threads>``; the last line, ``GROUP_SCAN:<entries read>``, says the
-    listing ran at all (a shell can always read its own entry).
+    listing ran at all (a shell can always read its own entry). The proc
+    root is ``_PROC_ROOT``, ``/proc`` everywhere but in tests.
     """
 
+    root = shlex.quote(_PROC_ROOT)
     return (
-        "scanned=0; for d in /proc/[0-9]*; do "
+        f"scanned=0; for d in {root}/[0-9]*; do "
         '{ read -r line < "$d/stat"; } 2>/dev/null || continue; '
         "scanned=$((scanned + 1)); rest=${line##*) }; set -- $rest; "
         f'[ "$3" = "{int(pgid)}" ] || continue; state=$1; sid=$4; '
         'set -- "$d"/task/[0-9]*; threads=$#; [ -e "$1" ] || threads=0; '
-        "printf 'MEMBER:%s %s %s %s\\n' \"${d#/proc/}\" \"$state\" \"$sid\" \"$threads\"; "
+        f"printf 'MEMBER:%s %s %s %s\\n' \"${{d#{root}/}}\" \"$state\" \"$sid\" \"$threads\"; "
         "done; printf 'GROUP_SCAN:%s\\n' \"$scanned\""
     )
 
@@ -1711,13 +1725,23 @@ class _ExecuteOnly:
         return self._execute(command, **kwargs)
 
 
-def _process_group_live(execute: Callable[..., Any], pgid: int) -> bool:
+def _process_group_live(execute: Callable[..., Any], pgid: int) -> Optional[bool]:
+    """``kill -0`` on the group: True yes, False no process, None no answer.
+
+    Only exit status 1 read from the command is "no such process". A command
+    that raised, timed out or never reached the container said nothing.
+    """
+
     if pgid <= 1:
         return False
     # `kill -0 -- -PGID` carries no signal. It also answers for zombies, so a
     # "yes" is only the start of the question; see `_group_alive`.
     result = _execute(execute, f"kill -0 -- -{pgid}", timeout=15)
-    return _succeeded(result)
+    if _succeeded(result):
+        return True
+    if result.get("exit_code") == 1 and not result.get("dispatch_status"):
+        return False
+    return None
 
 
 def _group_alive(
@@ -1726,17 +1750,23 @@ def _group_alive(
     *,
     after_kill: bool,
     answered: bool = False,
-) -> Tuple[bool, Tuple[Tuple[int, str], ...]]:
+) -> Tuple[bool, Optional[Tuple[Tuple[int, str], ...]]]:
     """Whether a member of the group is alive, and the members listed.
 
-    ``kill -0`` saying no process is in the group is gone. Otherwise the
-    member listing decides: the group is gone when no member is alive. A
-    listing that could not be read proves nothing, so the group counts as
-    alive. ``answered`` means the caller's own ``kill -0`` already said yes.
+    ``kill -0`` saying no process is in the group is gone. A ``kill -0`` that
+    did not answer proves nothing, so the group counts as alive for this poll
+    and no listing is returned (None: the caller keeps the last one). Otherwise
+    the member listing decides: the group is gone when no member is alive. A
+    listing that could not be read proves nothing either, so the group counts
+    as alive. ``answered`` means the caller's own ``kill -0`` already said yes.
     """
 
-    if not answered and not _process_group_live(execute, pgid):
-        return False, ()
+    if not answered:
+        live = _process_group_live(execute, pgid)
+        if live is False:
+            return False, ()
+        if live is None:
+            return True, None
     members = _group_members(execute, pgid)
     if members is None:
         return True, ()

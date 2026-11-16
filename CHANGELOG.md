@@ -8,6 +8,54 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The barrier's probes and kills, after review (2026-11-16)
+
+- **A log read in part keeps its module list, or says why not.** The head and
+  tail of a log above 16 MB lost the project headers and task rows in its
+  middle, so a multi-module Maven build's receipt recorded no modules (under a
+  reason that blamed the summary) and a Gradle receipt written in-line named
+  only the modules in the head and tail. One more bounded pass now keeps, from
+  the whole log, only the lines those lists are read from (Maven's project
+  headers, scans, results and summary headers, CI step markers, Gradle's task
+  rows), and both lists are parsed from those lines and the tail, at
+  settlement and in-line alike. When that pass fails, no list and no cached
+  report root is recorded, and the receipt states `job_log_truncated` for
+  Maven and Gradle alike, whether or not any row was read.
+- **No count from a log read in part is presented as the build's.** Maven's
+  failure and error counts are withheld with the console total they come
+  from; a build whose test failures Maven was told to ignore is then not
+  called a success, since that decision needs the counts. The result the
+  model reads says the log was read in part.
+- **A log read in part is never exported as complete.** The benchmark export
+  marks it `log_complete: false` with an adapter error naming its size, the
+  in-run test-scope proof is not given for it, a test-failure exit is not
+  established from it (that check rests on the absence of other faults), and
+  the output store records the full log's real size and marks its copy
+  truncated instead of calling the copy the full log.
+- **A `kill -0` that did not answer is not "gone".** Inside both kill waits,
+  only exit status 1 read from the command means no process is in the group;
+  a command that raised, timed out or never reached the container counts the
+  group as alive for that poll and keeps the members last listed. One lost
+  answer among the many polls no longer clears a live member.
+- **A poll that ends past the report reserve closes the barrier, not the
+  run.** The barrier's wait between polls is never negative, so a poll whose
+  work ended after the deadline goes straight to the deadline check instead
+  of raising and aborting the run.
+- **At the report reserve, log growth alone does not show a job is alive.**
+  When the deadline sample did not read the process list, the group is asked
+  (`kill -0`, then the member listing) before the job is disclosed live.
+- **The line to the model states only what the barrier observed.** For a job
+  the dispatch hold handed over as stalled, it says the hold reported no
+  observable progress and that the controller's own two samples, 30 s apart,
+  then showed no change, instead of a duration nobody measured.
+- **Still fatal, as before.** A read of the stall seal or diagnostic that
+  fails before cleanup (`durable_seal_unavailable`,
+  `durable_diagnostic_unavailable`), a TERM that was not delivered
+  (`term_failed`), evidence that does not match the seal
+  (`unsealed_or_mismatched_evidence`), and an existing record that could not
+  be read (`diagnostic_existing_unreadable`, `seal_existing_unreadable`,
+  counted toward the two tries) are left as they were.
+
 ### A probe that could not measure is a wait, and a killed job is given time to be gone (2026-11-16)
 
 - **A sample keeps what it measured.** The barrier's progress probe threw a
@@ -59,9 +107,9 @@ three cannot describe the same run differently.
 - **Settling a killed big build stays cheap.** A job log above 16 MB is read
   as its first 1 MB and last 15 MB around a line that states its size and what
   was not read, at settlement and when a finished job's result is collected
-  (iotdb's 533 MB log took four 120 s reads). A Gradle module list from such a
-  log is not recorded (the receipt states `job_log_truncated`), and a console
-  test total summed over it is not presented as the count. The compile-recency
+  (iotdb's 533 MB log took four 120 s reads). Module lists from such a log
+  are read as the review entry above says, and a console test total summed
+  over it is not presented as the count. The compile-recency
   check hands its class files to `stat` in batches, one process for most trees
   (iotdb's one process per file took 252 s).
 
