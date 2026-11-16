@@ -206,6 +206,32 @@ def test_the_pin_keeps_its_first_commit_in_every_configuration(boundaries, adopt
     assert any(OTHER in line for line in agent.logs), agent.logs
 
 
+@pytest.mark.parametrize(
+    "run_ref, refs",
+    [
+        (COMMIT, {}),
+        ("rel/commons-cli-1.9.0", {"rel/commons-cli-1.9.0": COMMIT}),
+    ],
+)
+def test_with_a_run_ref_a_later_clone_at_another_commit_is_logged_as_a_disagreement(
+    boundaries, run_ref, refs
+):
+    """Every benchmark run passes `--ref`: a later clone answer at another
+    commit still says which commit the pin keeps, as it does with no ref."""
+    container = CheckoutContainer(refs=refs)
+    container.checkout_ref = run_ref
+    agent = _agent(container)
+
+    agent._record_checkout_commit_at_start("commons-cli", run_ref)
+    agent._record_target_repo_sha(OTHER, checkout_path=ROOT)
+
+    assert agent.pins == [COMMIT]
+    assert boundaries == ["task_start"]
+    assert any(
+        f"Run pin keeps target commit {COMMIT}" in line and OTHER in line for line in agent.logs
+    ), agent.logs
+
+
 @pytest.mark.parametrize("adopted", [True, False])
 def test_a_clone_answer_for_another_directory_does_not_pin(boundaries, adopted):
     agent = _agent(SimpleNamespace(adopted=adopted))

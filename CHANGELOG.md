@@ -24,7 +24,9 @@ three cannot describe the same run differently.
   four the HEAD at start was the run's `--ref`.
 - **The pin keeps its first commit in every configuration.** A later clone
   answer at another commit no longer moves a default run's pin; the
-  disagreement is a host log warning, as in an adopted container. Only a
+  disagreement is a host log warning, as in an adopted container, with or
+  without `--ref`: a clone answer is compared with the commit already pinned
+  before it is checked against the ref. Only a
   clone answer for `/workspace/<project>` can pin: a clone into another
   directory does not. With `--ref`, a clone answer pins only the commit that
   ref names, so a first clone at the default branch cannot hold the pin

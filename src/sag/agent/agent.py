@@ -582,8 +582,8 @@ class SetupAgent:
         When the run was given a ref, a clone answer pins only a commit that
         ref names, so a clone at another commit never fixes the pin there.
         """
+        expected = f"/workspace/{getattr(self, 'project_name', '')}"
         if checkout_path is not None:
-            expected = f"/workspace/{getattr(self, 'project_name', '')}"
             reported = posixpath.normpath(str(checkout_path)) if checkout_path else ""
             if reported != expected:
                 self.agent_logger.info(
@@ -591,17 +591,12 @@ class SetupAgent:
                     f"only the checkout at {expected} is this run's"
                 )
                 return
-            run_ref = getattr(self.orchestrator, "checkout_ref", None)
-            if run_ref and not self._ref_names_commit(expected, run_ref, target_repo_sha):
-                self.agent_logger.info(
-                    f"Run pin not set from a clone answer at {target_repo_sha}: "
-                    f"that is not the commit {run_ref} names"
-                )
-                return
         if getattr(self, "_observed_target_repo_sha", None):
             # The first recorded commit stays, in every configuration: a later
             # clone answer reports wherever HEAD has since been moved, which
-            # is not the commit the run was set to work on.
+            # is not the commit the run was set to work on. This comes before
+            # the run-ref rule, so a disagreement is logged with or without a
+            # ref, and a retried write is of a commit that was already checked.
             if target_repo_sha != self._observed_target_repo_sha:
                 self.agent_logger.warning(
                     f"Run pin keeps target commit {self._observed_target_repo_sha}; "
@@ -614,6 +609,14 @@ class SetupAgent:
                     self._write_run_pin(target_repo_sha=target_repo_sha)
                 )
             return
+        if checkout_path is not None:
+            run_ref = getattr(self.orchestrator, "checkout_ref", None)
+            if run_ref and not self._ref_names_commit(expected, run_ref, target_repo_sha):
+                self.agent_logger.info(
+                    f"Run pin not set from a clone answer at {target_repo_sha}: "
+                    f"that is not the commit {run_ref} names"
+                )
+                return
         # Rewrite the pin with the observed SHA (the startup write left it
         # None); the collector's current-run validation requires the real SHA.
         self._observed_target_repo_sha = target_repo_sha
