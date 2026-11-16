@@ -8,6 +8,27 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The held JDK choice, after the review check (2026-11-16)
+
+- **No site promises a hold the pre-flight does not apply.** A CI or
+  version-file choice that the resolved declarations exclude, with another
+  declaration unresolved, is not held, but the java line, the phase intros,
+  the clone and analyze answers and the provision and env notes still said
+  "Builds run on Java N". The survey now records whether its choice is held
+  (`java_choice_held` in the survey facts, decided by the same rule the
+  pre-flight uses), and every site leaves the sentence out when it is not. A
+  pinned task's JDK is still held and still named. `SURVEY_FACTS_VERSION` is
+  17, so a v16 trunk, which has no such fact, is surveyed again once.
+- **A patch-level floor admits its major.** Past unresolved declarations the
+  choice was compared with the resolved range as `N.0.0`, so a floor such as
+  `[17.0.5,)` dropped the hold on 17 although an install takes 17's newest
+  patch. The check now uses the same rule that filters the choice.
+- **The CI reader reads two more shapes of JAVA_HOME.** A variable that only
+  ends in JAVA_HOME (`TOOLCHAIN_JAVA_HOME=...`) written to `$GITHUB_ENV` no
+  longer clears the launcher. A build command that sets JAVA_HOME behind a
+  wrapper (`sudo`, `time`, `nice`, `nohup`, `xvfb-run`, `env`, with their
+  options) is again read as setting it, so the step attributes no JDK.
+
 ### The held JDK choice, after review (2026-11-16)
 
 - **What ended the hold belongs to the container.** `continue` and `run` each

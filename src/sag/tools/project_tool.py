@@ -7,7 +7,7 @@ from typing import Any, Dict, Mapping, Optional
 
 from loguru import logger
 
-from sag.agent.survey_brief import has_java_choice, hold_sentence, render_java_choice
+from sag.agent.survey_brief import hold_sentence, holds_java_choice, render_java_choice
 
 from .base import BaseTool, ToolResult
 from .internal.java_hold import (
@@ -333,7 +333,7 @@ class ProjectTool(BaseTool):
             return None, ""
         if task_majors:
             held, which = task_majors[0], "the JDK the pinned task's steps run on"
-        elif has_java_choice(facts):
+        elif holds_java_choice(facts):
             held, which = str(facts["java_version"]), "the JDK SAG chose"
         else:
             return None, ""

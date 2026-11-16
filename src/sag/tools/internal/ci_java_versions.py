@@ -648,20 +648,24 @@ def _job_steps(
 # A build step that points JAVA_HOME somewhere itself: which JDK it runs on
 # cannot be read from the YAML. Only an assignment counts: one at the start of
 # a command (after `;`, `&&`, `|`, `(`, `then`, `do`, `else` or `env`, and
-# after other assignments), or a name `export` sets. `echo JAVA_HOME=...` and
+# after other assignments or a command wrapper such as `sudo -E` or
+# `xvfb-run -a`), or a name `export` sets. `echo JAVA_HOME=...` and
 # `grep JAVA_HOME= ...` only print or search it, and `TOOLCHAIN_JAVA_HOME=` is
 # another variable.
 _ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_]*=\S*\s+"
+# A wrapper word and its options; an option may take one value (`sudo -u runner`).
+_WRAPPER = r"(?:sudo|time|nice|nohup|xvfb-run|env)(?:\s+-[^\s=]*(?:\s+[^\s=-][^\s=]*)?)*\s+"
 _SETS_JAVA_HOME_RE = re.compile(
     r"(?:^|[;&|(]|\b(?:then|do|else|env)\b)\s*"
-    rf"(?:{_ASSIGNMENT})*JAVA_HOME="
+    rf"(?:{_WRAPPER}|{_ASSIGNMENT})*JAVA_HOME="
     r"|\bexport\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:=\S*)?\s+)*JAVA_HOME(?![A-Za-z0-9_])",
     re.MULTILINE,
 )
 # A step that hands JAVA_HOME to every later step: `echo "JAVA_HOME=..." >>
-# $GITHUB_ENV` (any quoting of the file name).
+# $GITHUB_ENV` (any quoting of the file name). `TOOLCHAIN_JAVA_HOME=` is
+# another variable.
 _JAVA_HOME_TO_GITHUB_ENV_RE = re.compile(
-    r"JAVA_HOME=[^\n]*>>\s*[\"']?\$\{?GITHUB_ENV\b", re.MULTILINE
+    r"(?<![A-Za-z0-9_])JAVA_HOME=[^\n]*>>\s*[\"']?\$\{?GITHUB_ENV\b", re.MULTILINE
 )
 
 

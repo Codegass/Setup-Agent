@@ -125,6 +125,12 @@ def has_java_choice(facts: Mapping[str, Any]) -> bool:
     return _has(facts.get("java_version")) and _has(facts.get("java_version_basis"))
 
 
+def holds_java_choice(facts: Mapping[str, Any]) -> bool:
+    """Whether builds are held on the facts' JDK choice: a choice the survey
+    did not record as one the pre-flight leaves unheld (``java_choice_held``)."""
+    return has_java_choice(facts) and facts.get("java_choice_held") is not False
+
+
 def render_java_choice(
     facts: Mapping[str, Any],
     *,
@@ -160,8 +166,12 @@ _NO_RANGE_WORDS = frozenset(
 def hold_sentence(
     facts: Mapping[str, Any], *, released: Any = False, task_major: Any = None
 ) -> str:
-    """The java line's closing sentence: what builds run on ("" without a choice)."""
+    """The java line's closing sentence: what builds run on ("" without a
+    choice, and "" for a choice the pre-flight does not hold unless a pinned
+    task's JDK is named)."""
     if not has_java_choice(facts):
+        return ""
+    if not task_major and not holds_java_choice(facts):
         return ""
     declared = facts.get("java_declared")
     # The line already names the range; the release sentence refers to it.

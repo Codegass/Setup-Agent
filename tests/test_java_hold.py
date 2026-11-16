@@ -652,3 +652,58 @@ def test_no_text_still_describes_the_kept_in_range_jdk_or_the_removed_clone_line
 
     assert "Java Version Required" not in ProjectSetupTool.get_usage_example(None)
     assert "the pre-flight keeps an in-range JDK" not in inspect.getsource(gradle_tool)
+
+
+def test_a_patch_level_floor_past_unresolved_declarations_still_holds_a_major_it_admits():
+    # The enforcer says 17.0.5 or newer and one profile is unresolved; the CI
+    # launches on 17. An install takes 17's newest patch, which the range
+    # admits, so 17 is held exactly as the choice itself was filtered.
+    orch = FakeJdkContainer(installed=("21",), linked_major="21")
+    requirements = _requirements(
+        runtime=[{"constraint": "[17.0.5,)", "source": "pom.xml:requireJavaVersion"}],
+        compiler_release=None,
+        compiler_source=None,
+        unresolved=["profile_activation:jdk11"],
+        ci_java_majors=["17"],
+    )
+    outcome = JdkPreflight(orch).run(None, requirements=requirements, manifest=MANIFEST)
+    assert outcome.held_major == "17"
+    assert orch.resolved_major() == "17"
+    assert "preserving the active JVM" not in outcome.narration
+
+
+@pytest.mark.parametrize(
+    "runtime, ci_majors, held",
+    [
+        ("[17,)", ["11"], False),
+        ("[17.0.5,)", ["17"], True),
+        ("[17,21.0.3)", ["21"], False),
+        ("[17,)", ["21"], True),
+    ],
+)
+def test_the_hold_and_the_survey_fact_agree_on_whether_a_choice_is_held(runtime, ci_majors, held):
+    from sag.tools.internal.java_hold import choice_applies, held_java, survey_choice
+    from sag.tools.internal.project_analyzer import compact_survey_facts
+
+    requirements = _requirements(
+        runtime=[{"constraint": runtime, "source": "pom.xml:requireJavaVersion"}],
+        compiler_release=None,
+        compiler_source=None,
+        unresolved=["profile_activation:jdk11"],
+        ci_java_majors=ci_majors,
+    )
+    orch = FakeJdkContainer()
+    assert choice_applies(requirements) is held
+    state = {"builds_without_success": [], "failed_installs": []}
+    assert (held_java(orch, requirements, state=state) is not None) is held
+    major, basis = survey_choice(requirements)
+    facts = compact_survey_facts(
+        {
+            "java_version": major,
+            "java_version_basis": basis,
+            "java_declared": "17 or newer",
+            "java_unresolved": ["profile_activation:jdk11"],
+            "java_requirements": requirements,
+        }
+    )
+    assert facts["java_choice_held"] is held

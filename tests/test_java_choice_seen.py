@@ -559,3 +559,65 @@ def test_the_description_says_builds_run_on_the_chosen_jdk():
     assert "Maven builds run on the JDK the java version line names until a build on it has failed" in (
         description
     )
+
+
+# --- a choice the pre-flight does not hold ------------------------------------------
+#
+# Past unresolved declarations, a CI choice the resolved range excludes is not
+# held (the pre-flight preserves the active JDK), and the survey records that.
+# No site may then say builds run on it.
+
+UNHELD_FACTS = {
+    **CHOICE_FACTS,
+    "java_version": "11",
+    "ci_java_versions": ["11"],
+    "java_unresolved": ["profile_activation:jdk11"],
+    "java_choice_held": False,
+}
+
+
+def test_a_choice_the_pre_flight_does_not_hold_is_not_promised_on_the_java_line():
+    line = render_java_choice(UNHELD_FACTS)
+    assert line.startswith("java version to use: 11")
+    assert "Builds run on" not in line
+    assert "did not succeed" not in render_java_choice(UNHELD_FACTS, released="build")
+
+
+def test_a_choice_the_pre_flight_does_not_hold_is_not_promised_in_the_brief():
+    lines = render_survey_brief({"survey_facts": UNHELD_FACTS})
+    java = next(line for line in lines if "java version to use" in line)
+    assert "Builds run on" not in java
+
+
+def test_a_pinned_tasks_jdk_is_still_held_when_the_survey_choice_is_not():
+    assert render_java_choice(UNHELD_FACTS, task_major="17").endswith(
+        "Builds run on Java 17, the JDK the pinned task's steps run on, until a build on it "
+        "has failed."
+    )
+
+
+def test_a_clone_answer_does_not_promise_a_choice_the_pre_flight_does_not_hold():
+    tool = ProjectTool(setup_tool=_Setup(FRESH()), analyzer_tool=_Analyzer(facts=UNHELD_FACTS))
+    answer = tool.execute(action="clone", repo_url="https://github.com/o/proj.git")
+    assert answer.succeeded
+    lines = _java_lines(answer.output)
+    assert lines and "Builds run on" not in lines[0]
+
+
+def test_provisioning_does_not_promise_a_choice_the_pre_flight_does_not_hold():
+    tool = ProjectTool(
+        system_tool=_System(FakeJdkContainer()), analyzer_tool=_Analyzer(facts=UNHELD_FACTS)
+    )
+    answer = tool.execute(action="provision", java_version="17")
+    assert answer.succeeded
+    assert "Builds run on" not in answer.output
+
+
+def test_activating_a_jdk_does_not_promise_a_choice_the_pre_flight_does_not_hold():
+    orch = FakeJdkContainer(installed=("11", "17"), linked_major="17")
+    tool = ProjectTool(env_tool=_Env(), analyzer_tool=_Analyzer(facts=UNHELD_FACTS, orch=orch))
+    answer = tool.execute(
+        action="env", tool="java", executable="/usr/lib/jvm/java-17-openjdk-arm64/bin/java"
+    )
+    assert answer.succeeded
+    assert "Builds run on" not in answer.output

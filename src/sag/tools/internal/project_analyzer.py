@@ -91,7 +91,10 @@ PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
 # pre-flight now holds the choice made from them. A v15 manifest counted the
 # toolchain JDKs, so holding its choice could install a JDK the CI never
 # builds on: it is re-surveyed once.
-SURVEY_FACTS_VERSION = 16
+# v17: the survey facts say whether the pre-flight holds the JDK choice
+# (java_choice_held). A v16 trunk has no such fact, so its sites would say
+# builds run on a choice the pre-flight leaves unheld: it is re-surveyed once.
+SURVEY_FACTS_VERSION = 17
 
 
 def _project_recommendation_coordinates(rec):
@@ -196,6 +199,15 @@ def compact_survey_facts(analysis: Dict[str, Any]) -> Dict[str, Any]:
         values = _survey_fact_list(analysis.get(key), first=8, limit=160)
         if values:
             facts[key] = values
+    if _survey_fact_value(analysis.get("java_version_basis")) and isinstance(
+        analysis.get("java_requirements"), Mapping
+    ):
+        # Whether the build pre-flight holds the choice: past unresolved
+        # declarations a choice the resolved ones exclude is not held, and no
+        # site may then say builds run on it.
+        from sag.tools.internal.java_hold import choice_applies
+
+        facts["java_choice_held"] = choice_applies(analysis["java_requirements"])
     for key in ("test_framework", "static_test_count", "method_count", "test_count_method"):
         facts[key] = analysis.get(key)
     if facts["test_framework"] is not None:

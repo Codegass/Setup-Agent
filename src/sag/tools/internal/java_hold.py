@@ -265,27 +265,44 @@ def held_java(
         if released(state, task_major):
             return None
         return HeldJava(str(task_major), TASK_BASIS, choice_reason(TASK_BASIS))
-    if not isinstance(requirements, Mapping):
+    if not choice_applies(requirements):
         return None
     major, basis = survey_choice(requirements)
-    if not choice_is_held(major, basis, requirements.get("unresolved")):
-        return None
-    if requirements.get("unresolved") and not _inside_resolved_range(requirements, major):
-        return None
     if released(state, major):
         return None
     return HeldJava(str(major), str(basis), choice_reason(str(basis), manifest))
 
 
+def choice_applies(requirements: Optional[Mapping[str, Any]]) -> bool:
+    """Whether the pre-flight holds the survey's choice made from these
+    requirements, before anything has ended the hold.
+
+    A choice exists, unresolved declarations (if any) do not bear on it, and
+    past unresolved declarations the ones SAG did resolve admit it. The survey
+    records this answer (`java_choice_held`), so every site that says builds
+    run on the choice says it only when the pre-flight holds it.
+    """
+    if not isinstance(requirements, Mapping):
+        return False
+    major, basis = survey_choice(requirements)
+    if not choice_is_held(major, basis, requirements.get("unresolved")):
+        return False
+    return not requirements.get("unresolved") or _inside_resolved_range(requirements, major)
+
+
 def _inside_resolved_range(requirements: Mapping[str, Any], major: Any) -> bool:
-    """Whether the declarations SAG did resolve allow ``major`` (True when
-    they bound nothing)."""
-    from .java_versions import java_requirements_range
+    """Whether the declarations SAG did resolve admit ``major`` (True when
+    they bound nothing), by the rule that filters the choice itself: an
+    install takes the major's newest patch, so a patch-level floor inside the
+    major (17.0.5 or newer) admits it."""
+    from .java_versions import _range_admits_major, java_requirements_range
 
     bound = java_requirements_range(dict(requirements))
     if bound is None:
         return True
-    return bound.contains((int(str(major)), 0, 0, 0))
+    if bound.empty:
+        return False
+    return _range_admits_major(bound, int(str(major)))
 
 
 def kept_clause(declared: Optional[str] = None) -> str:
@@ -390,6 +407,7 @@ def majors_differ(requested: Any, held: Any) -> bool:
 __all__: Sequence[str] = (
     "JAVA_HOLD_PATH",
     "HeldJava",
+    "choice_applies",
     "choice_is_held",
     "choice_reason",
     "declared_range_text",

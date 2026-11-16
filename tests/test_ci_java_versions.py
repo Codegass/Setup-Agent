@@ -817,3 +817,46 @@ def test_a_java_home_set_for_the_whole_job_leaves_the_launcher_unknown(level):
     assert result.majors == ()
     assert result.other_majors == (17,)
     assert any("JAVA_HOME" in reason for reason in result.skipped)
+
+
+def test_a_variable_that_only_ends_in_java_home_written_to_github_env_keeps_the_launcher():
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        "      - run: echo \"TOOLCHAIN_JAVA_HOME=$JAVA_HOME\" >> $GITHUB_ENV\n"
+        "      - run: mvn -B verify\n"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == (17,)
+    assert not any("GITHUB_ENV" in reason for reason in result.skipped)
+
+
+@pytest.mark.parametrize(
+    "build_step",
+    [
+        "      - run: sudo JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: sudo -E JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: sudo -u runner JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: time JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: xvfb-run -a env JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+        "      - run: cd core && nice JAVA_HOME=/opt/jdk-11 mvn -B verify\n",
+    ],
+)
+def test_a_build_step_setting_java_home_behind_a_wrapper_attributes_nothing(build_step):
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        f"{build_step}"
+    )
+    result = read_ci_java_versions(_workflow(text))
+    assert result.majors == ()
+    assert any("JAVA_HOME" in reason for reason in result.skipped)
+
+
+def test_a_wrapper_that_only_prints_java_home_still_counts():
+    text = (
+        "jobs:\n  build:\n    steps:\n"
+        "      - uses: actions/setup-java@v4\n        with:\n          java-version: 17\n"
+        "      - run: |\n          sudo echo JAVA_HOME=$JAVA_HOME\n          mvn -B verify\n"
+    )
+    assert read_ci_java_versions(_workflow(text)).majors == (17,)
