@@ -579,6 +579,12 @@ def _sealed_domain_states(state: RunEvidenceState) -> dict[str, dict[str, str]] 
     return sealed or None
 
 
+# A root Maven receipt that proves every reactor module succeeded outranks the
+# filesystem scans: the terminal reactor receipt, and a run whose own goal list
+# cleaned after building (the scans then find nothing it did not remove).
+_RECEIPT_BUILD_AUTHORITIES = frozenset({"terminal_reactor_receipt", "self_cleaned_build_receipt"})
+
+
 def _physical_build_status(validator, project_name) -> dict[str, Any] | None:
     """One authoritative physical scan at evidence-close; never raises."""
     if validator is None:
@@ -757,7 +763,7 @@ def _fold_build_evidence(
         )
         terminal_reactor_authority = bool(
             isinstance(evidence, dict)
-            and evidence.get("authority") == "terminal_reactor_receipt"
+            and evidence.get("authority") in _RECEIPT_BUILD_AUTHORITIES
             and reactor_modules_total is not None
             and reactor_modules_total > 0
             and reactor_modules_succeeded == reactor_modules_total

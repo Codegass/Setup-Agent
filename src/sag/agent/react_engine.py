@@ -144,7 +144,10 @@ from .repair_contexts import (
     RepairContext,
     RepairFingerprintSet,
     ToolSemanticAffordance,
+    REPAIR_CONTEXT_READ,
     build_repair_context,
+    read_live_repair_context,
+    repair_context_identity,
     repair_context_reference_set,
     repair_context_sha256,
     write_repair_context,
@@ -5783,6 +5786,7 @@ class ReActEngine:
         if state.context is None:
             return
         self._pending_repair_context = state.context
+        self._opened_repair_contexts()[state.context.trigger_assessment_id] = state.context
         self._add_system_guidance(
             self._repair_context_guidance(state.context),
             priority=9,
@@ -7082,10 +7086,8 @@ class ReActEngine:
         # context it already has: rebuilding it would read the domain from the
         # last command's working directory, and a context whose bytes moved
         # under an unchanged name is a publication conflict that aborts the run.
-        opened = getattr(self, "_repair_contexts_by_trigger", None)
-        if opened is None:
-            opened = self._repair_contexts_by_trigger = {}
-        earlier = opened.get(assessment.assessment_id)
+        opened = self._opened_repair_contexts()
+        earlier = self._earlier_repair_context(assessment.assessment_id, opened)
         if earlier is not None:
             write_code = ""
             for _ in range(2):
@@ -7136,6 +7138,47 @@ class ReActEngine:
                 opened[assessment.assessment_id] = context
                 return context, "persisted"
         return None, write_code or "repair_context_persist_failed"
+
+    def _opened_repair_contexts(self) -> Dict[str, RepairContext]:
+        opened = getattr(self, "_repair_contexts_by_trigger", None)
+        if opened is None:
+            opened = self._repair_contexts_by_trigger = {}
+        return opened
+
+    def _earlier_repair_context(
+        self,
+        trigger_assessment_id: str,
+        opened: Dict[str, RepairContext],
+    ) -> RepairContext | None:
+        """The context this trigger already published, from memory or from the record.
+
+        A restarted engine has no memory of what it opened, so it looks at the
+        context it recovered from the control stream and then at the published
+        ledger. A context that cannot be found is built anew, as before.
+        """
+        earlier = opened.get(trigger_assessment_id)
+        if earlier is not None:
+            return earlier
+        pending = getattr(self, "_pending_repair_context", None)
+        if (
+            isinstance(pending, RepairContext)
+            and pending.trigger_assessment_id == trigger_assessment_id
+        ):
+            opened[trigger_assessment_id] = pending
+            return pending
+        try:
+            read = read_live_repair_context(
+                getattr(self, "orchestrator", None),
+                repair_context_identity(trigger_assessment_id),
+            )
+        except Exception:
+            return None
+        if read.code != REPAIR_CONTEXT_READ or read.context is None:
+            return None
+        if read.context.trigger_assessment_id != trigger_assessment_id:
+            return None
+        opened[trigger_assessment_id] = read.context
+        return read.context
 
     @staticmethod
     def _repair_context_guidance(context: RepairContext) -> str:

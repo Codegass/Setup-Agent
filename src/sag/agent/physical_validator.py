@@ -102,28 +102,39 @@ MAVEN_BUILD_ACTIONS = frozenset(
 )
 # Goals that delete a Maven build's output directory.
 _MAVEN_CLEAN_GOALS = frozenset({"clean", "post-clean", "clean:clean"})
-# Default-lifecycle phases from `compile` on: each one compiles first.
-_MAVEN_COMPILING_PHASES = frozenset(
-    {
-        "compile",
-        "process-classes",
-        "generate-test-sources",
-        "process-test-sources",
-        "generate-test-resources",
-        "process-test-resources",
-        "test-compile",
-        "process-test-classes",
-        "test",
-        "prepare-package",
-        "package",
-        "pre-integration-test",
-        "integration-test",
-        "post-integration-test",
-        "verify",
-        "install",
-        "deploy",
-    }
-)
+# Maven's fail-never: the run exits 0 even when a module failed.
+_MAVEN_FAIL_NEVER_FLAGS = frozenset({"-fn", "--fail-never"})
+# Plugin prefixes whose goals compile or run tests.
+_MAVEN_COMPILING_PLUGIN_PREFIXES = frozenset({"compiler", "surefire", "failsafe"})
+
+
+def _maven_goals_clean_after_building(goals: Sequence[str]) -> bool:
+    """A build phase, then a ``clean``, then nothing that compiles or tests.
+
+    After the last clean only plugin goals named by prefix (``javadoc:javadoc``)
+    are allowed, and not the compiler's or a test runner's. A phase, or a goal
+    named by its full coordinates, could compile again, so it is refused.
+    """
+    names = [str(goal).strip().lower() for goal in goals]
+    cleans = [index for index, name in enumerate(names) if name in _MAVEN_CLEAN_GOALS]
+    if not cleans:
+        return False
+    last_clean = cleans[-1]
+    if not any(name in MAVEN_BUILD_ACTIONS for name in names[:last_clean]):
+        return False
+    for name in names[last_clean + 1 :]:
+        prefix, colon, goal = name.partition(":")
+        if (
+            not colon
+            or not prefix
+            or not goal
+            or ":" in goal
+            or prefix in _MAVEN_COMPILING_PLUGIN_PREFIXES
+        ):
+            return False
+    return True
+
+
 # Gradle tasks that build the project, named by their last path segment.
 _GRADLE_BUILD_TASKS = frozenset({"build", "assemble", "check", "test", "classes"})
 
@@ -2528,50 +2539,93 @@ class PhysicalValidator:
         for. A goal list that cannot be read, a scope
         set by properties, or a default goal a profile might replace is
         ``None`` too, so nothing is explained away on a guess.
-        """
-        from sag.agent.invocation_receipts import _succeeded
-        from sag.metrics.build_scope import maven_default_goal, parse_ci_command
-        from sag.runtime.container_io import resolve_control_execute
 
+        The run must also have built the whole root project: a command that
+        picks modules (``-pl``), another POM (``-f``) or a profile (``-P``),
+        or that keeps going past a failure (``-fn``), is ``None``. So is a root
+        whose ``pom.xml`` or ``.mvn`` files differ from the commit the receipt
+        ran on, or that has a ``.mvn/maven.config`` adding options, because
+        then the POM read now is not known to be the one the run used.
+        """
+        from sag.metrics.build_scope import maven_default_goal, parse_ci_command
+        from sag.runtime.container_io import ContainerFileReadError, read_container_text
+
+        argv = str(receipt.get("argv") or "")
         try:
-            command = parse_ci_command(str(receipt.get("argv") or ""))
+            command = parse_ci_command(argv)
+            tokens = shlex.split(argv)
         except Exception:
             return None
-        if command.tool != "maven" or command.unsupported_scope_reason:
+        if (
+            command.tool != "maven"
+            or command.unsupported_scope_reason
+            or command.projects
+            or command.build_file
+            or command.profiles
+            or any(token in _MAVEN_FAIL_NEVER_FLAGS for token in tokens)
+        ):
             return None
         goals = tuple(command.goals)
+        if goals and not _maven_goals_clean_after_building(goals):
+            return None
+        if not self._maven_root_inputs_unchanged(project_dir):
+            return None
         if not goals:
-            execute = resolve_control_execute(self.docker_orchestrator)
-            if not callable(execute):
-                return None
-            pom_path = posixpath.join(project_dir, "pom.xml")
             try:
-                read = execute(f"cat -- {shlex.quote(pom_path)}") or {}
-            except Exception:
+                pom_text = read_container_text(
+                    self.docker_orchestrator, posixpath.join(project_dir, "pom.xml")
+                )
+            except ContainerFileReadError:
                 return None
-            pom_text = str(read.get("output") or "")
-            if not _succeeded(read) or not pom_text.strip():
+            if not pom_text or not pom_text.strip():
                 return None
             if pom_text.count("<defaultGoal>") != 1:
                 # None, or one a profile could replace: not a known goal list.
                 return None
             goals = tuple((maven_default_goal(pom_text) or "").split())
-        names = [goal.strip().lower() for goal in goals]
-        cleans = [index for index, name in enumerate(names) if name in _MAVEN_CLEAN_GOALS]
-        if not cleans:
-            return None
-        last_clean = cleans[-1]
-        if not any(name in MAVEN_BUILD_ACTIONS for name in names[:last_clean]):
-            return None
-        # What follows the last clean must not compile or run tests again:
-        # commons-dbutils' `... clean javadoc:javadoc` ends with a report goal.
-        if any(
-            name in _MAVEN_COMPILING_PHASES
-            or name.startswith(("compiler:", "surefire:", "failsafe:"))
-            for name in names[last_clean + 1 :]
-        ):
-            return None
+            if not _maven_goals_clean_after_building(goals):
+                return None
         return goals
+
+    def _maven_root_inputs_unchanged(self, project_dir: str) -> bool:
+        """The root's Maven inputs are the commit's, and add no options.
+
+        Receipts are scoped to the commit (HEAD), so a ``pom.xml`` or ``.mvn``
+        file that differs from it could differ from what the run read. A
+        ``.mvn/maven.config`` with any content adds command-line options this
+        reader does not interpret. Any doubt is ``False``.
+        """
+        from sag.agent.invocation_receipts import _succeeded
+        from sag.runtime.container_io import (
+            ContainerFileReadError,
+            read_container_text,
+            resolve_control_execute,
+        )
+        from sag.runtime.project_user import harness_git_prefix
+
+        execute = resolve_control_execute(self.docker_orchestrator)
+        if not callable(execute):
+            return False
+        try:
+            unchanged = (
+                execute(
+                    f"{harness_git_prefix(self.docker_orchestrator)}git -C "
+                    f"{shlex.quote(project_dir)} diff --quiet HEAD -- "
+                    "pom.xml .mvn/maven.config .mvn/extensions.xml"
+                )
+                or {}
+            )
+        except Exception:
+            return False
+        if not _succeeded(unchanged) or unchanged.get("dispatch_status"):
+            return False
+        try:
+            config = read_container_text(
+                self.docker_orchestrator, posixpath.join(project_dir, ".mvn", "maven.config")
+            )
+        except ContainerFileReadError:
+            return False
+        return config is None or not config.strip()
 
     def _self_cleaned_root_maven_build(self, project_dir: str) -> Optional[Dict[str, Any]]:
         """The newest root Maven run, when it succeeded and then cleaned up.
@@ -2661,10 +2715,11 @@ class PhysicalValidator:
             actual = self._test_argv_scope(receipt["tool"], receipt.get("argv", ""))
             # An empty argv is a real task: a bare `mvn` runs the project's
             # default goal, and the contract admits "" only for a command with
-            # no arguments. It binds like any other argv; only an argv that
-            # could not be read, or one with nothing left once the reporting
-            # flag is set aside, still binds nothing.
-            if expected is None or (not expected and expected_argv != "") or actual != expected:
+            # no arguments. It binds like any other argv, and so does one that
+            # carries only the reporting flag (`mvn -Dmaven.test.failure.ignore=true`
+            # is the same default goal). Only an argv that could not be read
+            # binds nothing.
+            if expected is None or actual != expected:
                 return None
         elif (
             contract.get("execution_binding") == "python_facade_v1"
@@ -4497,6 +4552,11 @@ class PhysicalValidator:
             evidence["authority"] = "self_cleaned_build_receipt"
             evidence["self_cleaned_receipt_id"] = self_cleaned["receipt_id"]
             evidence["self_cleaned_goals"] = self_cleaned["goals"]
+            # The receipt's reactor is the module count the finalizer seals,
+            # as for a terminal reactor receipt: the scans found nothing
+            # because the run cleaned, not because no module was built.
+            evidence["reactor_modules_succeeded"] = self_cleaned["modules_succeeded"]
+            evidence["reactor_modules_total"] = self_cleaned["modules_total"]
             success, complete = True, True
             reason = (
                 f"Root Maven receipt {self_cleaned['receipt_id']} finished with exit 0 and "

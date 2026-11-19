@@ -8,6 +8,42 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The test gate and its own test evidence, after review (2026-11-19)
+
+- **The default goal is read from the whole POM.** The build check read the
+  root POM through the presentation output, which replaces the middle of an
+  XML file over 150 lines and 10,000 characters. commons-dbutils' POM is 405
+  lines, so its `<defaultGoal>` was cut away and the build stayed red. The POM
+  is now read in full.
+- **A self-cleaned build must have built the whole root project.** A command
+  that picks modules (`-pl`, `--projects`), another POM (`-f`), a profile
+  (`-P`), or that keeps going past a failure (`-fn`), no longer stands for a
+  root build when it ends in `clean`. Neither does a root whose `pom.xml` or
+  `.mvn` files differ from the commit, or whose `.mvn/maven.config` adds
+  options. After the last `clean`, only plugin goals named by prefix are
+  allowed, and not the compiler's or a test runner's: a phase such as `site`
+  or a goal named by its full coordinates keeps the build red.
+- **A trailing `clean` typed on the command line is still red.** Such a
+  command is frozen as its phase (`verify`, `install`), whose contract expects
+  new reports or artifacts; the run's own clean leaves none, and the assessor
+  says so. Only a bare `mvn` whose default goal cleans takes the new path.
+- **The sealed build agrees with the receipt.** The finalizer treats the
+  self-cleaned receipt as it treats a terminal reactor receipt: the module
+  count it seals is the receipt's (1 of 1), not the empty scan's (0 of 1), and
+  `build_modules_incomplete` is no longer raised beside a green build.
+- **A bare `mvn` with only the failure-ignore flag binds too.** An argv that
+  is nothing but `-Dmaven.test.failure.ignore=true` is the same default goal
+  as a bare `mvn`, and was still left unresolved.
+- **A restarted run reopens the same repair context.** The context opened for
+  a refusal was remembered only in memory. A restarted engine now reuses the
+  context it recovered from the control stream, or the one already published
+  for that refusal, instead of rebuilding it from the current directory.
+- **Not changed.** A run whose own clean removed its test reports still needs
+  a later run that leaves them: the log's test totals are not in the receipt.
+  A red test in the forced run closes the test phase as observed, with the
+  failure kept in the counts, as for a model-issued run: the test phase
+  grades execution, not pass rate.
+
 ### The test gate accepts the test evidence SAG itself produced (2026-11-19)
 
 - **A bare `mvn` that ran the tests counts as a test run.** A bare `mvn` runs
