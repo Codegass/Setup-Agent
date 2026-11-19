@@ -488,6 +488,13 @@ def test_a_red_test_in_the_forced_run_stays_in_the_counts_and_never_reads_as_pas
     test_red_tests_never_reject_a_test_phase_close), so the close is accepted
     as observed, exactly as for a model-issued run, and the red test is
     carried into the sealed counts and conflicts.
+
+    The gate's input here is ``_GateValidator``: its counts are the receipt's
+    own totals, derived by this test, not by the production report parser.
+    That ``validate_test_status`` takes a receipt's red test from its report
+    files is pinned by tests/test_jvm_teststats_identity.py::
+    test_red_in_one_module_does_not_erase_pass_in_the_other and
+    tests/test_physical_validator.py (``parse_test_reports``).
     """
     validator = validator_with(
         monkeypatch, default_goal_build(), forced_test_run(statuses=("passed", "failed"))
@@ -504,6 +511,7 @@ def test_a_red_test_in_the_forced_run_stays_in_the_counts_and_never_reads_as_pas
     assert gate.validated_facts["test.stats"]["execution_state"] == "completed"
     assert gate.validated_facts["test.stats"]["unique"]["failed"] == 1
     sealed, conflicts = _sealed_test_stats(gate)
+    assert sealed.judgment == "success"
     assert sealed.unique.failed == 1
     assert sealed.unique.passed == 1
     assert "test_failures_detected" in conflicts
@@ -765,7 +773,7 @@ def test_the_default_goal_is_read_from_the_whole_pom_not_the_presentation_output
 class _CleanedTree:
     """commons-dbutils after its bare `mvn`: the POM and the sources, no classes."""
 
-    def __init__(self, pom, *, pom_unchanged=True, maven_config=None):
+    def __init__(self, pom, *, pom_unchanged=True, maven_config=None, maven_config_read=True):
         from test_physical_validator import FakeBuildOrchestrator
 
         class Tree(FakeBuildOrchestrator):
@@ -773,6 +781,9 @@ class _CleanedTree:
                 if path == f"{ROOT}/pom.xml":
                     return {"success": True, "exit_code": 0, "content": pom}
                 if path == f"{ROOT}/.mvn/maven.config":
+                    if not maven_config_read:
+                        # The read itself did not succeed: absence is not shown.
+                        return {"success": False, "exit_code": 1, "output": "read failed"}
                     if maven_config is None:
                         return None
                     return {"success": True, "exit_code": 0, "content": maven_config}
@@ -1016,6 +1027,25 @@ def test_a_pom_edited_since_the_commit_leaves_the_goals_unknown(monkeypatch):
 
 def test_a_maven_config_with_options_leaves_the_goals_unknown(monkeypatch):
     validator = _zero_class_build(monkeypatch, maven_config="-pl core\n")
+    _refused(validator.validate_build_status("proj"))
+
+
+def test_a_maven_config_that_could_not_be_read_leaves_the_goals_unknown(monkeypatch):
+    """`git diff` does not see an untracked `.mvn/maven.config`, so only a read
+    that shows the file absent may stand for "no options added"."""
+    validator = _zero_class_build(monkeypatch, maven_config_read=False)
+    _refused(validator.validate_build_status("proj"))
+
+
+@pytest.mark.parametrize(
+    "argv_args", ["-v", "-version", "--version", "-h", "-help", "--help", "-B --version"]
+)
+def test_a_maven_call_that_only_prints_information_stays_red(monkeypatch, argv_args):
+    """`mvn -v` and `mvn --help` exit 0 and build nothing, so the root POM's
+    default goal is not the goal list that run used."""
+    validator = _zero_class_build(monkeypatch, argv_args=argv_args)
+    receipt = validator._current_scoped_receipts(ROOT)[0]
+    assert validator._maven_goals_ending_in_clean(receipt, ROOT) is None
     _refused(validator.validate_build_status("proj"))
 
 

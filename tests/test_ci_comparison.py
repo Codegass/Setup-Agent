@@ -653,3 +653,61 @@ def test_complete_green_counts_over_cap_stay_separate_from_complete_identity_cla
     del run.fs.files[REPORT]
     changed = compare(run, target=count_target)
     assert changed.attainment is None or changed.attainment.alpha is None
+
+
+@pytest.mark.parametrize("args", ["", "-Dmaven.test.failure.ignore=true"])
+def test_a_bare_mvn_fixed_task_is_matched_to_its_own_receipt(monkeypatch, args):
+    """A host-pinned `mvn` runs the project's default goal.
+
+    Its contract freezes `expected_argv: ""` (or only the reporting flag), and
+    the binding check reads that as a real argv, so the comparison selects the
+    receipt for the fixed build step. Before, the empty argv read as "no
+    binding" and the step stayed missing. The receipt and its contract are
+    built directly, as the build tool freezes them: this file's Runner fake
+    never leaves a bare-`mvn` receipt.
+    """
+    import sag.agent.invocation_contracts as invocation_contracts
+    from test_forced_test_receipt import assessments_for, default_goal_build
+
+    run = setup_run()
+    receipt, contract = default_goal_build(9, argv_args=args)
+    published = run.validator._current_scoped_receipts(ROOT)
+    assessed = run.validator._read_live_evidence_assessments()
+    read_frozen = invocation_contracts.read_frozen_contract
+    monkeypatch.setattr(
+        run.validator, "_current_scoped_receipts", lambda _root: [*published, receipt]
+    )
+    monkeypatch.setattr(
+        run.validator,
+        "_read_live_evidence_assessments",
+        lambda: [*assessed, *assessments_for((receipt, contract))],
+    )
+    monkeypatch.setattr(
+        invocation_contracts,
+        "read_frozen_contract",
+        lambda execute, contract_id: (
+            contract if contract_id == contract["contract_id"] else read_frozen(execute, contract_id)
+        ),
+    )
+    assert run.validator._test_execution_contract(receipt) is not None
+
+    fixed = PinnedCITarget(
+        record=run.target.record,
+        raw_sha256=run.target.raw_sha256,
+        execution_command="mvn" + (f" {args}" if args else ""),
+    )
+    result = compare(run, target=fixed)
+
+    assert result.status == "evaluated", result
+    assert result.receipt_ids == (receipt["receipt_id"],)
+    assert result.certificate.build_steps.satisfied_ids == ("build:1",)
+    # The fixed command supplies obligations, never counts: the test step
+    # still needs report files the comparison can verify.
+    assert result.certificate.test_steps.satisfied_ids == ()
+    assert "CURRENT_TEST_REPORTS_UNAVAILABLE" in result.reasons
+
+    # A different call is not the fixed task, bound or not.
+    other = PinnedCITarget(
+        record=run.target.record, raw_sha256=run.target.raw_sha256, execution_command="mvn -q"
+    )
+    assert receipt["receipt_id"] not in (compare(run, target=other).receipt_ids or ())

@@ -8,6 +8,25 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The test gate and its own test evidence, what the second check left open (2026-11-19)
+
+- **A Maven call that only prints information is not a build.** `mvn -v`,
+  `mvn --version`, `mvn -h` and `mvn --help` exit 0 and build nothing, but the
+  build check credited them with the root POM's default goal, so a project
+  whose default goal cleans passed with no class files. A call carrying one of
+  these flags now keeps the build red, as it did before the self-cleaned path.
+- **A `.mvn/maven.config` that could not be read is not "no options".** The
+  check took a failed read for a missing file, and `git diff` does not see an
+  untracked file. It now reads the file in the way that tells the two apart,
+  and a failed read keeps the build red.
+- **The comparison with CI is pinned for a bare `mvn`.** A host-pinned `mvn`
+  (or `mvn -Dmaven.test.failure.ignore=true`) build step is matched to its own
+  receipt, and its test step still needs report files the comparison can
+  verify. A test now states this.
+- **The red forced test run is stated end to end.** Its test also checks the
+  sealed test judgment, and says which tests pin the report parser that the
+  test's own gate input stands in for.
+
 ### The test gate and its own test evidence, after review (2026-11-19)
 
 - **The default goal is read from the whole POM.** The build check read the

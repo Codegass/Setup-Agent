@@ -104,6 +104,9 @@ MAVEN_BUILD_ACTIONS = frozenset(
 _MAVEN_CLEAN_GOALS = frozenset({"clean", "post-clean", "clean:clean"})
 # Maven's fail-never: the run exits 0 even when a module failed.
 _MAVEN_FAIL_NEVER_FLAGS = frozenset({"-fn", "--fail-never"})
+# Flags that make Maven print its version or its help and stop without
+# building (the same set the bash tool treats as informational).
+_MAVEN_INFORMATIONAL_FLAGS = frozenset({"-v", "-version", "--version", "-h", "-help", "--help"})
 # Plugin prefixes whose goals compile or run tests.
 _MAVEN_COMPILING_PLUGIN_PREFIXES = frozenset({"compiler", "surefire", "failsafe"})
 
@@ -2542,7 +2545,9 @@ class PhysicalValidator:
 
         The run must also have built the whole root project: a command that
         picks modules (``-pl``), another POM (``-f``) or a profile (``-P``),
-        or that keeps going past a failure (``-fn``), is ``None``. So is a root
+        or that keeps going past a failure (``-fn``), is ``None``, and so is
+        one that only prints Maven's version or help (``-v``, ``--help``),
+        which builds nothing. So is a root
         whose ``pom.xml`` or ``.mvn`` files differ from the commit the receipt
         ran on, or that has a ``.mvn/maven.config`` adding options, because
         then the POM read now is not known to be the one the run used.
@@ -2563,6 +2568,7 @@ class PhysicalValidator:
             or command.build_file
             or command.profiles
             or any(token in _MAVEN_FAIL_NEVER_FLAGS for token in tokens)
+            or any(token in _MAVEN_INFORMATIONAL_FLAGS for token in tokens)
         ):
             return None
         goals = tuple(command.goals)
@@ -2619,9 +2625,14 @@ class PhysicalValidator:
             return False
         if not _succeeded(unchanged) or unchanged.get("dispatch_status"):
             return False
+        # `git diff` does not see an untracked file, so only a read that shows
+        # the file absent counts as "no options": the exact path raises when
+        # the read itself did not succeed.
         try:
             config = read_container_text(
-                self.docker_orchestrator, posixpath.join(project_dir, ".mvn", "maven.config")
+                self.docker_orchestrator,
+                posixpath.join(project_dir, ".mvn", "maven.config"),
+                exact_bytes=True,
             )
         except ContainerFileReadError:
             return False
