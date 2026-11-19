@@ -51,6 +51,8 @@ exception the runner has to survive.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import posixpath
 import re
@@ -73,13 +75,19 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 from sag.agent.control_events import canonical_sha256
-from sag.agent.evidence_publications import publish_evidence_bytes
+from sag.agent.evidence_publications import (
+    publish_evidence_bytes,
+    publish_evidence_bytes_many,
+)
 from sag.agent.evidence_records import (
     EvidencePublicationBinding,
     PublishedNamedJsonRecordStreamRead,
     read_live_published_json_records,
 )
-from sag.utils.container_io import compare_publish_container_text_atomic
+from sag.utils.container_io import (
+    MAX_CONTAINER_COMMAND_CHARS,
+    compare_publish_container_text_atomic,
+)
 
 CLAIM_SCHEMA_VERSION = 1
 CLAIM_DIR = "/workspace/.setup_agent/claims"
@@ -1429,13 +1437,228 @@ def find_claim_conflicts(claims: Iterable[Any]) -> list[dict[str, Any]]:
 
 
 def write_claims(execute: Callable[..., Any], claims: Iterable[Any]) -> bool:
-    """Persist every claim atomically; True when all of them are on disk.
+    """Persist and publish every claim; True when all of them are on disk.
 
-    The comprehension is materialized before `all` so one refused claim does
-    not short-circuit the rest: a partial survey must still leave every claim
-    it CAN persist on disk, and the caller learns that something was refused.
+    Every claim is still decided on its own, in order, exactly as
+    `write_claim` decides it, and none short-circuits the rest: a partial
+    survey must still leave every claim it CAN persist on disk, and the caller
+    learns that something was refused. What changes is the number of writes.
+    The claims are staged in as few container commands as the command-size
+    bound allows (one per batch, not eleven per claim), and the publication
+    events of a run of claims are appended to the host ledger together. The
+    files, the events, their order and their digests are the ones the
+    claim-at-a-time path leaves. A claim the batch cannot settle (too large
+    for a batch, an answer the batch did not give, anything but a clean
+    absent-or-identical file) takes the claim-at-a-time path, after every
+    earlier claim's publication, so the order never changes.
     """
-    return all([write_claim(execute, claim) for claim in claims])
+    ordered = list(claims)
+    staged = _stage_claim_batches(execute, ordered)
+    results: list[bool] = []
+    publish: list[tuple[str, str]] = []
+
+    def flush() -> None:
+        if not publish:
+            return
+        attempts = publish_evidence_bytes_many(
+            execute,
+            record_kind="policy_claim",
+            records=[(identifier, body.encode("utf-8")) for identifier, body in publish],
+        )
+        for (identifier, _), publication in zip(publish, attempts):
+            if publication.published:
+                results.append(True)
+            else:
+                logger.warning(
+                    f"claim {identifier} persisted but host publication failed: "
+                    f"{publication.status}"
+                )
+                results.append(False)
+        publish.clear()
+
+    for claim, decided in zip(ordered, staged):
+        if decided is None:
+            flush()
+            results.append(write_claim(execute, claim))
+            continue
+        identifier, body, outcome = decided
+        if outcome == "refused":
+            logger.warning(
+                f"claim {identifier} already records a different body; claims are "
+                "written once per source and this write was refused"
+            )
+            results.append(False)
+            continue
+        publish.append((identifier, body))
+    flush()
+    return all(results)
+
+
+_CLAIM_BATCH_MARKER = "SAG_CLAIM_BATCH_V1"
+_CLAIM_BATCH_END = "SAG_CLAIM_BATCH_END_V1"
+_SAFE_CLAIM_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,199}")
+
+#: Runs in the container, once per batch. For each claim, in order: a file
+#: already there is compared, as the transport presents it (UTF-8 with
+#: replacement, outer whitespace removed), with the body and left untouched;
+#: an absent one is written the way `write_claim` writes it (a validated
+#: candidate, then the same lock file and an atomic replace that still
+#: requires absence). Any other state is reported as unsettled and nothing of
+#: it is left behind.
+_CLAIM_BATCH_PROGRAM = r"""import base64, os, sys, uuid
+from fcntl import LOCK_EX, flock
+from hashlib import sha256
+from json import loads
+directory = sys.argv[1]
+items = loads(sys.argv[2])
+lines = []
+def report(index, outcome):
+    lines.append("SAG_CLAIM_BATCH_V1\t%d\t%s" % (index, outcome))
+try:
+    os.makedirs(directory, exist_ok=True)
+except OSError:
+    items = []
+for index, (identifier, encoded, digest, size) in enumerate(items):
+    target = os.path.join(directory, identifier + ".json")
+    data = base64.b64decode(encoded)
+    try:
+        with open(target, "rb") as handle:
+            existing = handle.read()
+    except FileNotFoundError:
+        existing = None
+    except OSError:
+        report(index, "unsettled")
+        continue
+    if existing is not None:
+        text = existing.decode("utf-8", "replace").strip()
+        if not text:
+            report(index, "unsettled")
+        elif text == data.decode("utf-8"):
+            report(index, "identical")
+        else:
+            report(index, "different")
+        continue
+    candidate = "%s.candidate.%s.tmp" % (target, uuid.uuid4().hex)
+    try:
+        if len(data) != size or sha256(data).hexdigest() != digest:
+            raise ValueError("candidate bytes")
+        loads(data.decode("utf-8"))
+        with open(candidate, "wb") as handle:
+            handle.write(data)
+        with open(target + ".update.lock", "a+b") as lock:
+            flock(lock, LOCK_EX)
+            if os.path.lexists(target):
+                raise FileExistsError(target)
+            os.replace(candidate, target)
+        report(index, "written")
+    except Exception:
+        try:
+            os.remove(candidate)
+        except OSError:
+            pass
+        report(index, "unsettled")
+lines.append("SAG_CLAIM_BATCH_END_V1")
+print("\n".join(lines))
+"""
+
+
+def _claim_batch_command(items: list[list[Any]]) -> str:
+    spec = json.dumps(items, separators=(",", ":"))
+    return (
+        f"python3 -c {shlex.quote(_CLAIM_BATCH_PROGRAM)} "
+        f"{shlex.quote(CLAIM_DIR)} {shlex.quote(spec)}"
+    )
+
+
+def _stage_claim_batches(
+    execute: Callable[..., Any], claims: list[Any]
+) -> list[tuple[str, str, str] | None]:
+    """Per claim, ``(identifier, body, "publish" | "refused")`` or ``None``.
+
+    ``None`` leaves the claim to `write_claim`. "publish" means the file holds
+    exactly this body (written now, or already identical, as `write_claim`
+    would publish it); "refused" means it holds a different one.
+    """
+    decided: list[tuple[str, str, str] | None] = [None] * len(claims)
+    batches: list[list[tuple[int, str, str, dict[str, Any]]]] = [[]]
+    base = len(_claim_batch_command([]))
+    size = base
+    for index, claim in enumerate(claims):
+        try:
+            payload = claim.payload()
+            identifier = payload["claim_id"]
+            body = json.dumps(payload, sort_keys=True)
+            raw = body.encode("utf-8")
+        except Exception:
+            continue
+        if not isinstance(identifier, str) or not _SAFE_CLAIM_ID.fullmatch(identifier):
+            continue
+        item = [
+            identifier,
+            base64.b64encode(raw).decode("ascii"),
+            hashlib.sha256(raw).hexdigest(),
+            len(raw),
+        ]
+        item_chars = len(json.dumps(item, separators=(",", ":"))) + 1
+        if base + item_chars > MAX_CONTAINER_COMMAND_CHARS:
+            continue
+        if size + item_chars > MAX_CONTAINER_COMMAND_CHARS:
+            batches.append([])
+            size = base
+        batches[-1].append((index, identifier, body, payload))
+        size += item_chars
+    for batch in batches:
+        if not batch:
+            continue
+        items = [
+            [
+                identifier,
+                base64.b64encode(body.encode("utf-8")).decode("ascii"),
+                hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                len(body.encode("utf-8")),
+            ]
+            for _, identifier, body, _ in batch
+        ]
+        outcomes = _run_claim_batch(execute, _claim_batch_command(items), len(items))
+        for (index, identifier, body, payload), outcome in zip(batch, outcomes):
+            if outcome == "written":
+                decided[index] = (identifier, body, "publish")
+            elif outcome == "identical":
+                # `write_claim` compares the parsed file with the payload too;
+                # an identical text parses to the body, so compare that.
+                same = json.loads(body) == payload
+                decided[index] = (identifier, body, "publish" if same else "refused")
+            elif outcome == "different":
+                decided[index] = (identifier, body, "refused")
+    return decided
+
+
+def _run_claim_batch(execute: Callable[..., Any], command: str, count: int) -> list[str | None]:
+    """The batch's answer for each claim; ``None`` where it gave none."""
+    outcomes: list[str | None] = [None] * count
+    try:
+        try:
+            result = execute(command, truncate_output=False)
+        except TypeError as exc:
+            if "truncate_output" not in str(exc):
+                raise
+            result = execute(command)
+    except Exception as exc:
+        logger.debug(f"claim batch not staged: {exc}")
+        return outcomes
+    if not isinstance(result, Mapping) or not _succeeded(result) or result.get("dispatch_status"):
+        return outcomes
+    lines = str(result.get("output") or "").splitlines()
+    if not lines or lines[-1] != _CLAIM_BATCH_END:
+        return outcomes
+    for line in lines[:-1]:
+        fields = line.split("\t")
+        if len(fields) != 3 or fields[0] != _CLAIM_BATCH_MARKER or not fields[1].isdigit():
+            continue
+        index = int(fields[1])
+        if 0 <= index < count and fields[2] in {"written", "identical", "different"}:
+            outcomes[index] = fields[2]
+    return outcomes
 
 
 def write_claim(execute: Callable[..., Any], claim: Any) -> bool:

@@ -16,7 +16,7 @@ import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, cast
+from typing import Any, Callable, Literal, Mapping, Sequence, cast
 
 from pydantic import (
     BaseModel,
@@ -1764,6 +1764,30 @@ class ControlEventSink:
                         )
                         return
 
+    def _event(
+        self,
+        sequence: int,
+        kind: ControlEventKind,
+        payload: Mapping[str, Any] | BaseModel,
+        source: SourceExcerpt | Mapping[str, Any] | None,
+    ) -> ControlEvent:
+        resolved_source = (
+            source
+            if source is None or isinstance(source, SourceExcerpt)
+            else SourceExcerpt.model_validate(source)
+        )
+        return ControlEvent(
+            sequence=sequence,
+            kind=kind,
+            payload=(
+                payload.model_dump(mode="json") if isinstance(payload, BaseModel) else dict(payload)
+            ),
+            source=resolved_source,
+            timestamp=self._clock(),
+            event_id=self._id_factory(sequence),
+            run_id=self.run_id,
+        )
+
     def emit(
         self,
         kind: ControlEventKind,
@@ -1771,47 +1795,57 @@ class ControlEventSink:
         *,
         source: SourceExcerpt | Mapping[str, Any] | None = None,
     ) -> ControlEvent:
+        return self.emit_many(kind, (payload,), source=source)[0]
+
+    def emit_many(
+        self,
+        kind: ControlEventKind,
+        payloads: Sequence[Mapping[str, Any] | BaseModel],
+        *,
+        source: SourceExcerpt | Mapping[str, Any] | None = None,
+    ) -> list[ControlEvent]:
+        """Append several events of one kind with one host write.
+
+        The lines, their order and their sequence numbers are exactly those
+        that one ``emit`` per payload would write; only the number of writes
+        differs: one append and one fsync on the host, one mirror call with
+        every line.
+        """
         with self._lock:
-            sequence = self._sequence + 1
-            resolved_source = (
-                source
-                if source is None or isinstance(source, SourceExcerpt)
-                else SourceExcerpt.model_validate(source)
-            )
-            event = ControlEvent(
-                sequence=sequence,
-                kind=kind,
-                payload=(
-                    payload.model_dump(mode="json")
-                    if isinstance(payload, BaseModel)
-                    else dict(payload)
-                ),
-                source=resolved_source,
-                timestamp=self._clock(),
-                event_id=self._id_factory(sequence),
-                run_id=self.run_id,
-            )
-            line = canonical_json(event) + "\n"
+            events = [
+                self._event(self._sequence + offset, kind, payload, source)
+                for offset, payload in enumerate(payloads, start=1)
+            ]
+            if not events:
+                return []
+            lines = [canonical_json(event) + "\n" for event in events]
             with self.path.open("a", encoding="utf-8") as handle:
-                handle.write(line)
+                handle.write("".join(lines))
                 handle.flush()
                 os.fsync(handle.fileno())
-            self._sequence = sequence
+            self._sequence = events[-1].sequence
             if self._mirror is not None:
                 try:
-                    self._mirror(line)
+                    self._mirror("".join(lines))
                 except Exception as exc:  # host truth remains append-only if mirroring is down
                     logging.getLogger(__name__).warning(
-                        "control-event mirror failed at sequence %s: %s", sequence, exc
+                        "control-event mirror failed at sequence %s: %s",
+                        (
+                            events[0].sequence
+                            if len(events) == 1
+                            else f"{events[0].sequence}-{events[-1].sequence}"
+                        ),
+                        exc,
                     )
-            for observer in tuple(self._observers):
-                try:
-                    observer(line)
-                except Exception as exc:  # a renderer may fail; the ledger may not
-                    logging.getLogger(__name__).warning(
-                        "control-event observer failed at sequence %s: %s", sequence, exc
-                    )
-            return event
+            for sequence, line in zip((event.sequence for event in events), lines):
+                for observer in tuple(self._observers):
+                    try:
+                        observer(line)
+                    except Exception as exc:  # a renderer may fail; the ledger may not
+                        logging.getLogger(__name__).warning(
+                            "control-event observer failed at sequence %s: %s", sequence, exc
+                        )
+            return events
 
     @staticmethod
     def write_run_pin(

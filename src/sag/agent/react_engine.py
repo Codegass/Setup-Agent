@@ -44,6 +44,7 @@ from .attempt_policy import (
     resolve_current_build_receipt_scope,
     resolve_survey_test_candidates,
     run_test_receipts,
+    test_closure_question_asked,
     test_execution_binding,
     test_execution_matches_candidate,
 )
@@ -70,6 +71,7 @@ from .evidence_assessments import (
     write_assessment,
 )
 from .evidence_state import EvidenceRole, RunEvidenceState, StateScope
+from .forced_build_graph import BuildGraphProofs
 from .history_state import history_entry_kind_for_tool
 from .invocation_contracts import (
     CONTRACT_AUTHORITY_MISSING,
@@ -550,6 +552,13 @@ class ReActEngine:
     ):
         self.context_manager = context_manager
         self.tools = {tool.name: tool for tool in tools}
+        # The last full module-graph proof of each test coordinate, for this
+        # engine's run only. The phase tool asks the same question at a close
+        # and reads the same records.
+        self._build_graph_proofs = BuildGraphProofs()
+        phase_tool = self.tools.get("phase")
+        if phase_tool is not None and hasattr(phase_tool, "build_graph_proofs"):
+            phase_tool.build_graph_proofs = self._build_graph_proofs
         self.config = get_config()
         self.control_event_sink = control_event_sink
         self.orchestrator = orchestrator or getattr(context_manager, "orchestrator", None)
@@ -2825,10 +2834,24 @@ class ReActEngine:
 
         def survey() -> TestCandidateResolution:
             if not resolved:
-                resolved.append(resolve_survey_test_candidates(getattr(self, "orchestrator", None)))
+                resolved.append(self._resolve_test_candidates())
             return resolved[0]
 
         return survey
+
+    def _resolve_test_candidates(self, *, fresh: bool = False) -> TestCandidateResolution:
+        """The survey's test coordinates, with this run's module-graph proofs.
+
+        A question asked to decide or render reuses the last full proof while
+        the files it rests on are unchanged; ``fresh`` (the forced action about
+        to execute) always walks in full. An engine without a record set asks
+        exactly as before.
+        """
+        orchestrator = getattr(self, "orchestrator", None)
+        proofs = getattr(self, "_build_graph_proofs", None)
+        if proofs is None:
+            return resolve_survey_test_candidates(orchestrator)
+        return resolve_survey_test_candidates(orchestrator, proofs=proofs, fresh=fresh)
 
     def _missing_required_test_attempt(
         self,
@@ -2836,6 +2859,14 @@ class ReActEngine:
     ) -> TestAttemptRequirement | None:
         machine = getattr(self, "phase_machine", None)
         if machine is None or machine.is_complete:
+            return None
+        # Outside the test phase of a build that opened a test entry the
+        # question does not exist, and its answer was computed only to be
+        # discarded (one module-graph walk per turn, in every phase).
+        if not test_closure_question_asked(
+            getattr(self, "run_evidence_state", None),
+            phase=machine.current_phase,
+        ):
             return None
         resolution = (survey or self._test_candidate_survey())()
         self._last_test_candidate_resolution = resolution
@@ -3072,8 +3103,26 @@ class ReActEngine:
         turn_started = self._turn_stamp()
         branch_task_id = getattr(getattr(self, "context_manager", None), "current_task_id", None)
         resolution = getattr(self, "_last_test_candidate_resolution", None)
-        if not isinstance(resolution, TestCandidateResolution):
-            resolution = resolve_survey_test_candidates(getattr(self, "orchestrator", None))
+        if (
+            getattr(self, "_build_graph_proofs", None) is not None
+            and requirement.required_action.get("tool") == "build"
+        ):
+            # The close that decided to force may have answered from a reused
+            # proof. The action about to run is decided by a fresh, full one.
+            resolution = self._resolve_test_candidates(fresh=True)
+            self._last_test_candidate_resolution = resolution
+            if resolution.status != "available" or not any(
+                (candidate.root, candidate.system) == (requirement.root, requirement.system)
+                for candidate in resolution.candidates
+            ):
+                getattr(self, "agent_logger", logger).warning(
+                    "The forced test action was not run: its candidate "
+                    f"{requirement.root} ({requirement.system}) no longer passes "
+                    f"the module-graph proof ({resolution.status})"
+                )
+                return False
+        elif not isinstance(resolution, TestCandidateResolution):
+            resolution = self._resolve_test_candidates()
 
         action = requirement.required_action
         tool, exact_params = self._canonicalize_tool_action(
@@ -3157,7 +3206,7 @@ class ReActEngine:
             if tool == "build":
                 self._mark_forced_test_refusals(execution, requirement)
             if tool == "project":
-                refreshed = resolve_survey_test_candidates(getattr(self, "orchestrator", None))
+                refreshed = self._resolve_test_candidates()
                 self._last_test_candidate_resolution = refreshed
                 if refreshed.status != "available":
                     conflict = (
@@ -4502,13 +4551,17 @@ class ReActEngine:
         _, reserved, remaining = self._phase_budget_numbers(phase)
 
         # One close, one survey read — the requirement, the unresolved-coordinate
-        # cap and the refusals below all answer the same question.
+        # cap and the refusals below all answer the same question. The read is
+        # lazy: with budget to spare (every turn but the last few) nothing
+        # below uses the answer, so nothing asks.
         survey = self._test_candidate_survey()
-        required_attempt = self._missing_required_test_attempt(survey)
+        required_attempt = (
+            self._missing_required_test_attempt(survey) if remaining <= reserved + 2 else None
+        )
         # Install the deterministic dispatch/poll while two turns remain
         # outside downstream floors: one to dispatch and one to poll.  Waiting
         # until remaining == reserved would consume the report guarantee.
-        if required_attempt is not None and remaining <= reserved + 2:
+        if required_attempt is not None:
             self._force_required_test_attempt(
                 required_attempt,
                 trigger="phase_floor",
@@ -4880,7 +4933,17 @@ class ReActEngine:
         self._executor_base_system_prompt = base_system_prompt
         self._executor_task_prompt = initial_prompt or ""
 
+        # The cap counts from the start of the run command, handed over by the
+        # agent, so the survey before this loop is inside it; an engine given
+        # no start (or one in the future) counts from here.
         run_started_at = time.time()
+        command_started_at = getattr(self, "_command_started_at", None)
+        if (
+            isinstance(command_started_at, (int, float))
+            and not isinstance(command_started_at, bool)
+            and command_started_at <= run_started_at
+        ):
+            run_started_at = float(command_started_at)
         self._logical_tool_calls = 0
         wall_clock_cap = getattr(self.config, "max_wall_clock_seconds", 7200)
         # The evidence-close wait (§3.2, _await_open_obligations) needs the

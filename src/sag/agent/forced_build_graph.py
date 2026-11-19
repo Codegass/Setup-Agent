@@ -8,18 +8,33 @@ controller executes its one mandatory test attempt.
 The proof covers the statically declared build graph and backend marker
 selection.  It is not a sandbox and does not claim that arbitrary build-script
 code is safe to execute.
+
+A walk costs one container command per probe and per file read: hundreds on a
+large reactor.  ``BuildGraphProofs`` keeps the last full proof of each question
+for the run and lets a later question reuse it when one container command shows
+that everything the walk read or probed is still as it was.  The controller's
+forced action never reuses: it asks for a fresh walk.
 """
 
 from __future__ import annotations
 
+import base64
+import contextvars
+import hashlib
+import json
 import posixpath
 import re
 import shlex
 import xml.etree.ElementTree as ET
+import zlib
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
-from sag.runtime.container_io import ContainerFileReadError, read_container_text
+from sag.runtime.container_io import (
+    ContainerFileReadError,
+    read_container_text,
+    resolve_control_execute,
+)
 from sag.tools.build.backends import BUILD_MARKERS
 
 GraphBoundaryStatus = Literal["verified", "unavailable"]
@@ -43,6 +58,24 @@ class _GraphUnavailable(Exception):
     def __init__(self, reason_code: str):
         super().__init__(reason_code)
         self.reason_code = reason_code
+
+
+#: What the walk in progress has read and probed, as (kind, path, answer).
+#: Set only while ``BuildGraphProofs`` makes a full proof; every other caller
+#: of the probe helpers records nothing.
+_OBSERVATIONS: contextvars.ContextVar[list[tuple[str, str, str]] | None] = (
+    contextvars.ContextVar("forced_build_graph_observations", default=None)
+)
+
+
+def _observe(kind: str, path: str, answer: str) -> None:
+    observations = _OBSERVATIONS.get()
+    if observations is not None:
+        observations.append((kind, path, answer))
+
+
+def _text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _normalized_absolute(value: Any) -> str | None:
@@ -79,6 +112,7 @@ def _realpath(orchestrator: Any, path: str) -> str:
     resolved = _normalized_absolute(lines[0])
     if resolved is None:
         raise _GraphUnavailable("graph_path_unresolved")
+    _observe("realpath", path, resolved)
     return resolved
 
 
@@ -89,6 +123,8 @@ def _read_required(orchestrator: Any, path: str) -> str:
         raise _GraphUnavailable("graph_file_unreadable") from exc
     if content is None:
         raise _GraphUnavailable("graph_file_unreadable")
+    if _OBSERVATIONS.get() is not None:
+        _observe("read", path, _text_digest(content))
     return content
 
 
@@ -103,8 +139,10 @@ def _file_state(orchestrator: Any, path: str) -> Literal["file", "absent"]:
         raise _GraphUnavailable("graph_probe_io_failed")
     output = str(result.get("output") or "").strip()
     if output == marker:
+        _observe("file", path, "file")
         return "file"
     if output == absent:
+        _observe("file", path, "absent")
         return "absent"
     raise _GraphUnavailable("graph_probe_io_failed")
 
@@ -120,8 +158,10 @@ def _directory_state(orchestrator: Any, path: str) -> Literal["directory", "abse
         raise _GraphUnavailable("graph_probe_io_failed")
     output = str(result.get("output") or "").strip()
     if output == marker:
+        _observe("directory", path, "directory")
         return "directory"
     if output == absent:
+        _observe("directory", path, "absent")
         return "absent"
     raise _GraphUnavailable("graph_probe_io_failed")
 
@@ -751,7 +791,194 @@ def verify_forced_candidate_build_graph(
     )
 
 
+# ---------------------------------------------------------------------------
+# One proof per checkout state
+# ---------------------------------------------------------------------------
+
+_REUSE_UNCHANGED = "__SAG_GRAPH_UNCHANGED__"
+_REUSE_CHANGED = "__SAG_GRAPH_CHANGED__"
+#: The same bound the container writers keep a single command under.
+_MAX_REUSE_CHECK_COMMAND_CHARS = 60200
+
+#: Runs in the container. It answers every recorded probe again, the way the
+#: walk's own commands answered it, and prints the unchanged marker only when
+#: every answer is the one recorded. A realpath is asked of the same
+#: ``realpath -e`` the walk ran; a file's text is read as the walk's ``cat``
+#: transport presents it (UTF-8 with replacement, outer whitespace removed),
+#: because that text is what the walk parsed.
+_REUSE_CHECK_PROGRAM = r"""import base64, json, os, posixpath, subprocess, sys, zlib
+from hashlib import sha256
+spec = json.loads(zlib.decompress(base64.b64decode(sys.argv[1])).decode("utf-8"))
+if spec.get("version") != 1:
+    raise SystemExit(2)
+def normalized(raw):
+    raw = raw.strip()
+    if not raw or not raw.startswith("/") or "\x00" in raw or "\n" in raw or "\r" in raw:
+        return None
+    return posixpath.normpath(raw)
+def resolved(path):
+    try:
+        done = subprocess.run(["realpath", "-e", "--", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        return None
+    if done.returncode != 0 or done.stderr.strip():
+        return None
+    lines = done.stdout.decode("utf-8", "replace").strip().splitlines()
+    return normalized(lines[0]) if len(lines) == 1 else None
+def digest(path):
+    try:
+        with open(path, "rb") as handle:
+            text = handle.read().decode("utf-8", "replace").strip()
+    except OSError:
+        return None
+    return sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+def answer(kind, path):
+    if kind == "realpath":
+        return resolved(path)
+    if kind == "file":
+        return "file" if os.path.isfile(path) else "absent"
+    if kind == "directory":
+        return "directory" if os.path.isdir(path) else "absent"
+    if kind == "read":
+        return digest(path)
+    return None
+unchanged = all(answer(kind, path) == recorded for kind, path, recorded in spec["observations"])
+print("__SAG_GRAPH_UNCHANGED__" if unchanged else "__SAG_GRAPH_CHANGED__")
+"""
+
+
+def _reuse_check_command(observations: tuple[tuple[str, str, str], ...]) -> str | None:
+    spec = json.dumps(
+        {"version": 1, "observations": [list(item) for item in observations]},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    encoded = base64.b64encode(zlib.compress(spec.encode("utf-8"), 9)).decode("ascii")
+    command = f"python3 -c {shlex.quote(_REUSE_CHECK_PROGRAM)} {encoded}"
+    return command if len(command) <= _MAX_REUSE_CHECK_COMMAND_CHARS else None
+
+
+def _record_still_holds(
+    orchestrator: Any,
+    observations: tuple[tuple[str, str, str], ...],
+) -> bool:
+    """ONE container command: is every recorded answer still the answer?
+
+    Anything but a clean "unchanged" (a changed answer, a command that did not
+    run or did not succeed, output that is not the marker) is a no.
+    """
+    command = _reuse_check_command(observations)
+    execute = resolve_control_execute(orchestrator)
+    if command is None or execute is None:
+        return False
+    try:
+        try:
+            result = execute(command, truncate_output=False)
+        except TypeError as exc:
+            if "truncate_output" not in str(exc):
+                raise
+            result = execute(command)
+    except Exception:
+        return False
+    return (
+        isinstance(result, Mapping)
+        and result.get("success") is True
+        and result.get("exit_code", 0) == 0
+        and not result.get("dispatch_status")
+        and str(result.get("output") or "").strip() == _REUSE_UNCHANGED
+    )
+
+
+def _consistent(
+    observations: list[tuple[str, str, str]],
+) -> tuple[tuple[str, str, str], ...] | None:
+    """Each probe once; ``None`` when one walk got two answers for one probe."""
+    answers: dict[tuple[str, str], str] = {}
+    ordered: list[tuple[str, str, str]] = []
+    for kind, path, answer in observations:
+        prior = answers.get((kind, path))
+        if prior is not None:
+            if prior != answer:
+                return None
+            continue
+        answers[(kind, path)] = answer
+        ordered.append((kind, path, answer))
+    return tuple(ordered)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProofRecord:
+    orchestrator: Any
+    boundary: ForcedBuildGraphBoundary
+    observations: tuple[tuple[str, str, str], ...]
+
+
+class BuildGraphProofs:
+    """The last full proof of each question, held in memory for one run.
+
+    Nothing here is written to the container or to the evidence ledger, so a
+    new process starts empty and proves again. A record is kept only for a
+    verified Maven or Gradle proof; an unavailable one is never reused.
+    """
+
+    def __init__(self) -> None:
+        self._records: dict[tuple[Any, ...], _ProofRecord] = {}
+        self.walks = 0
+        self.reuse_checks = 0
+        self.reuses = 0
+
+    def prove(
+        self,
+        orchestrator: Any,
+        *,
+        project_root: str,
+        candidate_root: str,
+        system: str,
+        fresh: bool = False,
+        max_depth: int = _MAX_GRAPH_DEPTH,
+        max_nodes: int = _MAX_GRAPH_NODES,
+    ) -> ForcedBuildGraphBoundary:
+        """The proof for this question: reused when unchanged, else walked.
+
+        ``fresh`` is for the controller's forced action: it always walks in
+        full, and its proof becomes the record later questions may reuse.
+        """
+        key = (
+            _normalized_absolute(project_root),
+            _normalized_absolute(candidate_root),
+            system,
+            max_depth,
+            max_nodes,
+        )
+        record = self._records.pop(key, None)
+        if not fresh and record is not None and record.orchestrator is orchestrator:
+            self.reuse_checks += 1
+            if _record_still_holds(orchestrator, record.observations):
+                self.reuses += 1
+                self._records[key] = record
+                return record.boundary
+        observations: list[tuple[str, str, str]] = []
+        token = _OBSERVATIONS.set(observations)
+        try:
+            boundary = verify_forced_candidate_build_graph(
+                orchestrator,
+                project_root=project_root,
+                candidate_root=candidate_root,
+                system=system,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+            )
+        finally:
+            _OBSERVATIONS.reset(token)
+        self.walks += 1
+        recorded = _consistent(observations)
+        if boundary.verified and system in {"maven", "gradle"} and recorded:
+            self._records[key] = _ProofRecord(orchestrator, boundary, recorded)
+        return boundary
+
+
 __all__ = [
+    "BuildGraphProofs",
     "ForcedBuildGraphBoundary",
     "GraphBoundaryStatus",
     "probe_forced_build_backend",

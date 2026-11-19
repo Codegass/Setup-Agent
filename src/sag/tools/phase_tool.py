@@ -51,6 +51,10 @@ from .base import BaseTool, ToolResult
 
 
 class PhaseTool(BaseTool):
+    #: The engine's module-graph proof records for this run, installed by the
+    #: engine that owns this tool. ``None`` asks the survey in full each time.
+    build_graph_proofs = None
+
     def __init__(
         self,
         machine,
@@ -588,7 +592,12 @@ class PhaseTool(BaseTool):
         # One question, one computation: the survey is read here at most once
         # (never for a phase that does not ask the test-closure question) and
         # the same resolution grades the requirement and the facts beside it.
-        survey = test_closure_survey(self.run_evidence_state, self.orchestrator, phase=phase)
+        survey = test_closure_survey(
+            self.run_evidence_state,
+            self.orchestrator,
+            phase=phase,
+            proofs=self.build_graph_proofs,
+        )
         required_attempt = required_test_attempt(
             self.run_evidence_state,
             self.orchestrator,

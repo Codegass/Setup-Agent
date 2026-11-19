@@ -651,7 +651,8 @@ def _invoke_run(monkeypatch, tmp_path, *, finished):
     monkeypatch.setattr(main_module, "DockerOrchestrator", _LiveContainerOrchestrator)
     monkeypatch.setattr(
         "sag.agent.agent.SetupAgent.run_task",
-        lambda self, project_name, task_description: finished,
+        # The run command also hands the agent its own start instant.
+        lambda self, project_name, task_description, **kwargs: finished,
     )
     return CliRunner().invoke(main_module.cli, ["run", "sag-x", "--task", "do a thing"])
 

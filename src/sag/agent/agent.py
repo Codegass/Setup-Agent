@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import threading
+import time
 import uuid
 from copy import deepcopy
 from datetime import datetime
@@ -148,12 +149,20 @@ class SetupAgent:
         command_logger_id: object,
         *,
         pre_finalize_evidence_callback: Callable[[], Mapping[str, Any] | None] | None = None,
+        run_started_at: Optional[float] = None,
     ) -> str:
-        """Start one evidence epoch before any Docker or project operation."""
+        """Start one evidence epoch before any Docker or project operation.
+
+        ``run_started_at`` is when this command started (the CLI's own entry,
+        when there is one). The run's wall-clock cap counts from it, so the
+        survey and everything else before the engine loop is inside the cap.
+        A command that was given no start counts from here.
+        """
         from sag.agent.invocation_receipts import set_active_receipt_run_id
 
         self.run_id = _active_setup_run_id(command_logger_id)
         self._clear_command_state()
+        self._command_started_at = time.time() if run_started_at is None else float(run_started_at)
         self.workflow_mode = workflow_mode
         self.project_name = project_name
         self.pre_finalize_evidence_callback = pre_finalize_evidence_callback
@@ -253,6 +262,7 @@ class SetupAgent:
             orchestrator=self.orchestrator,
             pre_finalize_evidence_callback=getattr(self, "pre_finalize_evidence_callback", None),
         )
+        self._hand_run_start_to_engine(self.react_engine)
         # The advisor tool is a client stub until the engine that owns the
         # consult exists; bind it before the first iteration can call it.
         self._bind_advisor_consult()
@@ -263,6 +273,10 @@ class SetupAgent:
         self._initialize_run_pin_template()
 
         self.agent_logger.info("Context manager, tools, and ReAct engine initialized")
+
+    def _hand_run_start_to_engine(self, engine: Any) -> None:
+        """The engine's wall clock starts when this command started."""
+        engine._command_started_at = getattr(self, "_command_started_at", None)
 
     def _bootstrap_continuation_overlay(self, workflow_mode: str) -> None:
         """Establish this command's overlay authority before project-lane I/O."""
@@ -955,6 +969,7 @@ class SetupAgent:
         evaluation_protocol: dict | None = None,
         requirements_definition: dict | None = None,
         requirements_source_root: str | Path | None = None,
+        run_started_at: Optional[float] = None,
     ) -> RunTermination:
         """Setup a project from scratch.
 
@@ -969,7 +984,10 @@ class SetupAgent:
             pre_finalize_evidence_callback: Optional harness callback returning
                 the already-aggregated coverage summary immediately before a
                 normal test evidence-close.
+            run_started_at: When the run command started; the wall-clock cap
+                counts from it. Defaults to now.
         """
+        run_started_at = time.time() if run_started_at is None else run_started_at
         # Default docker_label to project_name if not provided
         if docker_label is None:
             docker_label = project_name
@@ -979,6 +997,7 @@ class SetupAgent:
             project_name,
             cmd_logger_id,
             pre_finalize_evidence_callback=pre_finalize_evidence_callback,
+            run_started_at=run_started_at,
         )
         cmd_logger.info(f"Starting project setup: {project_name} (docker_label={docker_label})")
 
@@ -1196,9 +1215,21 @@ class SetupAgent:
                 except Exception as e:
                     logger.warning(f"cleanup_command_logger failed: {e}")
 
-    def continue_project(self, project_name: str, additional_request: Optional[str] = None) -> bool:
-        """Continue working on an existing project."""
-        self._begin_command("continue", project_name, f"continue-{id(self)}")
+    def continue_project(
+        self,
+        project_name: str,
+        additional_request: Optional[str] = None,
+        run_started_at: Optional[float] = None,
+    ) -> bool:
+        """Continue working on an existing project.
+
+        A continuation counts its wall clock from its own start, never from
+        the run it continues.
+        """
+        run_started_at = time.time() if run_started_at is None else run_started_at
+        self._begin_command(
+            "continue", project_name, f"continue-{id(self)}", run_started_at=run_started_at
+        )
 
         self.console.print(
             Panel.fit(
@@ -1262,10 +1293,18 @@ class SetupAgent:
             self.console.print(f"[bold red]❌ Continue project failed: {e}[/bold red]")
             return False
 
-    def run_task(self, project_name: str, task_description: str) -> bool:
+    def run_task(
+        self,
+        project_name: str,
+        task_description: str,
+        run_started_at: Optional[float] = None,
+    ) -> bool:
         """Run a specific task on an existing project."""
+        run_started_at = time.time() if run_started_at is None else run_started_at
         cmd_logger, cmd_logger_id = create_command_logger("run", project_name)
-        self._begin_command("run_task", project_name, cmd_logger_id)
+        self._begin_command(
+            "run_task", project_name, cmd_logger_id, run_started_at=run_started_at
+        )
         cmd_logger.info(f"Starting task execution: {task_description}")
 
         try:

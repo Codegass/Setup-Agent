@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -989,6 +990,9 @@ def project(
 ):
     """Initial setup for a new project from repository URL."""
 
+    # The run's wall-clock cap counts from here: everything SAG does for this
+    # command, the survey included, is inside it.
+    run_started_at = time.time()
     config = ctx.obj["config"]
     explicit_ref = project_ref
     acceptance_task = None
@@ -1117,6 +1121,7 @@ def project(
                 goal=goal,
                 docker_label=docker_label,
                 project_ref=project_ref,
+                run_started_at=run_started_at,
                 **({"ci_target": ci_target} if ci_target is not None else {}),
                 **({"acceptance_task": acceptance_task} if acceptance_task is not None else {}),
                 **({"evaluation_protocol": evaluation_protocol} if evaluation_protocol is not None else {}),
@@ -1234,6 +1239,7 @@ def project(
 def run(ctx, docker_name, task, max_iterations, record, coverage):
     """Run a specific task on an existing SAG project."""
 
+    run_started_at = time.time()
     config = ctx.obj["config"]
 
     try:
@@ -1292,7 +1298,11 @@ def run(ctx, docker_name, task, max_iterations, record, coverage):
             )
 
             # Run the task with the actual project name
-            success = agent.run_task(project_name=actual_project_name, task_description=task)
+            success = agent.run_task(
+                project_name=actual_project_name,
+                task_description=task,
+                run_started_at=run_started_at,
+            )
         finally:
             _close_turn_stream(turn_stream)
 

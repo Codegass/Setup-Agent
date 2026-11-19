@@ -21,6 +21,7 @@ from sag.tools.internal.build_preflight import read_live_build_requirements
 
 from .evidence_state import RunEvidenceState, ToolObservation
 from .forced_build_graph import (
+    BuildGraphProofs,
     probe_forced_build_backend,
     verify_forced_candidate_build_graph,
 )
@@ -413,21 +414,40 @@ def _read_survey_test_coordinates(orchestrator: Any) -> TestCandidateResolution:
     )
 
 
-def resolve_survey_test_candidates(orchestrator: Any) -> TestCandidateResolution:
-    """Coordinates eligible for a new harness-forced test action."""
+def resolve_survey_test_candidates(
+    orchestrator: Any,
+    *,
+    proofs: BuildGraphProofs | None = None,
+    fresh: bool = False,
+) -> TestCandidateResolution:
+    """Coordinates eligible for a new harness-forced test action.
+
+    With ``proofs`` the module-graph proof of a candidate is reused while the
+    files it rests on are unchanged; ``fresh`` (the forced action's own
+    question) always walks in full. Without ``proofs`` every call walks.
+    """
     resolution = _read_survey_test_coordinates(orchestrator)
     if resolution.status != "available":
         return resolution
     for candidate in resolution.candidates:
-        if (
-            probe_forced_build_backend(orchestrator, candidate.root) != candidate.system
-            or not verify_forced_candidate_build_graph(
+        if probe_forced_build_backend(orchestrator, candidate.root) != candidate.system:
+            graph_verified = False
+        elif proofs is None:
+            graph_verified = verify_forced_candidate_build_graph(
                 orchestrator,
                 project_root=resolution.project_root,
                 candidate_root=candidate.root,
                 system=candidate.system,
             ).verified
-        ):
+        else:
+            graph_verified = proofs.prove(
+                orchestrator,
+                project_root=resolution.project_root,
+                candidate_root=candidate.root,
+                system=candidate.system,
+                fresh=fresh,
+            ).verified
+        if not graph_verified:
             return TestCandidateResolution(
                 status="unsafe_coordinates",
                 project_root=resolution.project_root,
@@ -999,12 +1019,23 @@ def _pending_test_dispatches(
     return tuple(pending)
 
 
+def test_closure_question_asked(state: RunEvidenceState | None, *, phase: str | None) -> bool:
+    """Whether the test-closure question exists: the test phase of a build
+    that opened a test entry. Nowhere else is its answer ever used."""
+    return (
+        state is not None
+        and phase == "test"
+        and state.fact_value("build.test_entry_ready") is True
+    )
+
+
 def test_closure_survey(
     state: RunEvidenceState | None,
     orchestrator: Any,
     *,
     phase: str | None,
     resolution: TestCandidateResolution | None = None,
+    proofs: BuildGraphProofs | None = None,
 ) -> TestCandidateResolution | None:
     """The ONE survey read the test-closure question needs, or ``None``.
 
@@ -1016,14 +1047,16 @@ def test_closure_survey(
     coordinates sealed beside a fact graded against another is the same
     fact/word split spec §2.3 fences elsewhere.
     """
-    if state is None or phase != "test":
-        return None
-    if state.fact_value("build.test_entry_ready") is not True:
+    if not test_closure_question_asked(state, phase=phase):
         return None
     # Strategy cannot suppress the attempt floor by omitting test steps, or
     # invalidate a physical coordinate through command-encoding mistakes.
     # Completion and CI scope are still judged separately from this floor.
-    return resolution or resolve_survey_test_candidates(orchestrator)
+    if resolution is not None:
+        return resolution
+    if proofs is None:
+        return resolve_survey_test_candidates(orchestrator)
+    return resolve_survey_test_candidates(orchestrator, proofs=proofs)
 
 
 def required_test_attempt(
@@ -1799,6 +1832,7 @@ __all__ = [
     "has_test_candidate_refresh_receipt",
     "forced_test_refusal_receipts",
     "resolve_survey_test_candidates",
+    "test_closure_question_asked",
     "run_test_receipt_scope",
     "run_test_receipts",
     "survey_test_candidates",

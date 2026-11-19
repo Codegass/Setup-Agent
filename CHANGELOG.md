@@ -8,6 +8,45 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### SAG's own time per run: the module-graph proof, the survey's claims, the run clock (2026-11-19)
+
+- **The module-graph proof is made once per checkout state.** Before every
+  model turn, in every phase, the controller walked every `pom.xml` of the
+  test coordinate through one container command per probe (about 500 on
+  iotdb), to answer a question whose answer it then threw away outside the
+  test phase. iotdb walked 30 times (about 1,000 s), struts-examples 22 times
+  (655 s, 43% of SAG's time). The question is now asked only in the test
+  phase of a build that opened a test entry, and the per-turn floor check
+  asks only when it is two turns from the floor. Where it is asked, the last
+  full proof is reused when ONE container command shows that every file the
+  walk read has the same text, every path it found absent is still absent,
+  every directory marker is as it was and every `realpath` gives the same
+  answer, for the same coordinate, project root and build system. Any change,
+  a check that fails or cannot run, or an unavailable proof means a full walk.
+  The records live in the engine's memory only; a new process proves again.
+  The proof's own rules did not change.
+- **The forced test action still proves its candidate fresh.** Right before
+  the controller runs its mandatory test action it walks the graph in full,
+  whatever record exists, and does not run the action if the candidate no
+  longer passes.
+- **The survey's claims are published together.** Each policy claim cost
+  eleven container commands and one host write (iotdb: 648 claims, 534 s
+  before the model's first turn). The claims are now staged in as few
+  commands as the command-size bound allows, and the publication events of a
+  run of claims are appended to the host ledger in one write and mirrored in
+  one append. Every claim is decided exactly as before, in the same order;
+  the claim files, the lock files and the control-event lines are the same
+  bytes the claim-at-a-time path leaves (a test compares both directories).
+  A claim the batch cannot settle takes the claim-at-a-time path.
+- **SAG's clock starts when the run starts.** The wall-clock cap counted from
+  the engine loop, which begins after the survey: on iotdb SAG's hold deadline
+  fell 41 s after the harness's limit. The cap now counts from the start of
+  the `project` or `run` command, so the survey is inside it, and the hold
+  deadline, the cap check and the time the barrier reports as remaining all
+  move earlier by the time the survey took. A command started any other way
+  counts from its own start, as a continuation does. The report reserve did
+  not change.
+
 ### The test gate and its own test evidence, what the second check left open (2026-11-19)
 
 - **A Maven call that only prints information is not a build.** `mvn -v`,
