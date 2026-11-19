@@ -8,6 +8,29 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### Maven profiles: what the review check left open (2026-11-19)
+
+- **Receipts that cannot be read are not "no build".** When the run's build
+  receipts, or the scope that binds them to this run and checkout, cannot
+  be read, an open profile now says "the run's build receipts could not be
+  read". Before, it said no Maven build of the run was recorded, which is
+  untrue for a run that recorded two.
+- **A reader that fails still gives a reason.** If the run's reader raises,
+  the report keeps the survey's reading and says "the run's reader of the
+  last Maven build failed", with the kind of error, instead of naming the
+  profile with nothing after it.
+- **An environment overlay that cannot be loaded is not empty.** When the
+  run's environment overlay cannot be loaded, or loads with warnings, what
+  the build's settings files and environment add is "could not be read",
+  and the profile stays open. Before, such an overlay was read as setting
+  nothing.
+- **The value of another option is not a settings file.** `-pl -slow-tests`
+  excludes a module; it no longer reads as `-s` naming the settings file
+  'low-tests'. The value word of `-pl`, `-rf`, `-f`, `-T`, `-l`, `-t`,
+  `-gt`, `-b`, `-D` and `-P` (and their long forms) is skipped before
+  looking for a settings option, so a profile that was decidable is
+  decided again.
+
 ### Maven profiles, the wrapper pin and the test-entry advisor, after review (2026-11-19)
 
 - **A profile is decided from the command only when the command is known in

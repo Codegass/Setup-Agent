@@ -4674,7 +4674,11 @@ class PhysicalValidator:
                 requirements, "the survey recorded no configuration fingerprint or pinned commit"
             )
         receipts = self._current_scoped_receipts(root)
-        candidates = [row for row in receipts or () if row.get("tool") == "maven"]
+        if receipts is None:
+            # Not the same as no build: the receipts, or the scope that binds
+            # them to this run and checkout, could not be read.
+            return requirements_kept_open(requirements, "the run's build receipts could not be read")
+        candidates = [row for row in receipts if row.get("tool") == "maven"]
         if not candidates:
             return requirements_kept_open(
                 requirements, "no Maven build of this run under the project root was recorded"

@@ -587,6 +587,31 @@ def maven_profile_item(item: str) -> Optional[Tuple[str, bool]]:
 
 
 _SETTINGS_OPTIONS = ("-s", "--settings", "-gs", "--global-settings")
+# Maven options whose value is the next word, which may itself start with "-s".
+_VALUE_OPTIONS = frozenset(
+    {
+        "-pl",
+        "--projects",
+        "-rf",
+        "--resume-from",
+        "-f",
+        "--file",
+        "-T",
+        "--threads",
+        "-l",
+        "--log-file",
+        "-t",
+        "--toolchains",
+        "-gt",
+        "--global-toolchains",
+        "-b",
+        "--builder",
+        "-D",
+        "--define",
+        "-P",
+        "--activate-profiles",
+    }
+)
 
 
 def maven_settings_option(tokens: Iterable[str]) -> Optional[str]:
@@ -594,7 +619,16 @@ def maven_settings_option(tokens: Iterable[str]) -> Optional[str]:
     forms), "" when they name none. A settings file can select POM profiles
     and set the properties their activation reads, which SAG does not read."""
     tokens = list(tokens)
+    skip = False
     for index, token in enumerate(tokens):
+        if skip:
+            # The value of the option before it (`-pl -slow-tests` excludes a
+            # module), not an option of its own.
+            skip = False
+            continue
+        if token in _VALUE_OPTIONS:
+            skip = True
+            continue
         if token in _SETTINGS_OPTIONS:
             return tokens[index + 1] if index + 1 < len(tokens) else token
         for option in ("--settings=", "--global-settings="):

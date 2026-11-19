@@ -893,3 +893,206 @@ def test_the_reason_reaches_the_report_through_the_finalizers_reader(monkeypatch
         "the 'use-toolchains' profile's activation could not be evaluated: "
         "whether '${user.home}/.m2/toolchains.xml' exists is not known"
     )
+
+
+# --- after the review check: the exits a rerun reads, and the remaining sources ---------
+
+
+def test_receipts_that_cannot_be_read_are_not_reported_as_no_build(monkeypatch):
+    # A run that recorded Maven builds but whose receipts (or their scope)
+    # cannot be read must not be told it ran no Maven build.
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    run.validator._current_scoped_receipts = lambda root: None
+    _stays_open(
+        _read(run, manifest),
+        PLAYGROUND,
+        "the run's build receipts could not be read",
+    )
+
+
+def test_an_unfinished_build_names_itself_as_the_reason(monkeypatch):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _latest(run, termination_reason="timeout")
+    _stays_open(_read(run, manifest), PLAYGROUND, "the last Maven build had not finished")
+
+
+def test_a_build_of_another_configuration_names_itself_as_the_reason(monkeypatch):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _latest(run, config_fingerprint="cfg-other")
+    _stays_open(
+        _read(run, manifest),
+        PLAYGROUND,
+        "the last Maven build ran on a build configuration other than the surveyed one",
+    )
+
+
+def test_a_build_of_another_commit_names_itself_as_the_reason(monkeypatch):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _latest(run, target_sha="f" * 40)
+    _stays_open(
+        _read(run, manifest),
+        PLAYGROUND,
+        "the last Maven build ran on a commit other than the surveyed one",
+    )
+
+
+def test_a_reader_that_fails_gives_the_report_a_reason(monkeypatch):
+    from sag.agent.verdict_finalizer import _java_requirement_gaps
+
+    run, _ = _invocation(monkeypatch, pom(profile("playground")), args=None)
+
+    def broken(root):
+        raise OSError("receipts unavailable")
+
+    run.validator._current_scoped_receipts = broken
+    gaps = _java_requirement_gaps(run.fs, run.validator)
+    assert gaps == ((PLAYGROUND, "the run's reader of the last Maven build failed: OSError"),)
+    checks = sag_checks(
+        conflicts=("build_requirements_unavailable",),
+        test_judgment="success",
+        test_reason=None,
+        java_unresolved=gaps,
+    )
+    assert checks[0].reason == (
+        "the 'playground' profile's activation could not be evaluated: "
+        "the run's reader of the last Maven build failed: OSError"
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    ["-s ci/settings.xml", "--settings=ci/settings.xml", "-gs /etc/m2.xml", "-sci/settings.xml"],
+)
+def test_maven_config_that_names_a_settings_file_keeps_the_profile_open(monkeypatch, line):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    run.fs.files[f"{PROJ}/.mvn/maven.config"] = line + "\n"
+    _stays_open(
+        _read(run, manifest),
+        PLAYGROUND,
+        "it is active only when the build selects it by name, and '.mvn/maven.config' "
+        "names a settings file, which SAG does not read",
+    )
+
+
+def _overlay(monkeypatch, overlay):
+    from sag.runtime import env_overlay
+
+    def inspect(self):
+        if isinstance(overlay, Exception):
+            raise overlay
+        return overlay
+
+    monkeypatch.setattr(env_overlay.EnvOverlayStore, "inspect", inspect)
+
+
+def _maven_candidate(env):
+    return {"tools": {"maven": {"active": "c1", "candidates": {"c1": {"env": env}}}}}
+
+
+@pytest.mark.parametrize(
+    "env, reason",
+    [
+        (
+            {"MAVEN_ARGS": "-Pplayground"},
+            "the environment variable MAVEN_ARGS adds arguments to the build, which SAG does "
+            "not read",
+        ),
+        (
+            {"MAVEN_OPTS": "-Xmx1g -Dci=true"},
+            "the environment variable MAVEN_OPTS sets system properties, which SAG does not read",
+        ),
+    ],
+)
+def test_the_environment_overlay_keeps_the_profile_open(monkeypatch, env, reason):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _overlay(monkeypatch, _maven_candidate(env))
+    _stays_open(
+        _read(run, manifest),
+        PLAYGROUND,
+        f"it is active only when the build selects it by name, and {reason}",
+    )
+
+
+def test_an_overlay_that_sets_nothing_maven_reads_does_not_keep_the_profile_open(monkeypatch):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _overlay(monkeypatch, _maven_candidate({"MAVEN_OPTS": "-Xmx1g"}))
+    result = _read(run, manifest)
+    assert result["unresolved"] == [] and result["compiler_release"] == "8"
+
+
+@pytest.mark.parametrize(
+    "overlay",
+    [
+        RuntimeError("overlay store unavailable"),
+        {"tools": {}, "warnings": ["Env overlay unavailable at /x: bad bytes"]},
+    ],
+)
+def test_an_overlay_that_cannot_be_loaded_is_not_read_as_empty(monkeypatch, overlay):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _overlay(monkeypatch, overlay)
+    _stays_open(
+        _read(run, manifest),
+        PLAYGROUND,
+        "it is active only when the build selects it by name, and what the build's settings "
+        "files and environment add could not be read",
+    )
+
+
+def test_a_launcher_outside_the_project_root_is_not_read(monkeypatch):
+    from sag.tools.internal.java_versions import resolve_maven_java_requirements
+
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    result = resolve_maven_java_requirements(
+        run.fs,
+        manifest,
+        runtime_version="17.0.20",
+        disabled_profiles=frozenset(),
+        enabled_profiles=frozenset(),
+        command_properties={},
+        launcher_dir="/elsewhere",
+        executable="/opt/maven/bin/mvn",
+    )
+    _stays_open(
+        result,
+        PLAYGROUND,
+        "it is active only when the build selects it by name, and the last Maven build was "
+        "launched from outside the project root",
+    )
+
+
+@pytest.mark.parametrize(
+    "words",
+    [
+        ["test", "-pl", "-slow-tests"],
+        ["test", "--projects", "-site"],
+        ["test", "-rf", "-sub"],
+        ["test", "-f", "-s.xml"],
+        ["test", "-D", "-skip"],
+        ["test", "-P", "-sonar"],
+    ],
+)
+def test_the_value_of_another_option_is_not_a_settings_file(words):
+    from sag.tools.internal.maven_profile_activation import maven_settings_option
+
+    assert maven_settings_option(words) == ""
+
+
+@pytest.mark.parametrize(
+    "words, named",
+    [
+        (["-pl", "core", "-s", "ci.xml"], "ci.xml"),
+        (["-pl", "core", "-sci.xml"], "ci.xml"),
+        (["-rf", ":core", "--settings=ci.xml"], "ci.xml"),
+    ],
+)
+def test_a_settings_option_after_another_options_value_is_still_found(words, named):
+    from sag.tools.internal.maven_profile_activation import maven_settings_option
+
+    assert maven_settings_option(words) == named
+
+
+def test_a_module_exclusion_is_not_reported_as_a_settings_file(monkeypatch):
+    run, manifest = _invocation(monkeypatch, pom(profile("playground")), args=None)
+    _latest(run, argv="/opt/maven/bin/mvn test -pl -slow-tests")
+    result = _read(run, manifest)
+    assert result["unresolved"] == [] and result["compiler_release"] == "8"

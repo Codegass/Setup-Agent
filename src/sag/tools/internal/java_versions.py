@@ -857,8 +857,12 @@ def _maven_context_gap(orchestrator, executable: Optional[str]) -> str:
 
         overlay = EnvOverlayStore(orchestrator).inspect()
     except Exception:
-        overlay = {}
-    for tool in (overlay.get("tools") or {}).values() if isinstance(overlay, dict) else ():
+        return unread
+    # `inspect` answers an overlay it could not load with an empty one and
+    # warnings; that is not an overlay that sets nothing.
+    if not isinstance(overlay, dict) or overlay.get("warnings"):
+        return unread
+    for tool in (overlay.get("tools") or {}).values():
         active = (tool or {}).get("active")
         candidate = ((tool or {}).get("candidates") or {}).get(active) or {}
         for name, value in (candidate.get("env") or {}).items():

@@ -2086,8 +2086,15 @@ def _java_requirement_gaps(orchestrator, validator) -> tuple[Any, ...] | None:
     if isinstance(requirements, Mapping) and callable(narrow):
         try:
             requirements = narrow(manifest)
-        except Exception:
-            pass
+        except Exception as exc:
+            # The survey's reading stands, and the report says the run's
+            # reader failed instead of giving no reason at all.
+            from sag.tools.internal.java_versions import requirements_kept_open
+
+            requirements = requirements_kept_open(
+                dict(requirements),
+                f"the run's reader of the last Maven build failed: {type(exc).__name__}",
+            )
     if not isinstance(requirements, Mapping):
         return ()
     reasons = requirements.get("unresolved_reasons")
