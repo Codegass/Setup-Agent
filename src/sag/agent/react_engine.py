@@ -5834,9 +5834,19 @@ class ReActEngine:
                         # Nothing ran, so the next correction may try again.
                         self._no_tool_floor_attempts.discard(floor_key)
                         return (f"No tool was called. {refusal}", False)
+                    executed = getattr(self, "_last_forced_test_requirement", None) or required
+                    if ran and executed.action_text() != required.action_text():
+                        # The survey refresh ran instead of the build. Only the
+                        # action that ran spends its guard; the build is still
+                        # owed, and the next correction that requires it forces it.
+                        self._no_tool_floor_attempts.discard(floor_key)
+                        self._no_tool_floor_attempts.add(
+                            (machine.current_attempt_id, executed.action_text())
+                        )
                     return (
                         "No tool was called. The harness attempted the required test-floor "
-                        "action; use its actual result to continue or close the phase honestly.",
+                        f"action {executed.action_text() if ran else required.action_text()}; "
+                        "use its actual result to continue or close the phase honestly.",
                         False,
                     )
             return (
@@ -7512,21 +7522,44 @@ class ReActEngine:
         required_attempt = self._missing_required_test_attempt()
         if required_attempt is not None:
             floor_key = (str(machine.current_attempt_id), required_attempt.action_text())
-            if getattr(self, "_no_op_convergence_floor_key", None) != floor_key:
+            spent_before = getattr(self, "_no_op_convergence_floor_key", None)
+            if spent_before != floor_key:
                 self._no_op_convergence_floor_key = floor_key
                 if self._force_required_test_attempt(required_attempt, trigger="no_op_convergence"):
-                    self._add_system_guidance(
-                        "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
-                        "close the test phase before the harness executes the "
-                        f"required action: {required_attempt.action_text()}",
-                        priority=9,
+                    executed = (
+                        getattr(self, "_last_forced_test_requirement", None) or required_attempt
                     )
+                    # The guard is spent on the action that ran. When the
+                    # fresh proof ran the survey refresh instead of the build,
+                    # the build is still owed, and the next convergence that
+                    # requires it forces it instead of closing the phase.
+                    self._no_op_convergence_floor_key = (
+                        str(machine.current_attempt_id),
+                        executed.action_text(),
+                    )
+                    if executed.action_text() == required_attempt.action_text():
+                        guidance = (
+                            "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
+                            "close the test phase before the harness executes the "
+                            f"required action: {required_attempt.action_text()}"
+                        )
+                    else:
+                        guidance = (
+                            "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
+                            "close the test phase this turn. "
+                            f"{self._forced_test_attempt_sentence(required_attempt, True)}. "
+                            "The test phase is judged again on the next turn."
+                        )
+                    self._add_system_guidance(guidance, priority=9)
                     return False
                 refusal = getattr(self, "_forced_test_attempt_refusal", None)
                 if refusal:
                     # The model was told the controller would run this action.
                     # It did not run, so the phase is not closed on that
-                    # promise in this turn: it stays open and says why.
+                    # promise in this turn: it stays open and says why. Nothing
+                    # ran, so the guard is not spent: the next convergence
+                    # that still requires the action forces it again.
+                    self._no_op_convergence_floor_key = spent_before
                     self._add_system_guidance(
                         "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
                         f"close the test phase this turn. {refusal}",

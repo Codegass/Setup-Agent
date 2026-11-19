@@ -8,6 +8,19 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### SAG's own time per run, after the review check (2026-11-19)
+
+- **A build that did not run is still owed.** The no-op close and the
+  no-tool correction each force the required test action once per attempt.
+  That once is now spent on the action that actually ran: when the fresh
+  proof refused the build and nothing ran, the guard is left unspent, and
+  when the survey refresh ran instead, only the refresh spends it. So when
+  the tree proves again and the build is still required, the next
+  convergence or correction runs the build instead of closing the phase as
+  no progress or stopping. The model is told the action that ran: the no-op
+  close names the survey refresh rather than the build, and the no-tool
+  correction names the action it attempted.
+
 ### SAG's own time per run, after review (2026-11-19)
 
 - **A forced test action its fresh proof refuses is never reported as run.**

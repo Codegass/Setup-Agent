@@ -250,3 +250,82 @@ def test_the_no_op_convergence_keeps_the_phase_open_when_the_action_did_not_run(
     said = [text for text in _guidance_texts(engine) if "TEST_ATTEMPT_REQUIRED" in text]
     assert len(said) == 1
     assert NOT_RUN in said[0] and EXECUTED not in said[0]
+
+
+BUILD_TEXT = REQUIREMENT.action_text()
+ANALYZE_TEXT = "project(action='analyze')"
+
+
+def _converged_engine(*, unready):
+    """An engine at its third no-op test claim, wired to record a close."""
+    engine = _convergence_engine()
+    engine.phase_machine = PhaseMachine(start_phase="test")
+    prepared = None
+    for _ in range(3):
+        prepared = engine._prepare_rejected_completion(_rejected_test())
+    _wire(engine, unready=unready)
+    # This engine has no tool registry; the forced action is taken as given.
+    engine._canonicalize_tool_action = lambda tool, params: (tool, dict(params))
+    if not unready:
+        engine.run_evidence_state = _ready_state()
+    recorded = {}
+    engine._emit_control_gate = lambda honest_claim, honest_gate, **_k: recorded.update(
+        gate=honest_gate
+    )
+    engine._record_gate_facts = lambda phase, honest_gate: None
+    engine._apply_phase_decision = lambda record, route: recorded.update(record=record)
+    claim, gate, _, decision = prepared
+    return engine, recorded, (claim, gate, decision)
+
+
+@pytest.mark.parametrize("first", ["refused", "survey_refresh"])
+def test_the_next_no_op_convergence_forces_the_build_that_did_not_run(fresh, first):
+    """Whatever the first convergence ran instead of the build, the build is
+    still owed: when the tree proves again, the next convergence runs it and
+    does not close the phase as no progress."""
+    engine, recorded, args = _converged_engine(unready=(first == "refused"))
+
+    assert engine._close_phase_for_agent_no_progress(*args) is False
+    ran_first = [call.name for call in engine.executed]
+    assert ran_first == ([] if first == "refused" else ["project"])
+    said = [text for text in _guidance_texts(engine) if "TEST_ATTEMPT_REQUIRED" in text]
+    assert len(said) == 1
+    if first == "survey_refresh":
+        # The model is told what ran, not that the build is about to.
+        assert f"{EXECUTED}: {ANALYZE_TEXT}" in said[0]
+        assert BUILD_TEXT not in said[0]
+
+    fresh.status = "available"
+    assert engine._close_phase_for_agent_no_progress(*args) is False
+
+    assert [call.name for call in engine.executed] == ran_first + ["build"]
+    assert "record" not in recorded
+    assert engine.phase_machine.current_phase == "test"
+
+
+def test_the_no_tool_correction_after_a_survey_refresh_names_it_and_still_forces_the_build(
+    fresh,
+):
+    engine = ReActEngine.__new__(ReActEngine)
+    _wire(engine, unready=False)
+    engine.run_evidence_state = _ready_state()
+    engine.orchestrator = None
+    engine._pending_repair_context = None
+    engine._no_tool_corrected_states = set()
+    engine._no_tool_floor_attempts = set()
+
+    engine._no_tool_continuation()
+    text, stop = engine._no_tool_continuation()
+
+    assert stop is False
+    assert [call.name for call in engine.executed] == ["project"]
+    assert ANALYZE_TEXT in text and BUILD_TEXT not in text
+    # Only the action that ran spent its once-per-action guard.
+    assert engine._no_tool_floor_attempts == {("test-1", ANALYZE_TEXT)}
+
+    fresh.status = "available"
+    text, stop = engine._no_tool_continuation()
+
+    assert stop is False
+    assert [call.name for call in engine.executed] == ["project", "build"]
+    assert BUILD_TEXT in text
