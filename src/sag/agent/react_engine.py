@@ -3088,6 +3088,23 @@ class ReActEngine:
 
     _FORCED_ATTEMPT_NATIVE_TEXT = "[harness] executing the mandatory test attempt"
 
+    def _forced_test_attempt_sentence(self, requirement: TestAttemptRequirement, ran: bool) -> str:
+        """What the model is told about a forced action it asked about.
+
+        A forced action its fresh module-graph proof refused did not run, and
+        is never described as run. Otherwise the sentence names the action
+        the harness ran, which is the survey refresh when the fresh proof
+        turned the build into one.
+        """
+        refusal = getattr(self, "_forced_test_attempt_refusal", None)
+        if not ran and refusal:
+            return str(refusal)
+        executed = getattr(self, "_last_forced_test_requirement", None) if ran else None
+        return (
+            "The harness executed the required action: "
+            f"{(executed or requirement).action_text()}"
+        )
+
     def _force_required_test_attempt(
         self,
         requirement: TestAttemptRequirement,
@@ -3095,6 +3112,7 @@ class ReActEngine:
         trigger: str,
     ) -> bool:
         """Execute a must-attempt action in the harness, never through a model plan."""
+        self._forced_test_attempt_refusal = None
         if getattr(self, "_forcing_required_test_attempt", False):
             return False
         machine = getattr(self, "phase_machine", None)
@@ -3103,10 +3121,7 @@ class ReActEngine:
         turn_started = self._turn_stamp()
         branch_task_id = getattr(getattr(self, "context_manager", None), "current_task_id", None)
         resolution = getattr(self, "_last_test_candidate_resolution", None)
-        if (
-            getattr(self, "_build_graph_proofs", None) is not None
-            and requirement.required_action.get("tool") == "build"
-        ):
+        if requirement.required_action.get("tool") == "build":
             # The close that decided to force may have answered from a reused
             # proof. The action about to run is decided by a fresh, full one.
             resolution = self._resolve_test_candidates(fresh=True)
@@ -3115,14 +3130,42 @@ class ReActEngine:
                 (candidate.root, candidate.system) == (requirement.root, requirement.system)
                 for candidate in resolution.candidates
             ):
-                getattr(self, "agent_logger", logger).warning(
-                    "The forced test action was not run: its candidate "
-                    f"{requirement.root} ({requirement.system}) no longer passes "
-                    f"the module-graph proof ({resolution.status})"
+                # The candidate no longer passes. The requirement is decided
+                # again from the fresh proof, exactly as a deciding question
+                # that had seen it would have decided it: usually the bounded
+                # survey refresh, which then runs instead.
+                fresh_requirement = required_test_attempt(
+                    getattr(self, "run_evidence_state", None),
+                    getattr(self, "orchestrator", None),
+                    phase=machine.current_phase,
+                    attempt_id=machine.current_attempt_id,
+                    resolution=resolution,
+                    validator=getattr(self, "physical_validator", None),
                 )
-                return False
+                if fresh_requirement is None:
+                    self._forced_test_attempt_refusal = (
+                        "The harness did not run the required action "
+                        f"{requirement.action_text()}: the module-graph proof made "
+                        "just before running it no longer passes for "
+                        f"{requirement.root} ({requirement.system}; {resolution.status}), "
+                        "so nothing ran. The test phase is judged again on the next turn."
+                    )
+                    getattr(self, "agent_logger", logger).warning(
+                        "The forced test action was not run: its candidate "
+                        f"{requirement.root} ({requirement.system}) no longer passes "
+                        f"the module-graph proof ({resolution.status})"
+                    )
+                    return False
+                getattr(self, "agent_logger", logger).warning(
+                    "The forced test action's candidate "
+                    f"{requirement.root} ({requirement.system}) no longer passes the "
+                    f"module-graph proof ({resolution.status}); the harness runs "
+                    f"{fresh_requirement.action_text()} instead"
+                )
+                requirement = fresh_requirement
         elif not isinstance(resolution, TestCandidateResolution):
             resolution = self._resolve_test_candidates()
+        self._last_forced_test_requirement = requirement
 
         action = requirement.required_action
         tool, exact_params = self._canonicalize_tool_action(
@@ -4190,14 +4233,14 @@ class ReActEngine:
                 return None
             required_attempt = self._missing_required_test_attempt(survey)
             if required_attempt is not None:
-                self._force_required_test_attempt(
+                ran = self._force_required_test_attempt(
                     required_attempt,
                     trigger="terminal_metadata",
                 )
                 self._add_system_guidance(
                     "TEST_ATTEMPT_REQUIRED: terminal phase metadata cannot bypass "
-                    "the missing runner receipt. The harness executed the required "
-                    f"action: {required_attempt.action_text()}",
+                    "the missing runner receipt. "
+                    + self._forced_test_attempt_sentence(required_attempt, ran),
                     priority=9,
                 )
                 return None
@@ -4562,13 +4605,17 @@ class ReActEngine:
         # outside downstream floors: one to dispatch and one to poll.  Waiting
         # until remaining == reserved would consume the report guarantee.
         if required_attempt is not None:
-            self._force_required_test_attempt(
+            ran = self._force_required_test_attempt(
                 required_attempt,
                 trigger="phase_floor",
             )
+            sentence = self._forced_test_attempt_sentence(required_attempt, ran)
+            # The sentence is part of the key: an action that was refused on
+            # one turn and runs on the next is stated again, correctly.
             guidance_key = (
                 str(machine.current_attempt_id),
                 required_attempt.action_text(),
+                sentence,
             )
             if getattr(self, "_test_attempt_floor_guidance_key", None) != guidance_key:
                 self._test_attempt_floor_guidance_key = guidance_key
@@ -4577,8 +4624,7 @@ class ReActEngine:
                         step_type=StepType.SYSTEM_GUIDANCE,
                         content=(
                             "TEST_ATTEMPT_REQUIRED: the test phase floor cannot close "
-                            "without a terminal runner receipt. The harness executed "
-                            f"the required action: {required_attempt.action_text()}"
+                            f"without a terminal runner receipt. {sentence}"
                         ),
                         timestamp=self._get_timestamp(),
                     )
@@ -5782,7 +5828,12 @@ class ReActEngine:
                 floor_key = (machine.current_attempt_id, required.action_text())
                 if floor_key not in self._no_tool_floor_attempts:
                     self._no_tool_floor_attempts.add(floor_key)
-                    self._force_required_test_attempt(required, trigger="no_tool_progress")
+                    ran = self._force_required_test_attempt(required, trigger="no_tool_progress")
+                    refusal = getattr(self, "_forced_test_attempt_refusal", None)
+                    if not ran and refusal:
+                        # Nothing ran, so the next correction may try again.
+                        self._no_tool_floor_attempts.discard(floor_key)
+                        return (f"No tool was called. {refusal}", False)
                     return (
                         "No tool was called. The harness attempted the required test-floor "
                         "action; use its actual result to continue or close the phase honestly.",
@@ -7471,6 +7522,17 @@ class ReActEngine:
                         priority=9,
                     )
                     return False
+                refusal = getattr(self, "_forced_test_attempt_refusal", None)
+                if refusal:
+                    # The model was told the controller would run this action.
+                    # It did not run, so the phase is not closed on that
+                    # promise in this turn: it stays open and says why.
+                    self._add_system_guidance(
+                        "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
+                        f"close the test phase this turn. {refusal}",
+                        priority=9,
+                    )
+                    return False
         refs = tuple(gate.evidence_refs)
         blocker = state.record_blocker(
             failure_signature=(
@@ -8963,14 +9025,14 @@ class ReActEngine:
             return False
         required_attempt = self._missing_required_test_attempt()
         if required_attempt is not None:
-            self._force_required_test_attempt(
+            ran = self._force_required_test_attempt(
                 required_attempt,
                 trigger="loop_close",
             )
             self._add_system_guidance(
                 "TEST_ATTEMPT_REQUIRED: repeated pre-execution failures cannot close "
-                "a test-ready phase. The harness executed the required action: "
-                f"{required_attempt.action_text()}",
+                "a test-ready phase. "
+                + self._forced_test_attempt_sentence(required_attempt, ran),
                 priority=9,
             )
             return False

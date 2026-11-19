@@ -645,15 +645,18 @@ class _LiveContainerOrchestrator:
         return {"exit_code": 1, "success": False, "output": ""}
 
 
-def _invoke_run(monkeypatch, tmp_path, *, finished):
+def _invoke_run(monkeypatch, tmp_path, *, finished, calls=None):
     reset_config_state(monkeypatch)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main_module, "DockerOrchestrator", _LiveContainerOrchestrator)
-    monkeypatch.setattr(
-        "sag.agent.agent.SetupAgent.run_task",
+    recorded = calls if calls is not None else []
+
+    def run_task(self, project_name, task_description, **kwargs):
         # The run command also hands the agent its own start instant.
-        lambda self, project_name, task_description, **kwargs: finished,
-    )
+        recorded.append(kwargs)
+        return finished
+
+    monkeypatch.setattr("sag.agent.agent.SetupAgent.run_task", run_task)
     return CliRunner().invoke(main_module.cli, ["run", "sag-x", "--task", "do a thing"])
 
 

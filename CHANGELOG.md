@@ -8,6 +8,37 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### SAG's own time per run, after review (2026-11-19)
+
+- **A forced test action its fresh proof refuses is never reported as run.**
+  When the full walk made right before the controller's test action no
+  longer passes its candidate, the requirement is decided again from that
+  walk, as the deciding question would have decided it had it seen the same
+  tree: usually the survey refresh, `project(action='analyze')`, which then
+  runs instead. When the fresh walk leaves nothing to run, nothing runs, and
+  every place that used to say "The harness executed the required action"
+  (the phase floor, a terminal phase claim, the repeated-failure close and the
+  no-tool correction) now says the action did not run and why. The no-op
+  close keeps the phase open for that turn instead of closing it on a promise
+  it did not keep. Every engine, in tests too, now proves a forced build fresh.
+- **The claim batch writes on the control lane.** Given the project lane's
+  executor, the batch now writes the claim files through the clean control
+  executor, as the claim-at-a-time write does; an executor without one
+  batches nothing.
+- **Two claims with one id keep their survey order.** When a claim is too
+  large for a batch, a later claim with the same id is no longer written by
+  the batch first; both are left to the claim-at-a-time path, in order.
+- **Tests now cover the wiring and the failures.** An engine built the
+  ordinary way hands its record set to the phase tool, and a test close reuses
+  the engine's proof; a fresh question walks in full through the survey
+  resolution; a reactor whose children inherit the root (the shape of iotdb)
+  is reused; a walk that got two answers for one probe keeps nothing; a batch
+  whose answer is lost, cut, missing its end or a line, a claim file that
+  appears during the batch, a mirror append over one command, a failing
+  mirror and a failed host append each leave what the claim-at-a-time path
+  leaves; the run command, the assembled engine and the barrier's
+  `remaining_seconds` carry the run's start.
+
 ### SAG's own time per run: the module-graph proof, the survey's claims, the run clock (2026-11-19)
 
 - **The module-graph proof is made once per checkout state.** Before every

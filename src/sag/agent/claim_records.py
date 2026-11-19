@@ -84,6 +84,7 @@ from sag.agent.evidence_records import (
     PublishedNamedJsonRecordStreamRead,
     read_live_published_json_records,
 )
+from sag.runtime.container_io import resolve_control_execute
 from sag.utils.container_io import (
     MAX_CONTAINER_COMMAND_CHARS,
     compare_publish_container_text_atomic,
@@ -1578,20 +1579,37 @@ def _stage_claim_batches(
     ``None`` leaves the claim to `write_claim`. "publish" means the file holds
     exactly this body (written now, or already identical, as `write_claim`
     would publish it); "refused" means it holds a different one.
+
+    The batch writes on the clean control lane, as the staged write of
+    `write_claim` does; an executor without one batches nothing. A claim left
+    to `write_claim` is written after every earlier claim is settled, so a
+    later claim with the same id is left to it too: the batch would otherwise
+    write that later body first.
     """
     decided: list[tuple[str, str, str] | None] = [None] * len(claims)
+    control = resolve_control_execute(execute)
+    if control is None:
+        return decided
     batches: list[list[tuple[int, str, str, dict[str, Any]]]] = [[]]
     base = len(_claim_batch_command([]))
     size = base
+    unbatched_ids: set[str] = set()
     for index, claim in enumerate(claims):
         try:
             payload = claim.payload()
             identifier = payload["claim_id"]
+        except Exception:
+            continue
+        try:
             body = json.dumps(payload, sort_keys=True)
             raw = body.encode("utf-8")
         except Exception:
+            unbatched_ids.add(str(identifier))
             continue
         if not isinstance(identifier, str) or not _SAFE_CLAIM_ID.fullmatch(identifier):
+            unbatched_ids.add(str(identifier))
+            continue
+        if identifier in unbatched_ids:
             continue
         item = [
             identifier,
@@ -1601,6 +1619,7 @@ def _stage_claim_batches(
         ]
         item_chars = len(json.dumps(item, separators=(",", ":"))) + 1
         if base + item_chars > MAX_CONTAINER_COMMAND_CHARS:
+            unbatched_ids.add(identifier)
             continue
         if size + item_chars > MAX_CONTAINER_COMMAND_CHARS:
             batches.append([])
@@ -1619,7 +1638,7 @@ def _stage_claim_batches(
             ]
             for _, identifier, body, _ in batch
         ]
-        outcomes = _run_claim_batch(execute, _claim_batch_command(items), len(items))
+        outcomes = _run_claim_batch(control, _claim_batch_command(items), len(items))
         for (index, identifier, body, payload), outcome in zip(batch, outcomes):
             if outcome == "written":
                 decided[index] = (identifier, body, "publish")

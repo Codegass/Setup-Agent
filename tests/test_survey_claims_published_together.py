@@ -15,6 +15,9 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from test_claim_records import DOC_REF, policy_claim
 
@@ -118,10 +121,19 @@ def _pre_state(root: Path, claims):
     (directory / f"{other['claim_id']}.json").write_text('{"claim_id": "something else"}')
 
 
-def _write(tmp_path: Path, name: str, writer, claims, *, fsyncs=None, pre_state=False):
+def _write(
+    tmp_path: Path,
+    name: str,
+    writer,
+    claims,
+    *,
+    fsyncs=None,
+    pre_state=False,
+    container_class=None,
+):
     base = tmp_path / name
     root = base / "container"
-    container = LocalContainer(root, _shim(base))
+    container = (container_class or LocalContainer)(root, _shim(base))
     container.execute_control_command(f"mkdir -p {CONTAINER_DIR}")
     if pre_state:
         _pre_state(root, claims)
@@ -222,3 +234,354 @@ def test_a_batch_bigger_than_one_command_is_split_and_stays_in_order(tmp_path):
     staged = [c for c in new[3] if c.startswith("python3 -c ")]
     assert 2 <= len(staged) < 10
     assert max(map(len, new[3])) <= 60_200
+
+
+
+# ---------------------------------------------------------------------------
+# Order, lanes and the batch's failures
+# ---------------------------------------------------------------------------
+
+
+class SharedIdClaim:
+    """Two claims can share an id with different bodies (the id does not cover
+    the value); the first in survey order is written, the later refused."""
+
+    def __init__(self, detail):
+        self.detail = detail
+
+    def payload(self):
+        return {"claim_id": "shared-id", "detail": self.detail}
+
+
+def _assert_same(old, new):
+    old_result, old_files, old_host, _ = old
+    new_result, new_files, new_host, _ = new
+    assert new_result == old_result
+    assert sorted(new_files) == sorted(old_files)
+    for path in old_files:
+        assert new_files[path] == old_files[path], path
+    assert new_host == old_host
+
+
+def test_a_claim_too_large_for_a_batch_keeps_its_place_before_a_later_claim_with_its_id(tmp_path):
+    claims = [SharedIdClaim("x" * 70_000), *_claims(3), SharedIdClaim("small")]
+
+    old = _write(tmp_path, "old", _one_at_a_time, claims)
+    new = _write(tmp_path, "new", claim_records.write_claims, claims)
+
+    _assert_same(old, new)
+    written = new[1][f"{CONTAINER_DIR.lstrip('/')}/claims/shared-id.json"]
+    assert len(written) > 70_000
+
+
+class _AlteredBatch(LocalContainer):
+    """The batch command runs for real; its answer reaches the writer altered."""
+
+    def alter(self, done):
+        raise NotImplementedError
+
+    def execute_control_command(self, command, **kwargs):
+        done = super().execute_control_command(command, **kwargs)
+        if command.startswith("python3 -c ") and "SAG_CLAIM_BATCH_V1" in command:
+            return self.alter(done)
+        return done
+
+    execute_command = execute_control_command
+
+
+class _LostAnswer(_AlteredBatch):
+    def alter(self, done):
+        return {"success": False, "exit_code": -1, "output": "", "dispatch_status": "lost"}
+
+
+class _CutAnswer(_AlteredBatch):
+    def alter(self, done):
+        output = done["output"]
+        return {**done, "output": output[: len(output) // 2]}
+
+
+class _NoEndMarker(_AlteredBatch):
+    def alter(self, done):
+        lines = done["output"].splitlines()
+        return {**done, "output": "\n".join(lines[:-1])}
+
+
+class _MissingAndDuplicatedLines(_AlteredBatch):
+    def alter(self, done):
+        lines = done["output"].splitlines()
+        # The fourth line lost, the second answered twice, the end marker kept.
+        kept = [lines[0], lines[1], lines[1], lines[2], *lines[4:]]
+        return {**done, "output": "\n".join(kept)}
+
+
+@pytest.mark.parametrize(
+    "container_class",
+    [_LostAnswer, _CutAnswer, _NoEndMarker, _MissingAndDuplicatedLines],
+    ids=["answer-lost-after-the-write", "answer-cut", "no-end-marker", "line-missing-or-twice"],
+)
+def test_a_batch_whose_answer_is_lost_or_damaged_leaves_the_same_directory(
+    tmp_path, container_class
+):
+    claims = _survey()
+
+    old = _write(tmp_path, "old", _one_at_a_time, claims, pre_state=True)
+    new = _write(
+        tmp_path,
+        "new",
+        claim_records.write_claims,
+        claims,
+        pre_state=True,
+        container_class=container_class,
+    )
+
+    _assert_same(old, new)
+    # The claims the batch did not answer for were settled claim by claim.
+    reads = [c for c in new[3] if c.startswith(f"cat {CONTAINER_DIR}/claims/")]
+    assert len(reads) > 1
+
+
+class _FinalAppearsDuringTheBatch(LocalContainer):
+    """Another writer leaves a claim's final file between the batch's read of
+    it and its replace; the batch must not overwrite it."""
+
+    def __init__(self, root, shim, *, body):
+        super().__init__(root, shim)
+        self.body = body
+
+    def execute_control_command(self, command, **kwargs):
+        if command.startswith("python3 -c ") and "SAG_CLAIM_BATCH_V1" in command:
+            marker = "            if os.path.lexists(target):"
+            assert command.count(marker) == 1
+            injected = (
+                "            if target.endswith(SAG_RACE_ID):\n"
+                "                open(target, \"w\").write(SAG_RACE_BODY)\n" + marker
+            )
+            command = command.replace(marker, injected).replace(
+                "import base64, os, sys, uuid",
+                "import base64, os, sys, uuid\n"
+                f"SAG_RACE_ID = {self.race_id!r}\n".replace("'", '"')
+                + f"SAG_RACE_BODY = {json.dumps(self.body)}",
+            )
+        return super().execute_control_command(command, **kwargs)
+
+    execute_command = execute_control_command
+
+
+@pytest.mark.parametrize("same_body", [True, False], ids=["identical", "different"])
+def test_a_final_that_appears_during_the_batch_is_decided_as_write_claim_decides_it(
+    tmp_path, same_body
+):
+    claims = _claims(5)
+    racing = claims[2].payload()
+    body = json.dumps(racing, sort_keys=True) if same_body else '{"claim_id": "raced"}'
+
+    class Racing(_FinalAppearsDuringTheBatch):
+        race_id = f"{racing['claim_id']}.json"
+
+        def __init__(self, root, shim):
+            super().__init__(root, shim, body=body)
+
+    result, files, host, commands = _write(
+        tmp_path, "new", claim_records.write_claims, claims, container_class=Racing
+    )
+
+    target = f"{CONTAINER_DIR.lstrip('/')}/claims/{racing['claim_id']}.json"
+    assert files[target] == body.encode()
+    # The raced claim was settled claim by claim, after the batch.
+    assert f"cat {CONTAINER_DIR}/claims/{racing['claim_id']}.json" in commands
+    assert result is same_body
+    published = [
+        json.loads(line)["payload"]["record_id"]
+        for line in host.decode().splitlines()
+        if '"record_kind":"policy_claim"' in line
+    ]
+    expected = [claim.payload()["claim_id"] for claim in claims]
+    if not same_body:
+        expected.remove(racing["claim_id"])
+    assert published == expected
+
+
+class _ProjectLane:
+    """An orchestrator whose project lane and control lane differ."""
+
+    def __init__(self, control):
+        self.control = control
+        self.project_commands = []
+
+    def execute_command(self, command, **kwargs):
+        self.project_commands.append(command)
+        return {"success": False, "exit_code": 1, "output": ""}
+
+    def execute_control_command(self, command, **kwargs):
+        return self.control.execute_control_command(command, **kwargs)
+
+    def evidence_store_identity(self):
+        return self.control.evidence_store_identity()
+
+
+def test_the_batch_writes_on_the_control_lane_even_when_given_the_project_lane(tmp_path):
+    claims = _claims(4)
+    lanes = {}
+
+    def through_project_lane(execute, claims_):
+        lane = _ProjectLane(execute.__self__)
+        lanes["lane"] = lane
+        return claim_records.write_claims(lane.execute_command, claims_)
+
+    old = _write(tmp_path, "old", _one_at_a_time, claims)
+    new = _write(tmp_path, "new", through_project_lane, claims)
+
+    _assert_same(old, new)
+    assert not any(c.startswith("python3 -c ") for c in lanes["lane"].project_commands)
+    assert any(c.startswith("python3 -c ") for c in new[3])
+
+
+def test_without_a_control_lane_no_claim_is_batched():
+    commands = []
+
+    class ProjectOnly:
+        def execute_command(self, command, **kwargs):
+            commands.append(command)
+            return {"success": False, "exit_code": 1, "output": ""}
+
+    claim_records.write_claims(ProjectOnly().execute_command, _claims(3))
+
+    assert not any(c.startswith("python3 -c ") for c in commands)
+
+
+def test_a_batch_whose_mirror_append_takes_the_chunked_path_stays_identical(tmp_path):
+    claims = _claims(260)
+
+    old = _write(tmp_path, "old", _one_at_a_time, claims)
+    new = _write(tmp_path, "new", claim_records.write_claims, claims)
+
+    _assert_same(old, new)
+    mirror = new[1][f"{CONTAINER_DIR.lstrip('/')}/control_events.jsonl"]
+    assert len(mirror) > 60_000
+    # One batch event append larger than one command: the chunked write.
+    assert any("base64" in c for c in new[3])
+
+
+# ---------------------------------------------------------------------------
+# One host append for several events
+# ---------------------------------------------------------------------------
+
+
+def _payloads(count, *, start=0):
+    from sag.agent.evidence_publications import _immutable_publication_payload
+
+    return [
+        _immutable_publication_payload(
+            record_kind="policy_claim",
+            record_id=f"claim-{index}",
+            raw=json.dumps({"index": index}).encode(),
+            run_id=RUN_ID,
+            contract_id=None,
+            contract_hash=None,
+        ).model_dump(mode="json", exclude_unset=True)
+        for index in range(start, start + count)
+    ]
+
+
+def _sinks(tmp_path, *, mirror_fails=False):
+    """Two sinks on one fixed clock: one written per event, one in one call."""
+    heard = {"one": [], "many": []}
+    mirrored = {"one": [], "many": []}
+    sinks = {}
+    for name in ("one", "many"):
+
+        def mirror(text, name=name):
+            if mirror_fails:
+                raise RuntimeError("mirror down")
+            mirrored[name].append(text)
+
+        sinks[name] = ControlEventSink(
+            tmp_path / f"{name}.jsonl",
+            mirror=mirror,
+            clock=lambda: FIXED_CLOCK,
+            run_id=RUN_ID,
+            id_factory=lambda sequence: f"event-{sequence}",
+        )
+        sinks[name].add_observer(heard[name].append)
+    return sinks, heard, mirrored
+
+
+def test_emit_many_writes_the_lines_and_tells_each_observer_each_line(tmp_path):
+    sinks, heard, mirrored = _sinks(tmp_path)
+    [first] = _payloads(1, start=100)
+    sinks["one"].emit("evidence_publication", first)
+    sinks["many"].emit("evidence_publication", first)
+
+    one = [sinks["one"].emit("evidence_publication", payload) for payload in _payloads(4)]
+    many = sinks["many"].emit_many("evidence_publication", _payloads(4))
+
+    assert [event.sequence for event in many] == [event.sequence for event in one] == [2, 3, 4, 5]
+    assert (tmp_path / "many.jsonl").read_bytes() == (tmp_path / "one.jsonl").read_bytes()
+    # Each observer hears each line on its own, in order, as `emit` tells it.
+    assert heard["many"] == heard["one"]
+    assert len(heard["many"]) == 5
+    # The mirror gets the same text in one call.
+    assert "".join(mirrored["many"]) == "".join(mirrored["one"])
+    assert len(mirrored["many"]) == 2
+    assert sinks["many"].emit_many("evidence_publication", []) == []
+    assert sinks["many"].sequence == 5
+
+
+def test_a_failing_mirror_leaves_the_host_ledger_and_the_observers_whole(tmp_path):
+    sinks, heard, _ = _sinks(tmp_path, mirror_fails=True)
+
+    for payload in _payloads(3):
+        sinks["one"].emit("evidence_publication", payload)
+    sinks["many"].emit_many("evidence_publication", _payloads(3))
+
+    assert (tmp_path / "many.jsonl").read_bytes() == (tmp_path / "one.jsonl").read_bytes()
+    assert len((tmp_path / "many.jsonl").read_text().splitlines()) == 3
+    assert heard["many"] == heard["one"]
+    assert len(heard["many"]) == 3
+
+
+class _FailingAppendSink:
+    """A host ledger whose first append fails, then recovers."""
+
+    def __init__(self, real):
+        self.real = real
+        self.failures = 0
+
+    def emit_many(self, kind, payloads, **kwargs):
+        if self.failures:
+            self.failures -= 1
+            raise OSError("host append failed")
+        return self.real.emit_many(kind, payloads, **kwargs)
+
+    def emit(self, kind, payload, **kwargs):
+        return self.emit_many(kind, (payload,), **kwargs)[0]
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+def test_a_failed_host_append_publishes_nothing_and_a_retry_publishes_all(tmp_path):
+    real = ControlEventSink(tmp_path / "host.jsonl", clock=lambda: FIXED_CLOCK, run_id=RUN_ID)
+    authority = EvidencePublicationAuthority(run_id=RUN_ID, sink=_FailingAppendSink(real))
+    container = SimpleNamespace(evidence_store_identity=lambda: "local:claims-together")
+    token = install_evidence_publication_authority(authority, orchestrator=container)
+    try:
+        sink = authority._sink
+        before = (tmp_path / "host.jsonl").read_text()
+        sink.failures = 1
+        records = [("claim-a", b'{"a": 1}'), ("claim-b", b'{"b": 2}'), ("claim-a", b'{"a": 1}')]
+
+        failed = authority.publish_bytes_many(record_kind="policy_claim", records=records)
+
+        # Every record, including the one waiting on an earlier one in the same
+        # call, shares the append's fate; nothing entered the allowlist.
+        assert [attempt.status for attempt in failed] == ["publication_unavailable"] * 3
+        assert (tmp_path / "host.jsonl").read_text() == before
+
+        retried = authority.publish_bytes_many(record_kind="policy_claim", records=records)
+
+        assert [attempt.status for attempt in retried] == ["published"] * 3
+        lines = (tmp_path / "host.jsonl").read_text().splitlines()
+        assert len([line for line in lines if '"record_kind":"policy_claim"' in line]) == 2
+    finally:
+        reset_evidence_publication_authority(token)

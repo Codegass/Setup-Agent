@@ -10,7 +10,13 @@ import time
 from types import SimpleNamespace
 
 import pytest
-from test_cli_project_exit_codes import RecordingSetupAgent, invoke_project
+from test_agent_run_assembly import assembled_agent, prepare_setup  # noqa: F401
+from test_barrier_wait_events import _recording_engine
+from test_cli_project_exit_codes import RecordingSetupAgent, _invoke_run, invoke_project
+from test_pre_close_wait import WaitingContainer
+from test_pre_close_wait import _obligation as waiting_obligation
+
+from sag.agent.job_obligations import write_obligation
 
 from sag.agent import agent as agent_module
 from sag.agent.react_engine import ReActEngine
@@ -32,6 +38,7 @@ def _loop_engine():
     engine.repository_url = None
     engine.repository_ref = None
     engine.agent_logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
+    engine.orchestrator = SimpleNamespace()
     engine.prompt_builder = SimpleNamespace(build_initial_system_prompt=lambda **kwargs: "system")
     engine._reset_advisor_run_state = lambda: None
     engine._begin_detached_run_scope = lambda: None
@@ -76,11 +83,40 @@ def test_the_hold_deadline_and_the_barrier_remaining_move_with_the_run_start(sur
     assert before <= reference._run_started_at <= after
     shift = reference._hold_deadline() - engine._hold_deadline()
     assert shift == pytest.approx(survey_seconds, abs=after - before + 0.01)
-    # The barrier reports `deadline - now`: the same shift.
+    # The dispatch hold reads the same deadline through the provider the loop
+    # installed on the orchestrator.
+    assert engine.orchestrator.hold_deadline_provider() == pytest.approx(started + CAP - RESERVE)
+    # The barrier's own row, at one and the same instant for both engines.
     now = time.time()
-    assert (reference._hold_deadline() - now) - (engine._hold_deadline() - now) == pytest.approx(
-        shift
-    )
+    remaining, reference_remaining = _barrier_remaining((engine, reference), now)
+    assert remaining == pytest.approx(int(started + CAP - RESERVE - now), abs=1)
+    assert reference_remaining - remaining == pytest.approx(survey_seconds, abs=1)
+
+
+class _Waited(Exception):
+    pass
+
+
+def _barrier_remaining(clocked_engines, now):
+    """The `remaining_seconds` of the barrier's first wait row, once on each
+    engine's clock, at one and the same instant, for one running job."""
+    container = WaitingContainer(polls_until_exit=10_000)
+    write_obligation(container.execute_command, waiting_obligation())
+    rows = []
+    for clocked in clocked_engines:
+        engine, events = _recording_engine(container)
+        engine._OBLIGATION_POLL_SECONDS = 30
+        engine._run_started_at = clocked._run_started_at
+        engine._wall_clock_cap = clocked._wall_clock_cap
+
+        def stop(_seconds):
+            raise _Waited()
+
+        with pytest.raises(_Waited):
+            engine._drain_job_barrier(now=lambda: now, sleep=stop)
+        [wait] = [payload for kind, payload in events if kind == "job_barrier_wait"]
+        rows.append(wait["remaining_seconds"])
+    return rows
 
 
 def test_a_run_start_in_the_future_is_never_used():
@@ -154,3 +190,24 @@ def test_the_command_begin_keeps_the_given_start_or_takes_its_own(monkeypatch):
     before = time.time()
     agent._begin_command("continue", "p", "logger-id")
     assert before <= agent._command_started_at <= time.time()
+
+
+def test_the_run_command_hands_its_own_start_to_the_agent(monkeypatch, tmp_path):
+    calls = []
+    before = time.time()
+
+    result = _invoke_run(monkeypatch, tmp_path, finished=True, calls=calls)
+
+    assert result.exit_code == 0, result.output
+    started = calls[-1]["run_started_at"]
+    assert before <= started <= time.time()
+
+
+def test_the_assembled_engine_carries_the_command_start(assembled_agent):  # noqa: F811
+    """The production assembly, not the hand-over alone: an engine built for a
+    command counts from that command's start."""
+    assembled_agent._command_started_at = 1234.5
+
+    prepare_setup(assembled_agent, "clock-run")
+
+    assert assembled_agent.react_engine._command_started_at == 1234.5

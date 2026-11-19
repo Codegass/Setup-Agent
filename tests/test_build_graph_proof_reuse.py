@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 from build_requirements_fakes import complete_build_requirements_v1
-from test_forced_build_graph import GraphOrchestrator, _pom
+from test_forced_build_graph import _DEFAULT_PARENT, GraphOrchestrator, _pom
 from test_test_attempt_policy import ManifestOrchestrator, _ready_state
 
 from sag.agent import attempt_policy
@@ -87,11 +87,13 @@ class CountingGraphOrchestrator(GraphOrchestrator):
 
 
 def _reactor():
+    # The children inherit the root the way a real reactor does (the default
+    # `../pom.xml`), so one walk probes and reads the root pom more than once.
     return CountingGraphOrchestrator(
         {
             f"{ROOT}/pom.xml": _pom("core", "app"),
-            f"{ROOT}/core/pom.xml": _pom(parent_relative=None),
-            f"{ROOT}/app/pom.xml": _pom(parent_relative=None),
+            f"{ROOT}/core/pom.xml": _pom(parent_relative=_DEFAULT_PARENT),
+            f"{ROOT}/app/pom.xml": _pom(parent_relative=_DEFAULT_PARENT),
         }
     )
 
@@ -116,6 +118,9 @@ def test_two_questions_on_an_unchanged_tree_cost_one_walk_and_one_check():
 
     assert first.verified and second == first
     assert walk_cost > 1
+    # One walk read the inherited root pom more than once; the record holds it
+    # once, so the repeat does not cost the reuse.
+    assert orch.commands.count(f"cat -- {ROOT}/pom.xml") > 1
     # The second question is ONE container command, not a second walk.
     assert len(orch.commands) == walk_cost + 1
     assert len(orch.reuse_checks()) == 1
@@ -247,6 +252,37 @@ def test_a_fresh_walk_replaces_the_record_the_next_question_reuses():
     assert (proofs.walks, proofs.reuses) == (2, 1)
 
 
+class ChangingDuringWalkOrchestrator(CountingGraphOrchestrator):
+    """The root pom's text changes between two reads of one walk."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.root_reads = 0
+
+    def execute_command(self, command, workdir=None, timeout=None, truncate_output=True):
+        if command == f"cat -- {ROOT}/pom.xml":
+            self.root_reads += 1
+            if self.root_reads == 2:
+                text = self.files[f"{ROOT}/pom.xml"] + "<!-- edited mid-walk -->"
+                return {"success": True, "exit_code": 0, "output": text}
+        return super().execute_command(
+            command, workdir=workdir, timeout=timeout, truncate_output=truncate_output
+        )
+
+
+def test_a_walk_that_got_two_answers_for_one_probe_keeps_no_record():
+    orch = ChangingDuringWalkOrchestrator(dict(_reactor().files))
+    proofs = forced_build_graph.BuildGraphProofs()
+
+    assert _ask(proofs, orch).verified
+    assert orch.root_reads > 2
+    _ask(proofs, orch)
+
+    # Nothing was kept, so the second question could only walk again.
+    assert (proofs.walks, proofs.reuse_checks, proofs.reuses) == (2, 0, 0)
+    assert orch.reuse_checks() == []
+
+
 def test_a_new_record_set_proves_again():
     """The record lives in one engine's memory: a new process starts empty."""
     orch = _reactor()
@@ -259,7 +295,7 @@ def test_a_new_record_set_proves_again():
     assert orch.reuse_checks() == []
 
 
-def test_the_resolution_reuses_the_graph_proof_and_the_forced_one_does_not():
+def test_a_resolution_on_a_fake_that_cannot_check_never_reuses():
     orch = ManifestOrchestrator()
     orch.manifest = complete_build_requirements_v1(
         project_root=ROOT,
@@ -284,6 +320,81 @@ def test_the_resolution_reuses_the_graph_proof_and_the_forced_one_does_not():
     # again: a check that cannot show "unchanged" is a walk, never a reuse.
     assert proofs.reuses == 0
     assert proofs.walks == 3
+
+
+class CheckingManifestOrchestrator(ManifestOrchestrator):
+    """The manifest fake, plus the reuse check answered from its own model."""
+
+    def __init__(self):
+        super().__init__()
+        self.commands = []
+
+    def reuse_checks(self):
+        return [c for c in self.commands if c.startswith("python3 -c ")]
+
+    def _answer(self, kind, path):
+        if kind == "realpath":
+            return self.realpaths.get(path, path)
+        if kind == "file":
+            return "file" if path in self.files else "absent"
+        if kind == "directory":
+            prefix = path.rstrip("/") + "/"
+            return (
+                "directory"
+                if any(file_path.startswith(prefix) for file_path in self.files)
+                else "absent"
+            )
+        if kind == "read":
+            return forced_build_graph._text_digest(self.files[path]) if path in self.files else None
+        raise AssertionError(kind)
+
+    def execute_command(self, command, workdir=None, timeout=None):
+        self.commands.append(command)
+        if command.startswith("python3 -c "):
+            unchanged = all(
+                self._answer(kind, path) == answer
+                for kind, path, answer in _decode_reuse_check(command)
+            )
+            return {
+                "success": True,
+                "exit_code": 0,
+                "output": "__SAG_GRAPH_UNCHANGED__" if unchanged else "__SAG_GRAPH_CHANGED__",
+            }
+        return super().execute_command(command, workdir=workdir, timeout=timeout)
+
+
+def _checking_manifest():
+    orch = CheckingManifestOrchestrator()
+    orch.manifest = complete_build_requirements_v1(
+        project_root=ROOT,
+        build_system="maven",
+        test_root=ROOT,
+        test_system="maven",
+        test_islands=[{"root": ROOT, "system": "maven"}],
+    )
+    orch.files = {
+        f"{ROOT}/pom.xml": _pom("core"),
+        f"{ROOT}/core/pom.xml": _pom(parent_relative=_DEFAULT_PARENT),
+    }
+    return orch
+
+
+def test_the_resolution_reuses_the_graph_proof_and_the_forced_one_walks_in_full():
+    orch = _checking_manifest()
+    proofs = forced_build_graph.BuildGraphProofs()
+
+    first = attempt_policy.resolve_survey_test_candidates(orch, proofs=proofs)
+    second = attempt_policy.resolve_survey_test_candidates(orch, proofs=proofs)
+    assert first.status == "available" and second == first
+    assert (proofs.walks, proofs.reuses) == (1, 1)
+    assert len(orch.reuse_checks()) == 1
+
+    forced = attempt_policy.resolve_survey_test_candidates(orch, proofs=proofs, fresh=True)
+
+    assert forced == first
+    # The fresh question is a full walk: no reuse check is even asked.
+    assert (proofs.walks, proofs.reuses) == (2, 1)
+    assert len(orch.reuse_checks()) == 1
 
 
 def test_the_test_closure_question_hands_the_record_set_to_the_resolution():
@@ -356,8 +467,9 @@ def _local_reactor(tmp_path):
     (root / "core").mkdir(parents=True)
     (root / "app").mkdir()
     (root / "pom.xml").write_text(_pom("core", "app") + "\n")
-    (root / "core" / "pom.xml").write_text(_pom(parent_relative=None) + "\n")
-    (root / "app" / "pom.xml").write_text(_pom(parent_relative=None) + "\n")
+    # The children inherit the root (the default `../pom.xml`), as in iotdb.
+    (root / "core" / "pom.xml").write_text(_pom(parent_relative=_DEFAULT_PARENT) + "\n")
+    (root / "app" / "pom.xml").write_text(_pom(parent_relative=_DEFAULT_PARENT) + "\n")
     return str(root.resolve())
 
 
@@ -372,6 +484,7 @@ def test_the_real_reuse_check_reports_an_unchanged_tree_as_unchanged(tmp_path):
 
     assert _local_ask(proofs, shell, root).verified
     walk_cost = len(shell.commands)
+    assert shell.commands.count(f"cat -- {root}/pom.xml") > 1
     assert _local_ask(proofs, shell, root).verified
 
     assert len(shell.commands) == walk_cost + 1
@@ -581,3 +694,68 @@ def test_a_forced_action_whose_fresh_proof_fails_is_not_executed(monkeypatch):
     assert asked == [{"proofs": engine._build_graph_proofs, "fresh": True}]
     assert engine.executed == []
     assert engine._last_test_candidate_resolution.status == "unsafe_coordinates"
+
+
+# ---------------------------------------------------------------------------
+# The engine and its phase tool share one record set
+# ---------------------------------------------------------------------------
+
+
+def _engine_through_init(monkeypatch, tmp_path, orch, state):
+    from test_test_attempt_policy import AcceptingGate
+
+    from sag.tools.phase_tool import PhaseTool
+
+    class _Validator:
+        def __init__(self, **kwargs):
+            pass
+
+    monkeypatch.setattr("sag.agent.react_engine.PhysicalValidator", _Validator)
+    # An engine built here must not write into a session another test left
+    # installed: the report of a later test reads its counts from there.
+    monkeypatch.setattr("sag.config.logger._session_logger", None)
+    tool = PhaseTool(
+        machine=SimpleNamespace(current_phase="test", current_attempt_id="test-1", is_complete=False),
+        validator=None,
+        orchestrator=orch,
+        project_name="reactor",
+        gate_fn=AcceptingGate(),
+        run_evidence_state=state,
+    )
+    context_manager = SimpleNamespace(
+        contexts_dir=tmp_path,
+        orchestrator=orch,
+        physical_validator=None,
+    )
+    engine = ReActEngine(
+        context_manager,
+        [tool],
+        run_evidence_state=state,
+        llm_client=SimpleNamespace(),
+        orchestrator=orch,
+    )
+    return engine, tool
+
+
+def test_an_engine_gives_its_phase_tool_its_own_record_set(monkeypatch, tmp_path):
+    engine, tool = _engine_through_init(monkeypatch, tmp_path, _checking_manifest(), _ready_state())
+
+    assert isinstance(engine._build_graph_proofs, forced_build_graph.BuildGraphProofs)
+    assert engine.tools["phase"] is tool
+    assert tool.build_graph_proofs is engine._build_graph_proofs
+
+
+def test_a_test_close_by_the_phase_tool_reuses_the_engines_proof(monkeypatch, tmp_path):
+    orch = _checking_manifest()
+    engine, tool = _engine_through_init(monkeypatch, tmp_path, orch, _ready_state())
+
+    assert engine._resolve_test_candidates().status == "available"
+    assert (engine._build_graph_proofs.walks, engine._build_graph_proofs.reuses) == (1, 0)
+
+    result = tool.execute(action="done", outcome="failed")
+
+    # No receipt yet, so the close is refused; the question it asked cost one
+    # reuse check, not a second walk.
+    assert result.error_code == "TEST_ATTEMPT_REQUIRED"
+    assert (engine._build_graph_proofs.walks, engine._build_graph_proofs.reuses) == (1, 1)
+    assert len(orch.reuse_checks()) == 1
