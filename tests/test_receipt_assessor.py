@@ -477,7 +477,11 @@ class ContainerFS:
 
     Only the shapes the evidence writers use are modelled: a single-path `cat`
     read and the `mkdir -p … && cat > tmp <<HEREDOC && mv -f tmp final` write.
-    Everything else answers like an empty success.
+    The Java requirement reader's two Maven probes are answered from the
+    files held here, as a checkout with no edits since the pinned commit and
+    an empty environment (`maven_env`, `untracked_paths`, `changed_paths` and
+    `removed_paths` say otherwise). Everything else answers like an empty
+    success.
     """
 
     def __init__(self, files=None, writable=True, sha=SHA, markers=()):
@@ -524,6 +528,10 @@ class ContainerFS:
             }
         if "__SAG_FILE_MISSING__" in command:
             return {"success": False, "exit_code": 44, "output": "__SAG_FILE_MISSING__"}
+        if "__SAG_MAVEN_CONFIG_STATE__" in command:
+            return self._maven_config_states(command)
+        if "__SAG_MAVEN_CONTEXT__" in command:
+            return self._maven_context(command)
         row_parser = _row_parser_tokens(command)
         if row_parser is not None:
             return self._exact_row_read(row_parser)
@@ -556,6 +564,45 @@ class ContainerFS:
             self.files[final] = body
             return {"success": True, "output": ""}
         return {"success": True, "output": ""}
+
+    def _maven_config_states(self, command):
+        import posixpath
+
+        root = shlex.split(command.split(" && ", 1)[0])[1]
+        relatives = [
+            shlex.split(quoted)[0]
+            for quoted in re.findall(r"if test -e (\S+); then p=present", command)
+        ]
+        lines = []
+        for name, relative in zip(("maven.config", "jvm.config"), relatives):
+            path = posixpath.normpath(posixpath.join(root, relative))
+            present = path in self.files
+            tracked = (
+                present and path not in getattr(self, "untracked_paths", set())
+            ) or path in getattr(self, "removed_paths", set())
+            same = present and tracked and path not in getattr(self, "changed_paths", set())
+            lines.append(
+                "__SAG_MAVEN_CONFIG_STATE__ "
+                f"{name} {'tracked' if tracked else 'untracked'} "
+                f"{'present' if present else 'absent'} {'same' if same else 'differs'}"
+            )
+        return {"success": True, "exit_code": 0, "output": "\n".join(lines) + "\n"}
+
+    def _maven_context(self, command):
+        import base64
+
+        lines = ["__SAG_MAVEN_CONTEXT__"]
+        lines += [
+            f"settings {path}"
+            for path in sorted(self.files)
+            if path.endswith(("/.m2/settings.xml", "/conf/settings.xml"))
+        ]
+        lines += [
+            f"env {name} {base64.b64encode(value.encode()).decode()}"
+            for name, value in sorted(getattr(self, "maven_env", {}).items())
+        ]
+        lines.append("__SAG_MAVEN_CONTEXT_END__")
+        return {"success": True, "exit_code": 0, "output": "\n".join(lines) + "\n"}
 
     def _exact_row_read(self, tokens):
         """Run the receipt's OWN parser, for real, over the reports held here.

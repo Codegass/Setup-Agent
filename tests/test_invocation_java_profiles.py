@@ -138,9 +138,15 @@ def test_removing_or_conflicting_profile_evidence_never_clears_unknown(monkeypat
         )
     elif change == "missing_pin":
         manifest["survey"]["config_fingerprint"] = None
-    assert (
-        run.validator._java_requirements_for_invocation(manifest) == manifest["java_requirements"]
-    )
+    result = dict(run.validator._java_requirements_for_invocation(manifest))
+    # The survey's reading stands; each profile it left open says why the
+    # run's reader stopped before evaluating it.
+    reasons = result.pop("unresolved_reasons")
+    assert result == manifest["java_requirements"]
+    assert set(reasons) == {
+        item for item in manifest["java_requirements"]["unresolved"] if ":profile_activation:" in item
+    }
+    assert all(reasons.values())
 
 
 @pytest.mark.parametrize("args", [None, "-P-other"])

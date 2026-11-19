@@ -3,7 +3,8 @@
 `BuildGraphProofs.prove` counted walks, reuse checks and reuses and wrote
 nothing, so a live run could not show whether the proof was reused. Each
 question now writes one line at the session log's level, and a verified walk
-that keeps no record writes one more saying why.
+that keeps no record, or keeps one whose reuse check is too long to send,
+writes one more saying why.
 """
 
 from __future__ import annotations
@@ -121,7 +122,9 @@ def test_a_walk_with_two_answers_for_one_probe_says_it_keeps_no_record(lines):
     ), lines
 
 
-def test_a_walk_whose_check_would_be_too_long_says_it_keeps_no_record(lines, monkeypatch):
+def test_a_walk_whose_check_would_be_too_long_says_its_record_cannot_be_reused(
+    lines, monkeypatch
+):
     monkeypatch.setattr(forced_build_graph, "_MAX_REUSE_CHECK_COMMAND_CHARS", 100)
     orch = _reactor()
     proofs = forced_build_graph.BuildGraphProofs()
@@ -129,14 +132,17 @@ def test_a_walk_whose_check_would_be_too_long_says_it_keeps_no_record(lines, mon
     assert _ask(proofs, orch).verified
     _ask(proofs, orch)
 
-    kept_none = [line for line in lines if "keeps no record" in line]
-    assert kept_none and re.search(
-        r"the reuse check command would be \d+ characters, above the bound of 100", kept_none[0]
+    said = [line for line in lines if "keeps a record that cannot be reused" in line]
+    assert said and re.search(
+        r"the reuse check command would be \d+ characters, above the bound of 100", said[0]
     )
-    # A record that could never be checked is not kept, so nothing is reused
-    # and no check that could not succeed is counted.
-    assert (proofs.walks, proofs.reuse_checks, proofs.reuses) == (2, 0, 0)
-    assert "answered by a full walk (no record to reuse)" in _question_lines(lines)[-1]
+    # What is recorded is unchanged: the record is kept, its reuse check is
+    # counted and cannot run, and the second question walks again.
+    assert (proofs.walks, proofs.reuse_checks, proofs.reuses) == (2, 1, 0)
+    assert (
+        "answered by a full walk (the reuse check did not run to an answer)"
+        in _question_lines(lines)[-1]
+    )
 
 
 def test_an_unavailable_walk_says_what_it_found(lines):

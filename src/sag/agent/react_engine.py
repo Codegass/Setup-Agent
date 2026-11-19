@@ -41,6 +41,7 @@ from .attempt_policy import (
     forced_test_refusal_receipts,
     has_test_candidate_refresh_receipt,
     required_test_attempt,
+    test_attempt_floor,
     resolve_current_build_receipt_scope,
     resolve_survey_test_candidates,
     run_test_receipts,
@@ -2857,9 +2858,17 @@ class ReActEngine:
         self,
         survey: Callable[[], TestCandidateResolution] | None = None,
     ) -> TestAttemptRequirement | None:
+        return self._test_attempt_floor(survey)[0]
+
+    def _test_attempt_floor(
+        self,
+        survey: Callable[[], TestCandidateResolution] | None = None,
+    ) -> tuple[TestAttemptRequirement | None, str]:
+        """`_missing_required_test_attempt` with the reason none is forced
+        (a key of `attempt_policy.NO_TEST_ATTEMPT_FORCED`)."""
         machine = getattr(self, "phase_machine", None)
         if machine is None or machine.is_complete:
-            return None
+            return None, "not_asked"
         # Outside the test phase of a build that opened a test entry the
         # question does not exist, and its answer was computed only to be
         # discarded (one module-graph walk per turn, in every phase).
@@ -2867,10 +2876,10 @@ class ReActEngine:
             getattr(self, "run_evidence_state", None),
             phase=machine.current_phase,
         ):
-            return None
+            return None, "not_asked"
         resolution = (survey or self._test_candidate_survey())()
         self._last_test_candidate_resolution = resolution
-        return required_test_attempt(
+        return test_attempt_floor(
             getattr(self, "run_evidence_state", None),
             getattr(self, "orchestrator", None),
             phase=machine.current_phase,
@@ -9805,8 +9814,8 @@ class ReActEngine:
         return messages
 
     _ADVISOR_TEST_ENTRY_SECTION = "RECORDED FACTS AT TEST ENTRY"
-    # What the test phase's gate requires, by the kind of action it names.
-    _TEST_GATE_REQUIRES = {
+    # What the forced test attempt still requires, by the kind of action it names.
+    _FORCED_TEST_ATTEMPT_REQUIRES = {
         "build": "one terminal test execution receipt from this test phase",
         "search": "the result of the test run still pending",
         "project": "a refreshed survey of where the tests run",
@@ -9814,12 +9823,16 @@ class ReActEngine:
 
     def _advisor_test_entry_sections(self) -> list:
         """At the test phase's entry consult only: what the run has established
-        about the test command and what the test phase's gate requires to close.
+        about the test command, and whether the harness still forces a test
+        attempt in this phase (the floor the test phase's gate starts from;
+        the gate also grades completion and the task, which is not stated
+        here).
 
         The build phase's last receipt (command, exit, test counts) is already
         in the evidence digest; these two are not, so without them the advisor
-        asks the worker to find out again what the run has recorded. Every
-        other consult gets nothing from here.
+        asks the worker to find out again what the run has recorded. When the
+        question is not asked, nothing is said of it. Every other consult gets
+        nothing from here.
         """
         trigger = getattr(self, "_active_advisor_trigger", None) or {}
         phase = str(getattr(getattr(self, "phase_machine", None), "current_phase", "") or "")
@@ -9837,21 +9850,26 @@ class ReActEngine:
                 facts["survey_test_command"] = line
         except Exception as exc:
             logger.debug(f"test-entry survey facts unavailable: {exc}")
+        from .attempt_policy import NO_TEST_ATTEMPT_FORCED
+
         try:
-            requirement = self._missing_required_test_attempt()
+            requirement, why = self._test_attempt_floor()
         except Exception as exc:
-            logger.debug(f"test-entry gate requirement unavailable: {exc}")
+            logger.debug(f"test-entry forced test attempt unavailable: {exc}")
         else:
-            if requirement is None:
-                facts["test_phase_gate"] = {"still_requires": None}
-            else:
-                facts["test_phase_gate"] = {
-                    "still_requires": self._TEST_GATE_REQUIRES.get(
+            if requirement is not None:
+                facts["forced_test_attempt"] = {
+                    "still_requires": self._FORCED_TEST_ATTEMPT_REQUIRES.get(
                         str(requirement.required_action.get("tool")),
                         "the action named here",
                     ),
                     "required_action": requirement.action_text(),
                     "reason_code": requirement.reason_code,
+                }
+            elif why in NO_TEST_ATTEMPT_FORCED and why != "not_asked":
+                facts["forced_test_attempt"] = {
+                    "still_requires": None,
+                    "because": NO_TEST_ATTEMPT_FORCED[why],
                 }
         if not facts:
             return []

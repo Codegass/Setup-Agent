@@ -2852,10 +2852,11 @@ class MavenTool(BaseTool):
             # A release below the pin is never the answer to it.
             line = ".".join(exact.split(".")[:2]) if exact else None
             matcher = ToolchainManager(None)
+            on_line = installable_on_line_not_below(exact) if exact else ()
             nearest = next(
                 (
                     candidate
-                    for candidate in (installable_on_line_not_below(exact) if exact else ())
+                    for candidate in on_line
                     if not readable or matcher.matches_requirement(candidate, requirement)
                 ),
                 None,
@@ -2865,6 +2866,16 @@ class MavenTool(BaseTool):
                 reason = (
                     f"the project's Maven wrapper names {pinned}, which this harness does "
                     f"not install, so the nearest {line} release not below it was installed"
+                )
+            elif on_line:
+                # The harness has releases of the line not below the pin; the
+                # POM's range is what excludes them.
+                reason = (
+                    f"the project's Maven wrapper names {pinned}, which this harness does "
+                    f"not install, and the {line} releases not below it "
+                    f"({', '.join(on_line)}) are outside the Maven range "
+                    f"{requirement.raw} the project's pom.xml states, so the default "
+                    "was installed"
                 )
             elif line:
                 reason = (
@@ -2881,9 +2892,14 @@ class MavenTool(BaseTool):
             # bound) refuses every version, so it says nothing about which
             # distribution fits: the floor above stands, the route is not
             # asked to check the range, and the answer says it was not read.
+            installed = (
+                "the default was installed"
+                if floor == MAVEN_PROVISION_VERSION
+                else f"{maven_distribution_for_floor(floor) or floor} was installed"
+            )
             unread = (
                 f"the project's pom.xml states the Maven range {requirement.raw}, which this "
-                "harness cannot read, so the default was installed without checking it"
+                f"harness cannot read, so {installed} without checking it"
             )
             return floor, None, (f"{reason}; {unread}" if reason else unread), requirement
         if requirement is not None:

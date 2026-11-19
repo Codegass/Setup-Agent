@@ -1069,6 +1069,42 @@ def required_test_attempt(
     validator: Any = None,
 ) -> TestAttemptRequirement | None:
     """Return the exact missing harness action, or ``None`` when closure is legal."""
+    return test_attempt_floor(
+        state,
+        orchestrator,
+        phase=phase,
+        attempt_id=attempt_id,
+        resolution=resolution,
+        validator=validator,
+    )[0]
+
+
+# Why `test_attempt_floor` forces no test action, by its code.
+NO_TEST_ATTEMPT_FORCED = {
+    "not_asked": "the test-closure question is not asked in this phase",
+    "recorded_test_execution": "a recorded test execution already discharges it",
+    "tests_ran_without_coordinates": (
+        "the survey's test coordinates are not available, and this run already holds a "
+        "test receipt"
+    ),
+    "survey_refreshed": "the survey's test coordinates are not available after its refresh",
+    "terminal_test_receipt": "a terminal test receipt of this test phase discharges it",
+    "forced_action_refused": "the harness refused the forced test action in this test phase",
+}
+
+
+def test_attempt_floor(
+    state: RunEvidenceState | None,
+    orchestrator: Any,
+    *,
+    phase: str | None,
+    attempt_id: str | None,
+    resolution: TestCandidateResolution | None = None,
+    validator: Any = None,
+) -> tuple[TestAttemptRequirement | None, str]:
+    """(The exact missing harness action, "") or (None, why none is forced:
+    a key of `NO_TEST_ATTEMPT_FORCED`). The same decision as
+    `required_test_attempt`, with its reason kept."""
     resolved = test_closure_survey(
         state,
         orchestrator,
@@ -1076,7 +1112,7 @@ def required_test_attempt(
         resolution=resolution,
     )
     if resolved is None or state is None:
-        return None
+        return None, "not_asked"
     # Current terminal evidence can discharge an attempt even if a subsequent
     # survey cannot resolve a new dispatch. This does not authorize another run.
     summary_reader = getattr(validator, "_test_execution_receipt_summary", None)
@@ -1087,7 +1123,7 @@ def required_test_attempt(
             # Evidence that cannot grade a completed call must not erase the
             # call itself and force a fresh, survey-default test command.
             # The phase gate still checks completion and the fixed task.
-            return None
+            return None, "recorded_test_execution"
     if resolved.status != "available":
         # An unresolvable coordinate cannot un-run a test that already ran.
         # Without candidates there is nothing to bind a receipt to, so the
@@ -1095,9 +1131,9 @@ def required_test_attempt(
         # reach a terminal runner? If it did, closure is legal and the forced
         # survey refresh has nothing left to establish.
         if run_test_receipts(state, project_root=resolved.project_root):
-            return None
+            return None, "tests_ran_without_coordinates"
         if has_test_candidate_refresh_receipt(state, attempt_id=attempt_id):
-            return None
+            return None, "survey_refreshed"
         return TestAttemptRequirement(
             root=resolved.project_root,
             system=None,
@@ -1106,18 +1142,18 @@ def required_test_attempt(
                 "params": {"action": "analyze"},
             },
             reason_code=resolved.status,
-        )
+        ), ""
     candidates = resolved.candidates
     primary = resolved.primary
     gate_candidates = (primary,) if primary is not None else candidates
     if terminal_test_receipts(state, attempt_id=attempt_id, candidates=gate_candidates):
-        return None
+        return None, "terminal_test_receipt"
     if forced_test_refusal_receipts(
         state,
         attempt_id=attempt_id,
         candidates=gate_candidates,
     ):
-        return None
+        return None, "forced_action_refused"
     pending = _pending_test_dispatches(
         state,
         attempt_id=attempt_id,
@@ -1138,8 +1174,8 @@ def required_test_attempt(
             },
             reason_code="pending_test_poll_required",
             parent_execution_id=observation.execution_id,
-        )
-    return primary if primary is not None else candidates[0]
+        ), ""
+    return (primary if primary is not None else candidates[0]), ""
 
 
 _LOCAL_PREREQUISITE_SIGNATURES = (
@@ -1828,6 +1864,8 @@ __all__ = [
     "local_prerequisite_signature",
     "provisioned_clone_root",
     "required_test_attempt",
+    "NO_TEST_ATTEMPT_FORCED",
+    "test_attempt_floor",
     "resolve_current_build_receipt_scope",
     "has_test_candidate_refresh_receipt",
     "forced_test_refusal_receipts",

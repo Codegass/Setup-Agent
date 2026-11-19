@@ -144,3 +144,71 @@ def test_no_pin_is_unchanged():
 
     assert orch.maven.downloads == [MAVEN_PROVISION_VERSION]
     assert "Maven wrapper names" not in result.output
+
+
+# --- after review: the sentence names what excluded the pin's line, and what was installed ---
+
+
+def test_a_pom_range_that_excludes_every_release_of_the_pins_line_says_so():
+    # 3.9.16 is installable and not below the pin; the POM's range is what
+    # excludes it, and the default lies inside the range.
+    pin, pom_range = "3.9.14", "[3.6.3,3.9.12]"
+    on_line = [
+        version
+        for version in installable_maven_distributions()
+        if maven_version_tuple(version)[:2] == (3, 9)
+        and maven_version_tuple(version) >= maven_version_tuple(pin)
+    ]
+    on_line.sort(key=maven_version_tuple)
+    assert on_line and maven_version_tuple(MAVEN_PROVISION_VERSION) <= (3, 9, 12)
+    orch = NoMavenOrchestrator(
+        wrapper="EXECUTABLE", properties=_wrapper(pin), pom=_enforcer_pom(pom_range)
+    )
+
+    result = _tool(orch, installed_version=MAVEN_PROVISION_VERSION).execute(
+        command="test", working_directory=PROJECT, use_wrapper=False
+    )
+
+    assert orch.maven.downloads == [MAVEN_PROVISION_VERSION]
+    assert (
+        f"the project's Maven wrapper names {pin}, which this harness does not install, and "
+        f"the 3.9 releases not below it ({', '.join(on_line)}) are outside the Maven range "
+        f"{pom_range} the project's pom.xml states, so the default was installed"
+    ) in result.output
+    assert "installs no 3.9 release" not in result.output
+
+
+def test_an_unreadable_pom_range_names_the_release_that_was_installed():
+    pin, pom_range = "3.9.14", "[${maven.min},)"
+    expected = _expected(pin)
+    orch = NoMavenOrchestrator(
+        wrapper="EXECUTABLE", properties=_wrapper(pin), pom=_enforcer_pom(pom_range)
+    )
+
+    result = _tool(orch, installed_version=expected).execute(
+        command="test", working_directory=PROJECT, use_wrapper=False
+    )
+
+    assert orch.maven.downloads == [expected]
+    assert (
+        f"the project's Maven wrapper names {pin}, which this harness does not install, so "
+        "the nearest 3.9 release not below it was installed; the project's pom.xml states "
+        f"the Maven range {pom_range}, which this harness cannot read, so {expected} was "
+        "installed without checking it"
+    ) in result.output
+    assert "the default was installed" not in result.output
+
+
+def test_a_qualified_pin_gets_the_default_and_says_it_is_not_installed():
+    pin = "4.0.0-rc-4"
+    orch = NoMavenOrchestrator(wrapper="EXECUTABLE", properties=_wrapper(pin))
+
+    result = _tool(orch, installed_version=MAVEN_PROVISION_VERSION).execute(
+        command="test", working_directory=PROJECT, use_wrapper=False
+    )
+
+    assert orch.maven.downloads == [MAVEN_PROVISION_VERSION]
+    assert (
+        f"the project's Maven wrapper names {pin}, which is not a Maven this harness "
+        "installs, so the default was installed"
+    ) in result.output

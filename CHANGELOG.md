@@ -8,6 +8,51 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### Maven profiles, the wrapper pin and the test-entry advisor, after review (2026-11-19)
+
+- **A profile is decided from the command only when the command is known in
+  full.** The reader now keeps a profile "not confirmed" when the last Maven
+  build did not build the root pom.xml from the project root (a module
+  directory, or `-f` to a module), names a settings file (`-s`, `-gs`), has
+  words before Maven (`MAVEN_ARGS=...`, `env`), or when a settings file in
+  the container selects or defines profiles, or `MAVEN_ARGS`, `MAVEN_OPTS`,
+  `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS` or `JDK_JAVA_OPTIONS` can add
+  profiles or properties. Before, each of these was read as "nothing
+  selected", and a profile the build may have used was dropped.
+- **`.mvn` config files count only as the pinned commit has them.**
+  `.mvn/maven.config` and `.mvn/jvm.config` are read only when they hold
+  the pinned commit's bytes, and from the build's own launcher directory; a
+  `.mvn` above the project root is not read. In `jvm.config` a bare `-Dname`
+  is the empty string, as the JVM sets it, not "true".
+- **Maven's own forms.** `-P+name` selects the profile; `-P?name` is not read.
+  A `<jdk>` range with a space in it is not read. A `<file>` condition of a
+  build with modules stays open, since Maven tests it in each module's
+  directory, and so does a path written with `${project.basedir}`. An
+  `activeByDefault` profile stays open while the command is not known in
+  full.
+- **Every open profile says why.** When the reader stops before evaluating
+  (no Maven build recorded, a build that had not finished, another
+  configuration or commit, a changed configuration, a selection it cannot
+  read), the report now names that, for example "the project's build
+  configuration has changed since the survey". iotdb's '.java-17-and-above'
+  is a JDK-only activation that the reader already decided; its run stopped
+  at one of these checks, which the records do not name, so iotdb is not
+  shown fixed by this change. Of the six recorded cases only mug changes
+  outcome.
+- **The wrapper sentence names what excluded the pin.** When the pin's
+  line has releases not below the pin but the POM's range excludes them,
+  the sentence names them and the range. When the range cannot be read,
+  it names the release that was installed instead of "the default".
+- **The advisor's fact is the forced test attempt, not the gate.** The
+  test-entry fact is now `forced_test_attempt`: what the harness still
+  forces, or why it forces nothing (for example "a terminal test receipt of
+  this test phase discharges it"); it is left out when the question is not
+  asked. About 77 tokens for an imaging-shaped consult, 35 when nothing is
+  forced.
+- **A record too long to check is kept again.** As before the change, a
+  verified proof whose reuse check would be too long to send keeps its
+  record; the log line says the record cannot be reused.
+
 ### Maven profiles, the wrapper's Maven pin, the test-entry advisor (2026-11-19)
 
 - **A Maven profile is evaluated as Maven evaluates it.** Six green dev3
@@ -44,8 +89,8 @@ three cannot describe the same run differently.
   line per question: a full walk (asked fresh, after a reuse check found the
   tree changed or could not answer, or with no record), or a reuse; the
   recorded probes, the seconds, and the running totals. A verified walk that
-  keeps no record says why; a record whose reuse check would be too long to
-  send is no longer kept, since it could never be reused.
+  keeps no record says why, and one whose record's reuse check would be too
+  long to send says that its record cannot be reused.
 
 ### SAG's own time per run, after the review check (2026-11-19)
 

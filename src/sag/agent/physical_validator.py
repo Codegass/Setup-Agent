@@ -4658,6 +4658,11 @@ class PhysicalValidator:
         when it reproduces every surveyed Java fact; inherited or otherwise
         unresolved inputs keep their original uncertainty.
         """
+        from sag.tools.internal.java_versions import (
+            requirements_kept_open,
+            resolve_maven_java_requirements,
+        )
+
         requirements = manifest["java_requirements"]
         if not isinstance(requirements, Mapping) or not requirements.get("unresolved"):
             return requirements
@@ -4665,31 +4670,48 @@ class PhysicalValidator:
         root = survey.get("project_path")
         fingerprint = survey.get("config_fingerprint")
         if not root or not fingerprint or not survey.get("target_sha"):
-            return requirements
+            return requirements_kept_open(
+                requirements, "the survey recorded no configuration fingerprint or pinned commit"
+            )
         receipts = self._current_scoped_receipts(root)
         candidates = [row for row in receipts or () if row.get("tool") == "maven"]
         if not candidates:
-            return requirements
+            return requirements_kept_open(
+                requirements, "no Maven build of this run under the project root was recorded"
+            )
         latest = max(candidates, key=self._receipt_sequence)
-        if (
-            not _dispatch_terminated(latest)
-            or latest.get("config_fingerprint") != fingerprint
-            or latest.get("target_sha") != survey["target_sha"]
-        ):
-            return requirements
-        selection = self._recorded_maven_profile_selection(
-            root,
-            receipt_records=[
-                {
-                    "tool": "maven",
-                    "command": latest.get("argv"),
-                    "working_dir": latest.get("actual_cwd") or latest.get("working_directory"),
-                }
-            ],
-        )
+        if not _dispatch_terminated(latest):
+            return requirements_kept_open(requirements, "the last Maven build had not finished")
+        if latest.get("config_fingerprint") != fingerprint:
+            return requirements_kept_open(
+                requirements,
+                "the last Maven build ran on a build configuration other than the surveyed one",
+            )
+        if latest.get("target_sha") != survey["target_sha"]:
+            return requirements_kept_open(
+                requirements, "the last Maven build ran on a commit other than the surveyed one"
+            )
+        record = {
+            "tool": "maven",
+            "command": latest.get("argv"),
+            "working_dir": latest.get("actual_cwd") or latest.get("working_directory"),
+        }
+        selection = self._recorded_maven_profile_selection(root, receipt_records=[record])
         if selection.conflicts or selection.conservative:
-            return requirements
-        from sag.tools.internal.java_versions import resolve_maven_java_requirements
+            return requirements_kept_open(
+                requirements, "the profiles the last Maven build selected could not be read"
+            )
+        # The command's -D properties, and with them the claim that the
+        # command is known in full, only for a build of the root pom.xml: the
+        # selection above ignores the -P of any other build, so reading its -D
+        # as the whole command would decide a profile it selected as not.
+        binding, _tokens, _launcher = self._maven_receipt_binding(dict(record), root)
+        if binding is True:
+            properties, gap = self._maven_receipt_properties(latest.get("argv"))
+        else:
+            properties, gap = None, (
+                "the last Maven build did not build the root pom.xml from the project root"
+            )
 
         jdk = latest.get("effective_jdk") or {}
         dispatch_runtime = (jdk.get("provenance") or {}).get("dispatch_runtime") or {}
@@ -4703,29 +4725,60 @@ class PhysicalValidator:
             ),
             disabled_profiles=selection.disabled,
             enabled_profiles=selection.enabled,
-            command_properties=self._maven_receipt_properties(latest.get("argv")),
+            command_properties=properties,
+            command_gap=gap,
+            launcher_dir=selection.working_dir,
+            executable=self._maven_receipt_executable(latest.get("argv")),
         )
 
     @staticmethod
-    def _maven_receipt_properties(argv: Any) -> Optional[Dict[str, str]]:
-        """The ``-D`` properties of one Maven receipt's command, or None when
-        the command is not one Maven invocation SAG can read in full."""
-        from sag.tools.internal.maven_profile_activation import maven_command_properties
-
+    def _maven_receipt_executable(argv: Any) -> Optional[str]:
         try:
             tokens = shlex.split(str(argv or ""))
         except ValueError:
             return None
+        return tokens[0] if tokens and posixpath.basename(tokens[0]) in {"mvn", "mvnw"} else None
+
+    @staticmethod
+    def _maven_receipt_properties(argv: Any) -> Tuple[Optional[Dict[str, str]], str]:
+        """(The ``-D`` properties of one Maven receipt's command, "") or
+        (None, why the command is not one Maven invocation SAG can read in
+        full)."""
+        from sag.tools.internal.maven_profile_activation import (
+            maven_command_properties,
+            maven_settings_option,
+        )
+
+        unreadable = "the last Maven build's command could not be read in full"
+        try:
+            tokens = shlex.split(str(argv or ""))
+        except ValueError:
+            return None, unreadable
         if any(token in {"&&", "||", ";", "|", "&"} for token in tokens):
-            return None
+            return None, unreadable
         executables = [
             index
             for index, token in enumerate(tokens)
             if posixpath.basename(token) in {"mvn", "mvnw"}
         ]
         if len(executables) != 1:
-            return None
-        return maven_command_properties(tokens[executables[0] + 1 :])
+            return None, unreadable
+        if executables[0] != 0:
+            # An assignment (MAVEN_ARGS=-P...), `env` or another wrapper before
+            # Maven can add to what Maven reads.
+            return None, (
+                f"the last Maven build's command starts with '{tokens[0]}', which SAG does not read"
+            )
+        arguments = tokens[executables[0] + 1 :]
+        settings = maven_settings_option(arguments)
+        if settings:
+            return None, (
+                f"the last Maven build names the settings file '{settings}', which SAG does not read"
+            )
+        properties = maven_command_properties(arguments)
+        if properties is None:
+            return None, "the properties the last Maven build sets could not be read"
+        return properties, ""
 
     def _collect_env_conflicts(self) -> List[str]:
         """Runtime conflicts use the same declared constraints as preflight.
@@ -7589,24 +7642,18 @@ class PhysicalValidator:
     def _parse_maven_profile_values(
         values: List[str],
     ) -> Optional[Tuple[frozenset[str], frozenset[str]]]:
+        from sag.tools.internal.maven_profile_activation import maven_profile_item
+
         enabled: set[str] = set()
         disabled: set[str] = set()
         for value in values:
             for raw_item in value.split(","):
-                item = raw_item.strip()
-                if not item:
+                # One reading for the command line and `.mvn/maven.config`:
+                # `+name` selects, `?name` and the unusual are not read.
+                parsed = maven_profile_item(raw_item)
+                if parsed is None:
                     return None
-                target = enabled
-                if item[0] in {"!", "-"}:
-                    target = disabled
-                    item = item[1:]
-                if (
-                    not item
-                    or item[0] in {"!", "-"}
-                    or any(char.isspace() or char in "\x00\r\n," for char in item)
-                ):
-                    return None
-                target.add(item)
+                (disabled if parsed[1] else enabled).add(parsed[0])
         if enabled & disabled:
             return None
         return frozenset(enabled), frozenset(disabled)

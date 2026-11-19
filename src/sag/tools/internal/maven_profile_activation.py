@@ -22,14 +22,18 @@ The rules it follows, all Maven's own:
   system properties second; a value names what the property must equal, a
   ``!`` before it negates that, and with no value the property must be set
   (or, with ``!`` before the name, not set);
-* ``<file>`` tests ``exists`` (or else ``missing``) after ``${basedir}`` and
-  ``${project.basedir}`` are replaced by the POM's directory.
+* ``<file>`` tests ``exists`` (or else ``missing``) after ``${basedir}`` is
+  replaced by the POM's directory.
 
 What SAG does not hold stays not known: the JDK when no build named it, a
 property no source SAG reads sets or could set, the operating system, a file
-whose existence SAG cannot read, and profiles selected through Maven's
-``settings.xml``, which SAG does not read (as the module-graph reader does
-not).
+whose existence SAG cannot read, a ``<file>`` condition of a POM whose build
+has modules (Maven tests it in each module's own directory), a path written
+with ``${project.basedir}`` (Maven lines before 3.9 do not replace it), and a
+build whose command SAG cannot read in full. The caller says when the command
+is not known in full, and why (``MavenActivationFacts.command_gap``): a
+settings file, an environment variable or a config file that can add profiles
+or properties SAG does not read.
 """
 
 from __future__ import annotations
@@ -89,7 +93,9 @@ class MavenActivationFacts:
     ones a project file SAG read sets (``.mvn/jvm.config``); ``java.version``
     and the specification versions come from ``java_version``.
     ``file_exists`` answers True, False or None (not known) for an absolute
-    path.
+    path; the run's own reader answers only True or None. ``command_gap``
+    says, in plain words, why the command is not known in full when it is
+    not.
     """
 
     java_version: Optional[str] = None
@@ -100,6 +106,10 @@ class MavenActivationFacts:
     system_properties: Mapping[str, str] = field(default_factory=dict)
     os: Optional[MavenOsFacts] = None
     file_exists: Optional[Callable[[str], Optional[bool]]] = None
+    command_gap: str = ""
+
+    def command_unknown(self) -> str:
+        return self.command_gap or "the build command is not known"
 
 
 @dataclass(frozen=True)
@@ -146,17 +156,21 @@ def _relation(value: str, bound: str, closed: bool, *, left: bool) -> Optional[i
 
 
 def _jdk_range_matches(raw: str, version: str) -> Optional[bool]:
+    # Maven does not trim inside a range: a bound with a space is one it
+    # cannot read (3.9 then leaves the profile inactive, with a warning), so it
+    # is not one SAG reads either.
+    if any(character.isspace() for character in raw):
+        return None
     bounds: List[Tuple[str, bool]] = []
     for token in raw.split(","):
-        token = token.strip()
         if token.startswith("["):
-            bounds.append((token[1:].strip(), True))
+            bounds.append((token[1:], True))
         elif token.startswith("("):
-            bounds.append((token[1:].strip(), False))
+            bounds.append((token[1:], False))
         elif token.endswith("]"):
-            bounds.append((token[:-1].strip(), True))
+            bounds.append((token[:-1], True))
         elif token.endswith(")"):
-            bounds.append((token[:-1].strip(), False))
+            bounds.append((token[:-1], False))
         elif not token:
             bounds.append(("", False))
         else:
@@ -207,7 +221,9 @@ def _java_specification_version(version: str) -> Optional[str]:
 def _property_value(name: str, facts: MavenActivationFacts) -> Tuple[Optional[str], bool, str]:
     """(value or None when it is not set, whether that is known, what was missing)."""
     if facts.user_properties is None:
-        return None, False, "the build command's properties are not known"
+        return None, False, (
+            facts.command_gap or "the build command's properties are not known"
+        )
     if name in facts.user_properties:
         return facts.user_properties[name], True, ""
     if name in facts.system_properties:
@@ -289,7 +305,11 @@ def os_activation_matches(
 
 
 def file_activation_matches(
-    element: ET.Element, facts: MavenActivationFacts, basedir: Optional[str]
+    element: ET.Element,
+    facts: MavenActivationFacts,
+    basedir: Optional[str],
+    *,
+    has_modules: bool = False,
 ) -> Tuple[Optional[bool], str]:
     tests = {_local(child): _text(child) for child in element}
     exists = tests.get("exists", "")
@@ -297,9 +317,18 @@ def file_activation_matches(
     raw, wants_existence = (exists, True) if exists else (missing, False)
     if not raw:
         return None, "its file condition names no file"
+    if has_modules:
+        # The modules inherit the profile, and Maven tests the condition in
+        # each module's own directory, not only in this POM's.
+        return None, (
+            f"the build has modules, and Maven tests whether '{raw}' exists in "
+            "each module's own directory"
+        )
     path = raw
     if basedir:
-        path = path.replace("${project.basedir}", basedir).replace("${basedir}", basedir)
+        # Only ${basedir}: Maven lines before 3.9 leave ${project.basedir}
+        # unreplaced here, so which path was tested depends on the line.
+        path = path.replace("${basedir}", basedir)
     if "${" in path:
         return None, f"whether '{raw}' exists is not known"
     if not path.startswith("/"):
@@ -317,7 +346,10 @@ def file_activation_matches(
 
 
 def _conditions(
-    activation: ET.Element, facts: MavenActivationFacts, basedir: Optional[str]
+    activation: ET.Element,
+    facts: MavenActivationFacts,
+    basedir: Optional[str],
+    has_modules: bool = False,
 ) -> Tuple[bool, Optional[bool], str]:
     """(has a condition, whether all hold or None, what was missing)."""
     seen: Dict[str, int] = {}
@@ -338,7 +370,9 @@ def _conditions(
         elif kind == "os":
             holds, missing = os_activation_matches(child, facts)
         elif kind == "file":
-            holds, missing = file_activation_matches(child, facts, basedir)
+            holds, missing = file_activation_matches(
+                child, facts, basedir, has_modules=has_modules
+            )
         else:
             holds, missing = None, f"its '{kind}' condition is not one SAG evaluates"
         if holds is False:
@@ -355,8 +389,13 @@ def decide_pom_profiles(
     facts: MavenActivationFacts,
     *,
     basedir: Optional[str] = None,
+    has_modules: bool = False,
 ) -> Dict[int, ProfileDecision]:
-    """Each profile of ONE POM, keyed by ``id()`` of its element."""
+    """Each profile of ONE POM, keyed by ``id()`` of its element.
+
+    ``has_modules`` says the POM's build has modules, which inherit its
+    profiles: a ``<file>`` condition is then not decided from this POM's
+    directory alone."""
     decisions: Dict[int, ProfileDecision] = {}
     defaults: List[ET.Element] = []
     possibly_active: List[str] = []
@@ -375,7 +414,7 @@ def decide_pom_profiles(
             for child in activation
         )
         found, holds, missing = (
-            _conditions(activation, facts, basedir)
+            _conditions(activation, facts, basedir, has_modules)
             if activation is not None
             else (False, False, "")
         )
@@ -392,7 +431,7 @@ def decide_pom_profiles(
             decisions[id(profile)] = ProfileDecision(
                 UNKNOWN,
                 "it is active only when the build selects it by name, "
-                "and the build command is not known",
+                f"and {facts.command_unknown()}",
             )
         else:
             decisions[id(profile)] = ProfileDecision(INACTIVE)
@@ -402,16 +441,18 @@ def decide_pom_profiles(
     for profile in defaults:
         if decisions.get(id(profile), ProfileDecision(UNKNOWN)).state == ACTIVE:
             continue
+        if not facts.command_known:
+            # The part of the command SAG does not know may select this
+            # profile by name, or another of its POM.
+            decisions[id(profile)] = ProfileDecision(
+                UNKNOWN,
+                "it is active by default unless another profile of its POM is "
+                f"active, and {facts.command_unknown()}",
+            )
+            continue
         if active_elsewhere:
             if id(profile) not in decisions:
                 decisions[id(profile)] = ProfileDecision(INACTIVE)
-            continue
-        if not facts.command_known:
-            decisions[id(profile)] = ProfileDecision(
-                UNKNOWN,
-                "it is active by default unless the build selects another profile "
-                "of its POM, and the build command is not known",
-            )
             continue
         others = [
             other
@@ -443,10 +484,14 @@ def _quoted(names: List[str]) -> str:
 # --- the build command -----------------------------------------------------------
 
 
-def maven_command_properties(tokens: Iterable[str]) -> Optional[Dict[str, str]]:
+def maven_command_properties(
+    tokens: Iterable[str], *, bare_value: str = "true"
+) -> Optional[Dict[str, str]]:
     """The ``-D`` properties of Maven arguments, or None when one cannot be read.
 
-    ``-Dname`` sets ``name`` to ``true``, as Maven does.
+    ``-Dname`` sets ``name`` to ``true`` on Maven's command line and in
+    ``.mvn/maven.config``, as Maven does. In ``.mvn/jvm.config`` the words go
+    to the JVM, where ``-Dname`` sets the empty string: pass ``bare_value=""``.
     """
     properties: Dict[str, str] = {}
     tokens = list(tokens)
@@ -471,7 +516,7 @@ def maven_command_properties(tokens: Iterable[str]) -> Optional[Dict[str, str]]:
         name, separator, value = definition.partition("=")
         if not name.strip():
             return None
-        properties[name] = value if separator else "true"
+        properties[name] = value if separator else bare_value
     return properties
 
 
@@ -512,18 +557,52 @@ def maven_config_profiles(arguments: Iterable[str]) -> Optional[Tuple[frozenset,
         if value is None:
             continue
         for item in value.split(","):
-            item = item.strip()
-            if not item:
+            parsed = maven_profile_item(item)
+            if parsed is None:
                 return None
-            target = enabled
-            if item[0] in {"!", "-"}:
-                target, item = disabled, item[1:]
-            elif item[0] == "+":
-                item = item[1:]
-            if not item:
-                return None
-            target.add(item)
+            (disabled if parsed[1] else enabled).add(parsed[0])
     return frozenset(enabled), frozenset(disabled)
+
+
+def maven_profile_item(item: str) -> Optional[Tuple[str, bool]]:
+    """One name of a ``-P`` list as Maven reads it: (name, deselected), or
+    None when it is not one SAG reads.
+
+    ``+name`` selects, ``!name`` and ``-name`` deselect. ``?name`` (Maven 4's
+    optional selection) and anything else unusual are not read.
+    """
+    item = item.strip()
+    if not item:
+        return None
+    deselected = item[0] in {"!", "-"}
+    if item[0] in {"!", "-", "+"}:
+        item = item[1:]
+    if (
+        not item
+        or item[0] in {"!", "-", "+", "?"}
+        or any(char.isspace() or char in "\x00\r\n,?" for char in item)
+    ):
+        return None
+    return item, deselected
+
+
+_SETTINGS_OPTIONS = ("-s", "--settings", "-gs", "--global-settings")
+
+
+def maven_settings_option(tokens: Iterable[str]) -> Optional[str]:
+    """The settings file Maven arguments name (``-s``, ``-gs`` and their long
+    forms), "" when they name none. A settings file can select POM profiles
+    and set the properties their activation reads, which SAG does not read."""
+    tokens = list(tokens)
+    for index, token in enumerate(tokens):
+        if token in _SETTINGS_OPTIONS:
+            return tokens[index + 1] if index + 1 < len(tokens) else token
+        for option in ("--settings=", "--global-settings="):
+            if token.startswith(option):
+                return token[len(option) :] or token
+        if token.startswith("-gs") or (token.startswith("-s") and len(token) > 2):
+            return token[3:] if token.startswith("-gs") else token[2:]
+    return ""
 
 
 __all__ = [
@@ -539,6 +618,8 @@ __all__ = [
     "maven_command_properties",
     "maven_config_arguments",
     "maven_config_profiles",
+    "maven_profile_item",
+    "maven_settings_option",
     "os_activation_matches",
     "property_activation_matches",
 ]

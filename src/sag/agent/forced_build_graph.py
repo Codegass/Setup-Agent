@@ -1012,15 +1012,16 @@ class BuildGraphProofs:
                     f"Module-graph proof for {question} keeps no record: one probe got "
                     "two answers during the walk"
                 )
-            elif length > _MAX_REUSE_CHECK_COMMAND_CHARS:
-                # A record whose check cannot be sent could never be reused.
-                logger.info(
-                    f"Module-graph proof for {question} keeps no record: the reuse check "
-                    f"command would be {length} characters, above the bound of "
-                    f"{_MAX_REUSE_CHECK_COMMAND_CHARS}"
-                )
             elif recorded:
+                # Recorded as before. A record whose check is too long to send
+                # is kept too, but no reuse check of it can run: say so.
                 self._records[key] = _ProofRecord(orchestrator, boundary, recorded)
+                if length > _MAX_REUSE_CHECK_COMMAND_CHARS:
+                    logger.info(
+                        f"Module-graph proof for {question} keeps a record that cannot be "
+                        f"reused: the reuse check command would be {length} characters, "
+                        f"above the bound of {_MAX_REUSE_CHECK_COMMAND_CHARS}"
+                    )
         self._log_question(
             question,
             f"a full walk ({why})"
