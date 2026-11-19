@@ -508,13 +508,31 @@ def maven_java_requirements(
     disabled_profiles: frozenset[str] = frozenset(),
     enabled_profiles: frozenset[str] = frozenset(),
     runtime_version: str | None = None,
+    activation: Any = None,
 ) -> Dict[str, Any]:
     """Preserve declared runtime bounds and compiler requirements with their source.
 
-    Explicit selections and simple JDK-only activation can be resolved.
-    Other activation, remote parents, toolchain selection and arbitrary
-    interpolation remain explicit unresolved facts.
+    Each profile's activation is evaluated as Maven evaluates it
+    (`maven_profile_activation`), from what is known about the build:
+    ``activation`` (a `MavenActivationFacts`) when the caller holds the build
+    command, else only the explicit selections and the JDK given here. A
+    profile whose activation cannot be evaluated, remote parents, toolchain
+    selection and arbitrary interpolation remain explicit unresolved facts;
+    with ``activation`` given, ``unresolved_reasons`` says for each open
+    profile which fact was missing.
     """
+    from .maven_profile_activation import (
+        ACTIVE,
+        INACTIVE,
+        MavenActivationFacts,
+        decide_pom_profiles,
+    )
+
+    facts = activation or MavenActivationFacts(
+        java_version=runtime_version,
+        enabled_profiles=frozenset(enabled_profiles),
+        disabled_profiles=frozenset(disabled_profiles),
+    )
     result: Dict[str, Any] = {
         "runtime": [],
         "compiler_release": None,
@@ -522,6 +540,7 @@ def maven_java_requirements(
         "compiler_toolchain": False,
         "unresolved": [],
     }
+    reasons: Dict[str, str] = {}
     for content, location in poms:
         try:
             root = ET.fromstring(content)
@@ -532,31 +551,22 @@ def maven_java_requirements(
             element.tag = element.tag.rsplit("}", 1)[-1]
         profiles = root.find("./profiles")
         active_profiles = []
+        open_reasons: Dict[int, str] = {}
         if profiles is not None:
-            for profile in list(profiles):
-                name = (profile.findtext("id") or "").strip()
-                activation = profile.find("activation")
-                applies = None
-                if name in enabled_profiles:
-                    applies = True
-                elif (
-                    runtime_version
-                    and activation is not None
-                    and [e.tag for e in activation] == ["jdk"]
-                ):
-                    raw = (activation.findtext("jdk") or "").strip()
-                    # Maven's bare JDK activation is a prefix, unlike an
-                    # Enforcer lower bound. Qualified/compound values stay unknown.
-                    if raw.startswith(("[", "(")):
-                        applies = java_constraint_matches(raw, runtime_version)
-                    elif re.fullmatch(r"!?\d+(?:\.\d+)*", raw):
-                        applies = runtime_version.startswith(raw.lstrip("!"))
-                        if raw.startswith("!"):
-                            applies = not applies
-                if name in disabled_profiles or applies is False:
+            members = [profile for profile in list(profiles) if profile.tag == "profile"]
+            decisions = decide_pom_profiles(
+                members,
+                facts,
+                basedir=location.rsplit("/", 1)[0] if "/" in location else None,
+            )
+            for profile in members:
+                decision = decisions[id(profile)]
+                if decision.state == INACTIVE:
                     profiles.remove(profile)
-                elif applies is True:
+                elif decision.state == ACTIVE:
                     active_profiles.append(profile)
+                else:
+                    open_reasons[id(profile)] = decision.reason
         # Resolve only one local, unconditional literal property. This covers
         # <release>${javaVersion}</release> without implementing Maven's model
         # interpolation or guessing which profile/parent supplies a value.
@@ -589,9 +599,10 @@ def maven_java_requirements(
                 )
         for profile in root.findall("./profiles/profile"):
             if profile not in active_profiles and _profile_declares_java_requirement(profile):
-                result["unresolved"].append(
-                    f"{location}:profile_activation:{profile.findtext('id') or 'unknown'}"
-                )
+                entry = f"{location}:profile_activation:{profile.findtext('id') or 'unknown'}"
+                result["unresolved"].append(entry)
+                if open_reasons.get(id(profile)):
+                    reasons[entry] = open_reasons[id(profile)]
             elif profile in active_profiles and any(
                 element.tag in {"compilerArgs", "compilerArgument", "compilerArguments"}
                 and _compiler_args_may_select_java(element)
@@ -658,7 +669,130 @@ def maven_java_requirements(
             for plugin in root.iter("plugin")
         ):
             result["compiler_toolchain"] = True
+    if activation is not None:
+        result["unresolved_reasons"] = reasons
     return result
+
+
+def _maven_launcher_directory(orchestrator, root: str) -> tuple[bool, Optional[str]]:
+    """(whether it could be read, the directory whose `.mvn` Maven reads or None).
+
+    Maven looks for `.mvn` from the build's directory upward and uses the
+    first directory that has one.
+    """
+    import posixpath
+    import shlex
+
+    current = posixpath.normpath(root)
+    while True:
+        try:
+            result = orchestrator.execute_command(
+                f"test -d {shlex.quote(posixpath.join(current, '.mvn'))}"
+            )
+        except Exception:
+            return False, None
+        if not isinstance(result, dict):
+            return False, None
+        if result.get("success"):
+            return True, current
+        if result.get("exit_code") != 1:
+            return False, None
+        parent = posixpath.dirname(current)
+        if parent == current:
+            return True, None
+        current = parent
+
+
+def _maven_activation_facts(
+    orchestrator,
+    root: str,
+    target_sha: str,
+    *,
+    runtime_version,
+    disabled_profiles,
+    enabled_profiles,
+    command_properties,
+):
+    """What the build knew when Maven decided the root POM's profiles, or None.
+
+    The command's own ``-P`` and ``-D``, what `.mvn/maven.config` adds to
+    them, the system properties `.mvn/jvm.config` sets, and the JDK the
+    build's dispatch probe named. None when a config file Maven reads could
+    not be read: then the command's selection is not known in full.
+    """
+    import posixpath
+    import shlex
+
+    from sag.runtime.container_io import read_container_text
+
+    from .maven_profile_activation import (
+        MavenActivationFacts,
+        maven_command_properties,
+        maven_config_arguments,
+        maven_config_profiles,
+    )
+
+    readable, launcher = _maven_launcher_directory(orchestrator, root)
+    if not readable:
+        return None
+    user = dict(command_properties)
+    system: Dict[str, str] = {}
+    enabled, disabled = set(enabled_profiles), set(disabled_profiles)
+    if launcher is not None:
+        for name in ("maven.config", "jvm.config"):
+            try:
+                text = read_container_text(
+                    orchestrator, posixpath.join(launcher, ".mvn", name), exact_bytes=True
+                )
+            except Exception:
+                return None
+            if not text:
+                continue
+            arguments = maven_config_arguments(text)
+            if arguments is None:
+                return None
+            defined = maven_command_properties(arguments)
+            if defined is None:
+                return None
+            if name == "jvm.config":
+                system.update(defined)
+                continue
+            selection = maven_config_profiles(arguments)
+            if selection is None:
+                return None
+            # The command line comes after the config file, so its -D wins.
+            user = {**defined, **user}
+            enabled |= selection[0]
+            disabled |= selection[1]
+    if enabled & disabled:
+        return None
+    normalized_root = posixpath.normpath(root)
+
+    def file_exists(path: str) -> Optional[bool]:
+        # Only a file the pinned commit tracks and the checkout still has is
+        # known to have existed when the build started; anything else (a
+        # build output, a file outside the checkout) is not known.
+        if not path.startswith(normalized_root.rstrip("/") + "/") or not target_sha:
+            return None
+        relative = posixpath.relpath(path, normalized_root)
+        try:
+            result = orchestrator.execute_command(
+                f"git -C {shlex.quote(normalized_root)} cat-file -e "
+                f"{shlex.quote(target_sha + ':./' + relative)} && test -e {shlex.quote(path)}"
+            )
+        except Exception:
+            return None
+        return True if isinstance(result, dict) and result.get("exit_code") == 0 else None
+
+    return MavenActivationFacts(
+        java_version=runtime_version,
+        enabled_profiles=frozenset(enabled),
+        disabled_profiles=frozenset(disabled),
+        command_known=True,
+        user_properties=user,
+        system_properties=system,
+        file_exists=file_exists,
+    )
 
 
 def resolve_maven_java_requirements(
@@ -668,11 +802,16 @@ def resolve_maven_java_requirements(
     runtime_version=None,
     disabled_profiles=frozenset(),
     enabled_profiles=frozenset(),
+    command_properties=None,
 ):
     """Re-evaluate the pinned root POM only if it reproduces the entire survey.
 
     Used by the invocation reader; a different POM or additional
     inherited requirements cannot be erased by a convenient local parse.
+    ``command_properties`` are the build command's ``-D`` properties: given,
+    the command is known in full and each profile's activation is evaluated
+    from it (`_maven_activation_facts`); None keeps the older reading, which
+    knows only the explicit selections and the JDK.
     """
     import posixpath
     from sag.agent.physical_survey import config_fingerprint
@@ -700,11 +839,25 @@ def resolve_maven_java_requirements(
         or config_fingerprint(orchestrator, root) != fingerprint
     ):
         return requirements
+    activation = (
+        _maven_activation_facts(
+            orchestrator,
+            root,
+            str(survey.get("target_sha") or ""),
+            runtime_version=runtime_version,
+            disabled_profiles=disabled_profiles,
+            enabled_profiles=enabled_profiles,
+            command_properties=command_properties,
+        )
+        if command_properties is not None
+        else None
+    )
     resolved = maven_java_requirements(
         poms,
         runtime_version=runtime_version,
         disabled_profiles=disabled_profiles,
         enabled_profiles=enabled_profiles,
+        activation=activation,
     )
     resolved.update(ci_facts)
     return resolved

@@ -25,10 +25,13 @@ import json
 import posixpath
 import re
 import shlex
+import time
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
+
+from loguru import logger
 
 from sag.runtime.container_io import (
     ContainerFileReadError,
@@ -847,7 +850,9 @@ print("__SAG_GRAPH_UNCHANGED__" if unchanged else "__SAG_GRAPH_CHANGED__")
 """
 
 
-def _reuse_check_command(observations: tuple[tuple[str, str, str], ...]) -> str | None:
+def _reuse_check_command(
+    observations: tuple[tuple[str, str, str], ...], *, bounded: bool = True
+) -> str | None:
     spec = json.dumps(
         {"version": 1, "observations": [list(item) for item in observations]},
         sort_keys=True,
@@ -855,22 +860,22 @@ def _reuse_check_command(observations: tuple[tuple[str, str, str], ...]) -> str 
     )
     encoded = base64.b64encode(zlib.compress(spec.encode("utf-8"), 9)).decode("ascii")
     command = f"python3 -c {shlex.quote(_REUSE_CHECK_PROGRAM)} {encoded}"
-    return command if len(command) <= _MAX_REUSE_CHECK_COMMAND_CHARS else None
+    return command if not bounded or len(command) <= _MAX_REUSE_CHECK_COMMAND_CHARS else None
 
 
-def _record_still_holds(
+def _reuse_check(
     orchestrator: Any,
     observations: tuple[tuple[str, str, str], ...],
-) -> bool:
+) -> Literal["unchanged", "changed", "unanswered"]:
     """ONE container command: is every recorded answer still the answer?
 
-    Anything but a clean "unchanged" (a changed answer, a command that did not
-    run or did not succeed, output that is not the marker) is a no.
+    "changed" when the check ran and printed its changed marker; "unanswered"
+    when it could not run, did not succeed, or printed neither marker.
     """
     command = _reuse_check_command(observations)
     execute = resolve_control_execute(orchestrator)
     if command is None or execute is None:
-        return False
+        return "unanswered"
     try:
         try:
             result = execute(command, truncate_output=False)
@@ -879,14 +884,27 @@ def _record_still_holds(
                 raise
             result = execute(command)
     except Exception:
-        return False
-    return (
+        return "unanswered"
+    if not (
         isinstance(result, Mapping)
         and result.get("success") is True
         and result.get("exit_code", 0) == 0
         and not result.get("dispatch_status")
-        and str(result.get("output") or "").strip() == _REUSE_UNCHANGED
-    )
+    ):
+        return "unanswered"
+    output = str(result.get("output") or "").strip()
+    if output == _REUSE_UNCHANGED:
+        return "unchanged"
+    return "changed" if output == _REUSE_CHANGED else "unanswered"
+
+
+def _record_still_holds(
+    orchestrator: Any,
+    observations: tuple[tuple[str, str, str], ...],
+) -> bool:
+    """Anything but a clean "unchanged" (a changed answer, a command that did
+    not run or did not succeed, output that is not the marker) is a no."""
+    return _reuse_check(orchestrator, observations) == "unchanged"
 
 
 def _consistent(
@@ -950,13 +968,28 @@ class BuildGraphProofs:
             max_depth,
             max_nodes,
         )
+        started = time.monotonic()
+        question = f"{system} at {candidate_root} (project {project_root})"
         record = self._records.pop(key, None)
+        why = "asked fresh" if fresh else "no record to reuse"
         if not fresh and record is not None and record.orchestrator is orchestrator:
             self.reuse_checks += 1
-            if _record_still_holds(orchestrator, record.observations):
+            answer = _reuse_check(orchestrator, record.observations)
+            if answer == "unchanged":
                 self.reuses += 1
                 self._records[key] = record
+                self._log_question(
+                    question,
+                    "reusing the recorded proof (the reuse check found it unchanged)",
+                    len(record.observations),
+                    started,
+                )
                 return record.boundary
+            why = (
+                "the reuse check found it changed"
+                if answer == "changed"
+                else "the reuse check did not run to an answer"
+            )
         observations: list[tuple[str, str, str]] = []
         token = _OBSERVATIONS.set(observations)
         try:
@@ -972,9 +1005,38 @@ class BuildGraphProofs:
             _OBSERVATIONS.reset(token)
         self.walks += 1
         recorded = _consistent(observations)
-        if boundary.verified and system in {"maven", "gradle"} and recorded:
-            self._records[key] = _ProofRecord(orchestrator, boundary, recorded)
+        if boundary.verified and system in {"maven", "gradle"}:
+            length = len(_reuse_check_command(recorded, bounded=False)) if recorded else 0
+            if recorded is None:
+                logger.info(
+                    f"Module-graph proof for {question} keeps no record: one probe got "
+                    "two answers during the walk"
+                )
+            elif length > _MAX_REUSE_CHECK_COMMAND_CHARS:
+                # A record whose check cannot be sent could never be reused.
+                logger.info(
+                    f"Module-graph proof for {question} keeps no record: the reuse check "
+                    f"command would be {length} characters, above the bound of "
+                    f"{_MAX_REUSE_CHECK_COMMAND_CHARS}"
+                )
+            elif recorded:
+                self._records[key] = _ProofRecord(orchestrator, boundary, recorded)
+        self._log_question(
+            question,
+            f"a full walk ({why})"
+            + ("" if boundary.verified else f", not verified ({boundary.reason_code})"),
+            len(recorded) if recorded is not None else len(observations),
+            started,
+        )
         return boundary
+
+    def _log_question(self, question: str, answer: str, probes: int, started: float) -> None:
+        logger.info(
+            f"Module-graph question for {question}: answered by {answer}; "
+            f"{probes} recorded probes; {time.monotonic() - started:.2f} s; "
+            f"totals: {self.walks} walks, {self.reuse_checks} reuse checks, "
+            f"{self.reuses} reuses."
+        )
 
 
 __all__ = [

@@ -104,8 +104,6 @@ def test_live_receipts_resolve_explicit_profile_deactivation(monkeypatch, args):
 @pytest.mark.parametrize(
     "change",
     [
-        "no_flag",
-        "other_profile",
         "contradictory_flags",
         "missing_receipts",
         "tampered_receipt",
@@ -118,8 +116,6 @@ def test_live_receipts_resolve_explicit_profile_deactivation(monkeypatch, args):
 )
 def test_removing_or_conflicting_profile_evidence_never_clears_unknown(monkeypatch, change):
     args = {
-        "no_flag": None,
-        "other_profile": "-P-other",
         "contradictory_flags": "-Ptoolchain,-toolchain",
     }.get(change, "-P-toolchain")
     run, manifest = fixture_run(
@@ -145,6 +141,25 @@ def test_removing_or_conflicting_profile_evidence_never_clears_unknown(monkeypat
     assert (
         run.validator._java_requirements_for_invocation(manifest) == manifest["java_requirements"]
     )
+
+
+@pytest.mark.parametrize("args", [None, "-P-other"])
+def test_a_command_that_does_not_set_the_property_leaves_the_profile_active(monkeypatch, args):
+    # `!manual.compiler` holds when the build sets no such property, as the
+    # recorded command does not: Maven activates the profile, so its
+    # toolchain is part of the requirement and nothing is left open.
+    run, manifest = fixture_run(monkeypatch, args=args)
+    result = run.validator._java_requirements_for_invocation(manifest)
+    assert result["unresolved"] == []
+    assert result["compiler_toolchain"] is True
+    assert manifest["java_requirements"]["unresolved"]
+
+
+def test_a_command_that_sets_the_property_leaves_the_profile_inactive(monkeypatch):
+    run, manifest = fixture_run(monkeypatch, args="-Dmanual.compiler")
+    result = run.validator._java_requirements_for_invocation(manifest)
+    assert result["unresolved"] == []
+    assert result["compiler_toolchain"] is False
 
 
 def test_unconditional_java_mismatch_remains_after_disabled_profile(monkeypatch):

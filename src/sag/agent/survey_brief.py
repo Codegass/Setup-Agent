@@ -323,6 +323,19 @@ def _command_line(facts: Mapping[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def render_test_command_survey_line(facts: Any) -> str:
+    """The survey's documented test commands as one ``Survey:`` line, or ""."""
+    if not isinstance(facts, Mapping):
+        return ""
+    documentation = facts.get("documentation")
+    if not isinstance(documentation, Mapping):
+        return ""
+    commands = _items(documentation.get("test_commands"), first=3, limit=120)
+    if not commands:
+        return ""
+    return _cut(f"{SURVEY_LINE_PREFIX}documented test commands: {', '.join(commands)}", _LINE_CAP)
+
+
 def _cut(line: str, limit: int) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 

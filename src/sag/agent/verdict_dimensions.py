@@ -436,15 +436,27 @@ def _quoted_list(names: Sequence[str]) -> str:
     return f"{', '.join(quoted[:-1])} and {quoted[-1]}"
 
 
-def _java_gap(unresolved: Sequence[str] | None) -> str:
+def _java_gap(unresolved: Sequence[Any] | None) -> str:
+    """``unresolved`` holds the open entries; an entry may be ``(entry, reason)``
+    when the run's reader said which fact a profile's activation was missing."""
     if unresolved is None:
         return "the record of what the project requires could not be read"
     activations: list[str] = []
+    explained: list[str] = []
     other: list[str] = []
-    for entry in unresolved:
-        text = str(entry)
+    for item in unresolved:
+        text, reason = (
+            (str(item[0]), str(item[1] or "")) if isinstance(item, tuple) else (str(item), "")
+        )
         if ":profile_activation:" in text:
-            activations.append(text.rsplit(":profile_activation:", 1)[1] or "unknown")
+            name = text.rsplit(":profile_activation:", 1)[1] or "unknown"
+            if reason:
+                explained.append(
+                    f"the {_quoted_list([name])} profile's activation could not be "
+                    f"evaluated: {reason}"
+                )
+            else:
+                activations.append(name)
         elif ":profile_compiler_arguments:" in text:
             other.append(
                 f"the {_quoted_list([text.rsplit(':profile_compiler_arguments:', 1)[1]])} "
@@ -470,6 +482,7 @@ def _java_gap(unresolved: Sequence[str] | None) -> str:
         sentences.append(
             f"the {_quoted_list(activations)} profiles' activations could not be evaluated"
         )
+    sentences.extend(explained)
     sentences.extend(other)
     if not sentences:
         return "the installed Java version could not be compared with the project's requirement"

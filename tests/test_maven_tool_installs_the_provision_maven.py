@@ -258,7 +258,9 @@ def test_a_pom_range_no_installable_maven_satisfies_fails_naming_the_range_and_w
     assert result.metadata["runner_dispatched"] is False
 
 
-def test_a_wrapper_pin_the_harness_cannot_install_gives_the_default_and_says_so():
+def test_a_wrapper_pin_the_harness_cannot_install_gives_the_nearest_release_and_says_so():
+    # The default 3.9.9 is below the pin; the nearest 3.9 release not below
+    # it is the answer (tests/test_maven_wrapper_pin_nearest.py has the rest).
     orch = NoMavenOrchestrator(
         wrapper="EXECUTABLE",
         properties=(
@@ -267,13 +269,15 @@ def test_a_wrapper_pin_the_harness_cannot_install_gives_the_default_and_says_so(
         ),
     )
 
-    result = _tool(orch).execute(command="test", working_directory=PROJECT, use_wrapper=False)
+    result = _tool(orch, installed_version="3.9.11").execute(
+        command="test", working_directory=PROJECT, use_wrapper=False
+    )
 
     assert result.succeeded is True
-    assert orch.maven.downloads == ["3.9.9"]
+    assert orch.maven.downloads == ["3.9.11"]
     assert (
-        "the project's Maven wrapper names 3.9.10, which is not a Maven this harness "
-        "installs, so the default was installed"
+        "the project's Maven wrapper names 3.9.10, which this harness does not install, "
+        "so the nearest 3.9 release not below it was installed"
     ) in result.output
 
 

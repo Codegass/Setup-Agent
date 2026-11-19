@@ -74,6 +74,7 @@ from .maven_versions import (
     MAVEN_PROVISION_VERSION,
     floor_from_requirement,
     installable_maven_distributions,
+    installable_on_line_not_below,
     maven_distribution_for_floor,
     nearest_installable_floor,
     normalize_maven_floor,
@@ -2833,24 +2834,49 @@ class MavenTool(BaseTool):
                     pinned = facts.get("pinned_version")
                     break
         floor, reason = MAVEN_PROVISION_VERSION, ""
-        if (
-            pinned
-            and normalize_maven_floor(pinned)
-            and maven_distribution_for_floor(pinned) is not None
-        ):
-            floor = normalize_maven_floor(pinned)
-            reason = f"{floor} is the version the project's Maven wrapper names"
-        elif pinned:
-            reason = (
-                f"the project's Maven wrapper names {pinned}, which is not a Maven this "
-                "harness installs, so the default was installed"
-            )
         requirement = (
             self._project_maven_version_range(working_directory, bare_as_minimum=True)
             if working_directory
             else None
         )
-        if requirement is not None and not ToolchainManager(None).reads_requirement(requirement):
+        readable = requirement is not None and ToolchainManager(None).reads_requirement(
+            requirement
+        )
+        exact = normalize_maven_floor(pinned) if pinned else None
+        if exact and maven_distribution_for_floor(exact) == exact:
+            floor = exact
+            reason = f"{floor} is the version the project's Maven wrapper names"
+        elif pinned:
+            # No distribution of the pinned version: the lowest release of its
+            # line that is not below the pin and that the POM's range admits.
+            # A release below the pin is never the answer to it.
+            line = ".".join(exact.split(".")[:2]) if exact else None
+            matcher = ToolchainManager(None)
+            nearest = next(
+                (
+                    candidate
+                    for candidate in (installable_on_line_not_below(exact) if exact else ())
+                    if not readable or matcher.matches_requirement(candidate, requirement)
+                ),
+                None,
+            )
+            if nearest is not None:
+                floor = nearest
+                reason = (
+                    f"the project's Maven wrapper names {pinned}, which this harness does "
+                    f"not install, so the nearest {line} release not below it was installed"
+                )
+            elif line:
+                reason = (
+                    f"the project's Maven wrapper names {pinned}, and this harness installs "
+                    f"no {line} release that is not below it, so the default was installed"
+                )
+            else:
+                reason = (
+                    f"the project's Maven wrapper names {pinned}, which is not a Maven this "
+                    "harness installs, so the default was installed"
+                )
+        if requirement is not None and not readable:
             # A range this harness cannot read (a `${...}` property for a
             # bound) refuses every version, so it says nothing about which
             # distribution fits: the floor above stands, the route is not

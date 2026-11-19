@@ -153,6 +153,29 @@ def installable_maven_distributions() -> Tuple[str, ...]:
     )
 
 
+def installable_on_line_not_below(version: Any) -> Tuple[str, ...]:
+    """The installable distributions of `version`'s major.minor line that are
+    not below it, lowest first: the answers to a wrapper pin this harness has
+    no exact distribution for (3.9.14 is answered by 3.9.16, never by 3.9.9)."""
+    normalized = normalize_maven_floor(version)
+    if normalized is None:
+        return ()
+    wanted = maven_version_tuple(normalized)
+    if len(wanted) < 2:
+        return ()
+    return tuple(
+        sorted(
+            (
+                candidate
+                for candidate in installable_maven_distributions()
+                if maven_version_tuple(candidate)[:2] == wanted[:2]
+                and maven_version_tuple(candidate) >= wanted
+            ),
+            key=maven_version_tuple,
+        )
+    )
+
+
 def maven_installable_floors() -> str:
     """Supported line defaults and exact patches, for actionable refusals."""
     return ", ".join(sorted(set(MAVEN_DISTRIBUTIONS) | MAVEN_EXPLICIT_PATCHES, key=maven_version_tuple))

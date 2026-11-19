@@ -4703,7 +4703,29 @@ class PhysicalValidator:
             ),
             disabled_profiles=selection.disabled,
             enabled_profiles=selection.enabled,
+            command_properties=self._maven_receipt_properties(latest.get("argv")),
         )
+
+    @staticmethod
+    def _maven_receipt_properties(argv: Any) -> Optional[Dict[str, str]]:
+        """The ``-D`` properties of one Maven receipt's command, or None when
+        the command is not one Maven invocation SAG can read in full."""
+        from sag.tools.internal.maven_profile_activation import maven_command_properties
+
+        try:
+            tokens = shlex.split(str(argv or ""))
+        except ValueError:
+            return None
+        if any(token in {"&&", "||", ";", "|", "&"} for token in tokens):
+            return None
+        executables = [
+            index
+            for index, token in enumerate(tokens)
+            if posixpath.basename(token) in {"mvn", "mvnw"}
+        ]
+        if len(executables) != 1:
+            return None
+        return maven_command_properties(tokens[executables[0] + 1 :])
 
     def _collect_env_conflicts(self) -> List[str]:
         """Runtime conflicts use the same declared constraints as preflight.

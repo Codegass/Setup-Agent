@@ -2065,9 +2065,12 @@ def _receipts_by_id(validator, project_root: str | None) -> dict[str, Mapping[st
     }
 
 
-def _java_requirement_gaps(orchestrator, validator) -> tuple[str, ...] | None:
+def _java_requirement_gaps(orchestrator, validator) -> tuple[Any, ...] | None:
     """The Java requirements the survey left open, after the run's own profile
-    selection is applied. None when the record itself could not be read."""
+    selection is applied. None when the record itself could not be read.
+
+    An entry the run's reader explained is ``(entry, the fact that was
+    missing)``; the others are the entry alone."""
 
     try:
         from sag.tools.internal.build_preflight import read_live_build_requirements
@@ -2087,7 +2090,12 @@ def _java_requirement_gaps(orchestrator, validator) -> tuple[str, ...] | None:
             pass
     if not isinstance(requirements, Mapping):
         return ()
-    return tuple(str(item) for item in requirements.get("unresolved") or ())
+    reasons = requirements.get("unresolved_reasons")
+    reasons = reasons if isinstance(reasons, Mapping) else {}
+    return tuple(
+        (str(item), str(reasons[item])) if reasons.get(item) else str(item)
+        for item in requirements.get("unresolved") or ()
+    )
 
 
 def _live_obligations(orchestrator) -> dict[str, Mapping[str, Any]]:

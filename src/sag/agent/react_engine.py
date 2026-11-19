@@ -9604,6 +9604,7 @@ class ReActEngine:
         required = [
             AdvisorSection("ORIGINAL TASK AND CONSTRAINTS", task_text, priority=5, policy="keep"),
             AdvisorSection("CURRENT EVIDENCE DIGEST", digest, priority=10, policy="keep"),
+            *self._advisor_test_entry_sections(),
         ]
         note = getattr(self, "_advisor_actor_question", {})
         if getattr(self.config, "advisor_actor_note", True) and any(note.values()):
@@ -9803,6 +9804,63 @@ class ReActEngine:
         self._advisor_message_batches[0] = (messages, self._last_advisor_context)
         return messages
 
+    _ADVISOR_TEST_ENTRY_SECTION = "RECORDED FACTS AT TEST ENTRY"
+    # What the test phase's gate requires, by the kind of action it names.
+    _TEST_GATE_REQUIRES = {
+        "build": "one terminal test execution receipt from this test phase",
+        "search": "the result of the test run still pending",
+        "project": "a refreshed survey of where the tests run",
+    }
+
+    def _advisor_test_entry_sections(self) -> list:
+        """At the test phase's entry consult only: what the run has established
+        about the test command and what the test phase's gate requires to close.
+
+        The build phase's last receipt (command, exit, test counts) is already
+        in the evidence digest; these two are not, so without them the advisor
+        asks the worker to find out again what the run has recorded. Every
+        other consult gets nothing from here.
+        """
+        trigger = getattr(self, "_active_advisor_trigger", None) or {}
+        phase = str(getattr(getattr(self, "phase_machine", None), "current_phase", "") or "")
+        if phase != "test" or trigger.get("reason") != "phase_entry":
+            return []
+        from .advisor_context import AdvisorSection
+        from .survey_brief import render_test_command_survey_line
+
+        facts: Dict[str, Any] = {}
+        try:
+            trunk = self.context_manager.load_trunk_context()
+            summary = getattr(trunk, "environment_summary", None) or {}
+            line = render_test_command_survey_line(summary.get("survey_facts"))
+            if line:
+                facts["survey_test_command"] = line
+        except Exception as exc:
+            logger.debug(f"test-entry survey facts unavailable: {exc}")
+        try:
+            requirement = self._missing_required_test_attempt()
+        except Exception as exc:
+            logger.debug(f"test-entry gate requirement unavailable: {exc}")
+        else:
+            if requirement is None:
+                facts["test_phase_gate"] = {"still_requires": None}
+            else:
+                facts["test_phase_gate"] = {
+                    "still_requires": self._TEST_GATE_REQUIRES.get(
+                        str(requirement.required_action.get("tool")),
+                        "the action named here",
+                    ),
+                    "required_action": requirement.action_text(),
+                    "reason_code": requirement.reason_code,
+                }
+        if not facts:
+            return []
+        return [
+            AdvisorSection(
+                self._ADVISOR_TEST_ENTRY_SECTION, canonical_json(facts), priority=10, policy="keep"
+            )
+        ]
+
     def _advisor_review_messages(self):
         """Task and observed facts first; archived originals stay behind source IDs."""
         from .acceptance_task import AcceptanceTask
@@ -9856,6 +9914,7 @@ class ReActEngine:
             AdvisorSection("UNRESOLVED JUDGE / FAILURE FACTS", canonical_json(self._advisor_problem_facts()), priority=10, policy="keep"),
             AdvisorSection("FAILURE EXCERPTS (incomplete; originals in catalog)", canonical_json(failures), priority=15, policy="excerpt"),
         ])
+        required.extend(self._advisor_test_entry_sections())
         note = getattr(self, "_advisor_actor_question", {})
         if getattr(self.config, "advisor_actor_note", True) and any(note.values()):
             required.append(AdvisorSection("ACTOR QUESTION AND HYPOTHESIS — UNVERIFIED", canonical_json(note), priority=20, policy="excerpt"))

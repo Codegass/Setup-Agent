@@ -8,6 +8,45 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### Maven profiles, the wrapper's Maven pin, the test-entry advisor (2026-11-19)
+
+- **A Maven profile is evaluated as Maven evaluates it.** Six green dev3
+  runs ended "partial" because a profile's activation "could not be
+  evaluated". The run's reader of the Java requirement now decides each
+  profile of the root POM from what the build knew: the command's `-P`
+  and `-D`, what `.mvn/maven.config` adds, the system properties
+  `.mvn/jvm.config` sets, and the JDK its dispatch probe named. It reads
+  `<jdk>` as a prefix, a negation or a range, `activeByDefault` as active
+  only when no other profile of the POM is, `<property>` by name, negated
+  name, value and negated value, and `<file>` for a file the pinned commit
+  tracks. A profile without activation is active only when the command
+  selects it (mug's 'playground' is now decided: not active). A profile
+  whose activation still cannot be evaluated stays "not confirmed", and the
+  report now says which fact was missing, for example "whether
+  '${user.home}/.m2/toolchains.xml' exists is not known" (the
+  httpcomponents 'use-toolchains' profile). The survey's own facts are
+  unchanged.
+- **A wrapper pin gets a Maven not below it.** When the tool installs Maven
+  itself and the wrapper pins a version with no exact distribution here,
+  it installs the lowest release of the same line that is not below the
+  pin and that the POM's range admits (3.9.12 and 3.9.14 get 3.9.16, not
+  3.9.9). When there is none it installs the default and says the pin had
+  no release to match. The sentence names the version that was installed:
+  a 3.9.5 pin now reads "the project's Maven wrapper names 3.9.5, which
+  this harness does not install, so the nearest 3.9 release not below it
+  was installed".
+- **The test-entry advisor is told what is already established.** The
+  advisor consulted on entering the test phase already had the build's last
+  receipt; it now also gets the survey's documented test command and what
+  the test phase's gate still requires to close, as facts (about 80 tokens).
+  The build-entry request is unchanged.
+- **The run log says how each module-graph question was answered.** One
+  line per question: a full walk (asked fresh, after a reuse check found the
+  tree changed or could not answer, or with no record), or a reuse; the
+  recorded probes, the seconds, and the running totals. A verified walk that
+  keeps no record says why; a record whose reuse check would be too long to
+  send is no longer kept, since it could never be reused.
+
 ### SAG's own time per run, after the review check (2026-11-19)
 
 - **A build that did not run is still owed.** The no-op close and the
