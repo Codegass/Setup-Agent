@@ -7077,6 +7077,24 @@ class ReActEngine:
         if not assessment_persisted:
             return None, "repair_assessment_persist_failed"
 
+        # One trigger names one context, and a published context is immutable.
+        # The same refusal graded again (the same assessment) reopens the
+        # context it already has: rebuilding it would read the domain from the
+        # last command's working directory, and a context whose bytes moved
+        # under an unchanged name is a publication conflict that aborts the run.
+        opened = getattr(self, "_repair_contexts_by_trigger", None)
+        if opened is None:
+            opened = self._repair_contexts_by_trigger = {}
+        earlier = opened.get(assessment.assessment_id)
+        if earlier is not None:
+            write_code = ""
+            for _ in range(2):
+                write_result = write_repair_context(execute, earlier)
+                write_code = write_result.code
+                if write_result.persisted:
+                    return earlier, "persisted"
+            return None, write_code or "repair_context_persist_failed"
+
         try:
             constraint = RepairConstraint(
                 constraint_id=f"constraint-{assessment.assessment_id[-8:]}",
@@ -7115,6 +7133,7 @@ class ReActEngine:
             write_result = write_repair_context(execute, context)
             write_code = write_result.code
             if write_result.persisted:
+                opened[assessment.assessment_id] = context
                 return context, "persisted"
         return None, write_code or "repair_context_persist_failed"
 

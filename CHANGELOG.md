@@ -8,6 +8,43 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The test gate accepts the test evidence SAG itself produced (2026-11-19)
+
+- **A bare `mvn` that ran the tests counts as a test run.** A bare `mvn` runs
+  the project's default goal, and its contract records the expected argv as
+  the empty string, which the contract rules admit only for a command with
+  no arguments. The test completion reader took that empty argv for "no
+  binding", so the receipt stayed unresolved however its tests ended. The
+  test phase then refused to close (`TEST_ATTEMPT_REQUIRED`), the controller
+  ran the same tests again with `-Dmaven.test.failure.ignore=true test`, and
+  every later close was refused `test_execution_unavailable`: the unbound
+  receipt sat beside the new one, whoever had issued it. Seven commons
+  projects in the dev3 run ended partial or failed this way with every test
+  green. The empty argv now binds like any other, so the build's receipt
+  closes the test phase and no forced rerun is issued. An argv that differs
+  from the contract, or one that cannot be read, still binds nothing, and a
+  run that did not finish or carried no test results still cannot close the
+  phase. Red tests in a run with the failure-ignore flag stay red in the
+  counts: the exit status is never read as the outcome.
+- **The same refusal reopens the same repair context.** A repair context is
+  named after the refusal it answers, but its domain was read from the last
+  command's working directory. When the model ran a command elsewhere and the
+  same refusal came back, the context was rebuilt with a different domain
+  under the same name, its publication conflicted, and the run aborted
+  (commons-validator, `publication_conflict`). The context already opened for
+  a refusal is now published again unchanged.
+- **A Maven build that cleaned up after itself is not red.** When the build
+  phase finds no class files, it now asks the newest Maven run in the project
+  root first: if that run was a bound exact call that finished with exit 0,
+  its expectation was assessed met, every reactor module succeeded, and its
+  goals (the command line's, or for a bare `mvn` the root POM's single
+  `<defaultGoal>`) ran `clean` after a build phase with nothing after it that
+  compiles or runs tests, the build is graded on that receipt. A run without
+  such a clean, a failed run, or a later Maven run in the root leaves the
+  class-file check as it was. The test phase's report check is unchanged: a
+  run whose clean removed its test reports still needs a run that leaves
+  them.
+
 ### The tool's own Maven install, what the review check left open (2026-11-16)
 
 - **A Maven range is read in every spelling Maven allows, or said to be

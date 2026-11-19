@@ -100,6 +100,30 @@ def _census_facts(census: TestCensus) -> Dict[str, Any]:
 MAVEN_BUILD_ACTIONS = frozenset(
     {"compile", "test", "package", "integration-test", "verify", "install", "deploy"}
 )
+# Goals that delete a Maven build's output directory.
+_MAVEN_CLEAN_GOALS = frozenset({"clean", "post-clean", "clean:clean"})
+# Default-lifecycle phases from `compile` on: each one compiles first.
+_MAVEN_COMPILING_PHASES = frozenset(
+    {
+        "compile",
+        "process-classes",
+        "generate-test-sources",
+        "process-test-sources",
+        "generate-test-resources",
+        "process-test-resources",
+        "test-compile",
+        "process-test-classes",
+        "test",
+        "prepare-package",
+        "package",
+        "pre-integration-test",
+        "integration-test",
+        "post-integration-test",
+        "verify",
+        "install",
+        "deploy",
+    }
+)
 # Gradle tasks that build the project, named by their last path segment.
 _GRADLE_BUILD_TASKS = frozenset({"build", "assemble", "check", "test", "classes"})
 
@@ -2412,11 +2436,6 @@ class PhysicalValidator:
         partial module summary cannot satisfy it.
         """
 
-        from sag.agent.receipt_structure import (
-            maven_module_identity_ambiguous,
-            single_maven_module_proven,
-        )
-
         receipts = self._current_scoped_receipts(project_dir)
         if not receipts:
             return None
@@ -2434,7 +2453,22 @@ class PhysicalValidator:
         ]
         if not candidates:
             return None
-        latest = max(candidates, key=self._receipt_sequence)
+        return self._proven_root_maven_reactor(
+            max(candidates, key=self._receipt_sequence), project_dir
+        )
+
+    def _proven_root_maven_reactor(
+        self,
+        latest: Mapping[str, Any],
+        project_dir: str,
+    ) -> Optional[Dict[str, Any]]:
+        """One root Maven receipt's own proof that every reactor module succeeded."""
+
+        from sag.agent.receipt_structure import (
+            maven_module_identity_ambiguous,
+            single_maven_module_proven,
+        )
+
         outcomes = latest.get("module_outcomes")
         if not outcomes:
             from sag.agent.evidence_assessments import (
@@ -2480,6 +2514,112 @@ class PhysicalValidator:
             "requested_action": str(latest.get("requested_action") or ""),
         }
 
+    def _maven_goals_ending_in_clean(
+        self,
+        receipt: Mapping[str, Any],
+        project_dir: str,
+    ) -> Optional[tuple[str, ...]]:
+        """The goals a Maven run built with and then removed its output with.
+
+        The goals are the command line's, or for a bare ``mvn`` the root POM's
+        ``<defaultGoal>``. ``None`` unless a build phase ran before a ``clean``
+        and nothing after that clean compiles or runs tests again: then the run
+        itself removed the class files and reports a later file check looks
+        for. A goal list that cannot be read, a scope
+        set by properties, or a default goal a profile might replace is
+        ``None`` too, so nothing is explained away on a guess.
+        """
+        from sag.agent.invocation_receipts import _succeeded
+        from sag.metrics.build_scope import maven_default_goal, parse_ci_command
+        from sag.runtime.container_io import resolve_control_execute
+
+        try:
+            command = parse_ci_command(str(receipt.get("argv") or ""))
+        except Exception:
+            return None
+        if command.tool != "maven" or command.unsupported_scope_reason:
+            return None
+        goals = tuple(command.goals)
+        if not goals:
+            execute = resolve_control_execute(self.docker_orchestrator)
+            if not callable(execute):
+                return None
+            pom_path = posixpath.join(project_dir, "pom.xml")
+            try:
+                read = execute(f"cat -- {shlex.quote(pom_path)}") or {}
+            except Exception:
+                return None
+            pom_text = str(read.get("output") or "")
+            if not _succeeded(read) or not pom_text.strip():
+                return None
+            if pom_text.count("<defaultGoal>") != 1:
+                # None, or one a profile could replace: not a known goal list.
+                return None
+            goals = tuple((maven_default_goal(pom_text) or "").split())
+        names = [goal.strip().lower() for goal in goals]
+        cleans = [index for index, name in enumerate(names) if name in _MAVEN_CLEAN_GOALS]
+        if not cleans:
+            return None
+        last_clean = cleans[-1]
+        if not any(name in MAVEN_BUILD_ACTIONS for name in names[:last_clean]):
+            return None
+        # What follows the last clean must not compile or run tests again:
+        # commons-dbutils' `... clean javadoc:javadoc` ends with a report goal.
+        if any(
+            name in _MAVEN_COMPILING_PHASES
+            or name.startswith(("compiler:", "surefire:", "failsafe:"))
+            for name in names[last_clean + 1 :]
+        ):
+            return None
+        return goals
+
+    def _self_cleaned_root_maven_build(self, project_dir: str) -> Optional[Dict[str, Any]]:
+        """The newest root Maven run, when it succeeded and then cleaned up.
+
+        Its own receipt is the evidence: a bound exact call that finished with
+        exit 0, an assessed expectation, every reactor module successful, and a
+        goal list that removed its own output after building. Any later Maven run in
+        the root, or any doubt about one of these, leaves the file checks as
+        they are.
+        """
+
+        receipts = self._current_scoped_receipts(project_dir)
+        root_runs = [
+            receipt
+            for receipt in receipts or ()
+            if str(receipt.get("tool") or "").strip().lower() == "maven"
+            and posixpath.normpath(
+                str(receipt.get("actual_cwd") or receipt.get("working_directory") or "")
+            )
+            == posixpath.normpath(project_dir)
+        ]
+        if not root_runs:
+            return None
+        latest = max(root_runs, key=self._receipt_sequence)
+        goals = self._maven_goals_ending_in_clean(latest, project_dir)
+        if goals is None or self._test_execution_contract(latest) is None:
+            return None
+        from sag.agent.evidence_assessments import (
+            EXPECTATION_MET,
+            receipt_assessment_bundle_complete,
+        )
+
+        assessments = self._read_live_evidence_assessments()
+        if (
+            assessments is None
+            or not receipt_assessment_bundle_complete(latest, assessments)
+            or not any(
+                item.get("receipt_id") == latest.get("receipt_id")
+                and item.get("typed_code") == EXPECTATION_MET
+                for item in assessments
+            )
+        ):
+            return None
+        reactor = self._proven_root_maven_reactor(latest, project_dir)
+        if reactor is None:
+            return None
+        return {**reactor, "goals": list(goals)}
+
     @staticmethod
     def _test_argv_scope(tool: str, argv: str) -> Optional[tuple[str, ...]]:
         """Discard only a known launcher and the backend's outcome-reporting flag."""
@@ -2512,9 +2652,19 @@ class PhysicalValidator:
         if not isinstance(contract, Mapping) or contract_receipt_binding_problem(contract, receipt):
             return None
         if contract.get("execution_binding") == "argv_v1":
-            expected = self._test_argv_scope(receipt["tool"], contract.get("expected_argv", ""))
+            expected_argv = contract.get("expected_argv")
+            expected = (
+                self._test_argv_scope(receipt["tool"], expected_argv)
+                if isinstance(expected_argv, str)
+                else None
+            )
             actual = self._test_argv_scope(receipt["tool"], receipt.get("argv", ""))
-            if not expected or actual != expected:
+            # An empty argv is a real task: a bare `mvn` runs the project's
+            # default goal, and the contract admits "" only for a command with
+            # no arguments. It binds like any other argv; only an argv that
+            # could not be read, or one with nothing left once the reporting
+            # flag is set aside, still binds nothing.
+            if expected is None or (not expected and expected_argv != "") or actual != expected:
                 return None
         elif (
             contract.get("execution_binding") == "python_facade_v1"
@@ -4336,7 +4486,27 @@ class PhysicalValidator:
         terminal_receipt_can_complete = terminal_reactor is not None and (
             not has_source_obligation or class_count > 0
         )
-        if terminal_receipt_can_complete:
+        self_cleaned = (
+            self._self_cleaned_root_maven_build(project_dir)
+            if build_system == "maven" and jvm_no_compiled_evidence
+            else None
+        )
+        if self_cleaned is not None:
+            # No class files is what this build's own clean leaves behind,
+            # not a sign that nothing compiled. Its receipt says what ran.
+            evidence["authority"] = "self_cleaned_build_receipt"
+            evidence["self_cleaned_receipt_id"] = self_cleaned["receipt_id"]
+            evidence["self_cleaned_goals"] = self_cleaned["goals"]
+            success, complete = True, True
+            reason = (
+                f"Root Maven receipt {self_cleaned['receipt_id']} finished with exit 0 and "
+                f"{self_cleaned['modules_succeeded']} of {self_cleaned['modules_total']} "
+                "reactor modules successful; its goal list ("
+                + " ".join(self_cleaned["goals"])
+                + ") ran clean after the build, which removed the class files, so "
+                "the filesystem class and module scans are diagnostic"
+            )
+        elif terminal_receipt_can_complete:
             evidence["authority"] = "terminal_reactor_receipt"
             success, complete = True, True
             reason = (
@@ -4380,14 +4550,15 @@ class PhysicalValidator:
         # channel, not only the evidence dict: the finalizer and the report kernel
         # cap on `result["conflicts"]`, and a disagreement that never reaches
         # there is a disagreement nothing downstream can act on.
-        if terminal_reactor is None:
+        receipt_authority = terminal_reactor is not None or self_cleaned is not None
+        if not receipt_authority:
             for code in denominator_refusals:
                 if code not in conflicts:
                     conflicts.append(code)
         if (
             isinstance(maven_reactor_snapshot, _MavenReactorSnapshot)
             and not maven_reactor_snapshot.complete
-            and terminal_reactor is None
+            and not receipt_authority
         ):
             conflicts.append("maven_reactor_unverified")
         if python_build is not None:
