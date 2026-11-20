@@ -3125,9 +3125,11 @@ class PhysicalValidator:
         Over the same test receipts the execution summary reads (this run,
         this project), beside the survey's test catalog; the catalog this
         validator built in the same pass stands in when the survey's cannot
-        be read. See ``sag.agent.skipped_test_goals``.
+        be read. In a run bound to a pinned task, the options of the task's own
+        commands are passed along, so the modules they switch off are listed
+        apart. See ``sag.agent.skipped_test_goals``.
         """
-        from sag.agent.skipped_test_goals import switched_off_modules
+        from sag.agent.skipped_test_goals import pinned_task_options, switched_off_modules
 
         try:
             receipts = self._current_scoped_receipts(project_dir)
@@ -3165,6 +3167,9 @@ class PhysicalValidator:
                 else None
             ),
             project_root=project_dir,
+            pinned_options=pinned_task_options(
+                getattr(self.docker_orchestrator, "acceptance_task", None)
+            ),
         )
 
     def _read_live_evidence_assessments(self) -> Optional[List[Dict[str, Any]]]:

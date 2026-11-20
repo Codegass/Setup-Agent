@@ -8,6 +8,26 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### A test command that switches off a module's tests, in a pinned run (2026-11-20)
+
+- **The pinned task's own option is the task's scope, not a shortfall.** In
+  a run bound to a pinned task, an option that the task's own Maven command
+  carries (`mvn verify -DskipITs`, say) switches off what the task does not
+  run. The modules it switches off are now listed apart in the record
+  (`by_pinned_task`, with `pinned_options`) and become one data note in the
+  report ("the pinned task's own option `-DskipITs=true` switched off the
+  tests of 1 module that declares tests: …; the task does not run them, so
+  SAG does not count them as left unrun"). They bring no refusal, no
+  conflict, no unconfirmed check and no `partly` band. Before, the model was
+  refused once and told to run `build(action='verify', …)`, a command off
+  the pinned task, and the sealed record said the run left those tests
+  unrun.
+- **Both ways a pinned run closes Test agree.** An option the pinned task
+  does not carry is judged as in any other run. The model's own close is
+  refused once for it, and the harness no longer closes Test on the model's
+  behalf over such a run (before, that close never said it), so the model
+  gets its one turn to hear it.
+
 ### A test command that switches off a module's tests, after review (2026-11-20)
 
 - **The module is in the commit.** The code that reads Maven's skipped test

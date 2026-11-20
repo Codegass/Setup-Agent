@@ -47,6 +47,10 @@ Three steps, each from the run's own evidence:
    one of Maven's own switches and that left no test result is a build, not a
    test command, and is not read. A module that cannot be matched to the
    catalog is listed as unmatched, never treated as covered or as switched off.
+   In a run bound to a pinned task, an option that the pinned task's own
+   Maven command carries is part of what the task asks for: the modules it
+   switches off are listed apart (``by_pinned_task``), as a data note, and are
+   not a shortfall of the run.
 
 The sentences the model, the gate, the verdict and the report read are made
 here too, from the same decision, so they cannot describe it differently.
@@ -890,12 +894,31 @@ def _receipt_domain(receipt: Mapping[str, Any]) -> str:
     )
 
 
+def pinned_task_options(task: Any) -> frozenset:
+    """The ``-D`` options the pinned task's own Maven commands carry.
+
+    In the form a skip cause names its option (``-Dname=value``), so the two
+    compare as text. Empty when there is no pinned task or none of its steps
+    is a Maven command that can be read.
+    """
+
+    options: set = set()
+    for step in getattr(task, "steps", None) or ():
+        if getattr(step, "runner", None) != "maven":
+            continue
+        properties = _command_properties(shlex.join(getattr(step, "argv", ()) or ()))
+        for name, value in (properties or {}).items():
+            options.add(f"-D{name}={value}")
+    return frozenset(options)
+
+
 def switched_off_modules(
     receipts: Iterable[Mapping[str, Any]],
     catalog_by_module: Optional[Mapping[str, Any]],
     *,
     root_declared: Optional[int] = None,
     project_root: Optional[str] = None,
+    pinned_options: Iterable[str] = (),
 ) -> Optional[Dict[str, Any]]:
     """Which modules that declare tests had their tests switched off, and by what.
 
@@ -904,8 +927,10 @@ def switched_off_modules(
     directory name); ``root_declared`` the tests it counts in the project's
     root module, which it does not name (None when not known). Modules are
     compared by their absolute directories, so a later run from a module's
-    own directory clears it. None when none of the receipts is a JVM runner's
-    test run (there is nothing to say).
+    own directory clears it. ``pinned_options`` are the options of the run's
+    pinned task (``pinned_task_options``): a module switched off only by them
+    is listed under ``by_pinned_task``, not ``by_option``. None when none of
+    the receipts is a JVM runner's test run (there is nothing to say).
     """
 
     considered = [
@@ -923,6 +948,7 @@ def switched_off_modules(
         if isinstance(catalog_by_module, Mapping)
         else None
     )
+    pinned = frozenset(pinned_options or ())
     unknown: List[Dict[str, str]] = []
     covered: set = set()
     skipped: List[Tuple[str, Mapping[str, Any]]] = []
@@ -998,9 +1024,11 @@ def switched_off_modules(
         entry = modules.setdefault(
             directory,
             {"module": shown(directory), "declared": declared, "options": set(),
-             "plugins": set(), "domains": []},
+             "pinned": set(), "plugins": set(), "domains": []},
         )
-        if goal.get("cause") == "option":
+        if goal.get("cause") == "option" and str(goal["option"]) in pinned:
+            entry["pinned"].add(str(goal["option"]))
+        elif goal.get("cause") == "option":
             entry["options"].add(str(goal["option"]))
             entry["plugins"].add(str(goal["plugin"]))
             entry["domains"].append(domain)
@@ -1012,10 +1040,15 @@ def switched_off_modules(
     by_option = ordered(
         {"module": entry["module"], "declared": entry["declared"]} for entry in switched
     )
+    by_task = [entry for entry in modules.values() if entry["pinned"] and not entry["options"]]
+    by_pinned_task = ordered(
+        {"module": entry["module"], "declared": entry["declared"]} for entry in by_task
+    )
+    pinned_used = sorted({option for entry in by_task for option in entry["pinned"]})
     cause_unknown = ordered(
         {"module": entry["module"], "declared": entry["declared"]}
         for entry in modules.values()
-        if not entry["options"]
+        if not entry["options"] and not entry["pinned"]
     )
     listed_unmatched = [
         {"module": module, "reason": reason} for module, reason in sorted(unmatched.items())
@@ -1037,12 +1070,18 @@ def switched_off_modules(
         "test_action": action,
         "working_directory": working_directory,
     }
+    if by_pinned_task:
+        # Only when there is one, so a run with no pinned task keeps its shape.
+        decision["by_pinned_task"] = by_pinned_task[:MAX_LISTED]
+        decision["pinned_options"] = pinned_used[:MAX_LISTED]
     for key, full in (
         ("by_option", by_option),
         ("cause_unknown", cause_unknown),
         ("unmatched", listed_unmatched),
         ("unknown", unknown),
         ("options", options),
+        ("by_pinned_task", by_pinned_task),
+        ("pinned_options", pinned_used),
     ):
         if len(full) > MAX_LISTED:
             decision[f"{key}_total"] = len(full)
@@ -1062,7 +1101,8 @@ def validate_switched_off(value: Any) -> Dict[str, Any]:
         "state", "by_option", "cause_unknown", "unmatched", "unknown", "working_directory",
         "options", "test_action",
         "by_option_total", "cause_unknown_total", "unmatched_total", "unknown_total",
-        "options_total",
+        "options_total", "by_pinned_task", "pinned_options", "by_pinned_task_total",
+        "pinned_options_total",
     }
     if set(value) - allowed or value.get("state") not in {"known", "unknown"}:
         raise ValueError("switched_off has unknown fields or state")
@@ -1073,6 +1113,24 @@ def validate_switched_off(value: Any) -> Dict[str, Any]:
         total = value.get(f"{key}_total")
         if total is not None and (type(total) is not int or total <= len(items)):
             raise ValueError(f"switched_off {key}_total is invalid")
+    # The pinned task's own modules are optional: a record without them is a
+    # run with none (or one sealed before they were kept apart).
+    for key in ("by_pinned_task", "pinned_options"):
+        if key not in value:
+            if f"{key}_total" in value:
+                raise ValueError(f"switched_off {key}_total is invalid")
+            continue
+        items = value[key]
+        if not isinstance(items, list) or not items or len(items) > MAX_LISTED:
+            raise ValueError(f"switched_off {key} is invalid")
+        total = value.get(f"{key}_total")
+        if total is not None and (type(total) is not int or total <= len(items)):
+            raise ValueError(f"switched_off {key}_total is invalid")
+    if ("by_pinned_task" in value) != ("pinned_options" in value):
+        raise ValueError("switched_off names the pinned task's options exactly beside its modules")
+    for option in value.get("pinned_options", ()):
+        if type(option) is not str or not option.strip():
+            raise ValueError("switched_off pinned option is invalid")
     if value.get("test_action") not in TEST_ACTIONS:
         raise ValueError("switched_off test_action is invalid")
     if bool(value["by_option"]) != bool(value["options"]):
@@ -1080,8 +1138,8 @@ def validate_switched_off(value: Any) -> Dict[str, Any]:
     for option in value["options"]:
         if type(option) is not str or not option.strip():
             raise ValueError("switched_off option is invalid")
-    for key in ("by_option", "cause_unknown"):
-        for item in value[key]:
+    for key in ("by_option", "cause_unknown", "by_pinned_task"):
+        for item in value.get(key, ()):
             if (
                 not isinstance(item, Mapping)
                 or set(item) != {"module", "declared"}
@@ -1146,10 +1204,10 @@ def _listed(items: Sequence[Mapping[str, Any]], total: int, *, counted: bool = T
     return ", ".join(named[:-1]) + " and " + named[-1]
 
 
-def _options_phrase(decision: Mapping[str, Any]) -> str:
-    options = list(decision.get("options") or ())
+def _options_phrase(decision: Mapping[str, Any], key: str = "options") -> str:
+    options = list(decision.get(key) or ())
     quoted = [f"`{option}`" for option in options]
-    more = _total(decision, "options") - len(quoted)
+    more = _total(decision, key) - len(quoted)
     if more > 0:
         quoted.append(f"{more:,} more")
     if len(quoted) == 1:
@@ -1172,7 +1230,11 @@ def gate_reason_clause(decision: Optional[Mapping[str, Any]]) -> str:
 
     if not isinstance(decision, Mapping):
         return ""
-    count = _total(decision, "by_option") + _total(decision, "cause_unknown")
+    count = (
+        _total(decision, "by_option")
+        + _total(decision, "cause_unknown")
+        + _total(decision, "by_pinned_task")
+    )
     if count:
         verb = "was" if count == 1 else "were"
         noun = "module that declares" if count == 1 else "modules that declare"
@@ -1237,6 +1299,14 @@ def data_notes(decision: Optional[Mapping[str, Any]]) -> Tuple[str, ...]:
     if not isinstance(decision, Mapping):
         return ()
     notes: List[str] = []
+    by_pinned_task = decision.get("by_pinned_task") or []
+    if by_pinned_task:
+        total = _total(decision, "by_pinned_task")
+        notes.append(
+            f"the pinned task's own {_options_phrase(decision, 'pinned_options')} switched off "
+            f"the tests of {_modules_phrase(total)}: {_listed(by_pinned_task, total)}; the task "
+            "does not run them, so SAG does not count them as left unrun"
+        )
     cause_unknown = decision.get("cause_unknown") or []
     if cause_unknown:
         total = _total(decision, "cause_unknown")
@@ -1275,6 +1345,7 @@ __all__ = [
     "data_notes",
     "gate_reason_clause",
     "goal_scan_command",
+    "pinned_task_options",
     "pom_batch_command",
     "read_test_goal_skips",
     "refusal_guidance",

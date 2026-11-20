@@ -706,3 +706,123 @@ def test_validate_test_status_carries_the_decision(monkeypatch):
     assert status["test_switched_off"]["by_option"] == [
         {"module": "apps/server", "declared": 4518}
     ]
+
+
+# --- a pinned task's own option ------------------------------------------------
+#
+# A run bound to a pinned task runs what the task says. When the task's own
+# Maven command carries the option that switches a module's tests off, those
+# tests are outside the task: the run did not leave them unrun. They are a data
+# note, not the conflict, the check or the refusal. An option the pinned task
+# does not carry is judged as in any other run.
+
+SKIP_ITS = {"cause": "option", "option": "-DskipITs=true", "property": "skipITs"}
+PINNED = {
+    **BY_OPTION,
+    "by_option": [],
+    "options": [],
+    "cause_unknown": [],
+    "by_pinned_task": [{"module": "it", "declared": 4816}],
+    "pinned_options": ["-DskipITs=true"],
+    "test_action": "test",
+}
+PINNED_NOTE = (
+    "the pinned task's own option `-DskipITs=true` switched off the tests of 1 module that "
+    "declares tests: `it` (4,816 declared); the task does not run them, so SAG does not "
+    "count them as left unrun"
+)
+
+
+def _pinned_task(*commands):
+    import shlex
+
+    from sag.agent.acceptance_task import AcceptanceTask
+
+    return AcceptanceTask.model_validate({
+        "repo": "example/shop",
+        "sha": "a" * 40,
+        "steps": [{"id": f"step-{index}", "runner": "maven", "argv": shlex.split(command)}
+                  for index, command in enumerate(commands)],
+    })
+
+
+def test_the_pinned_tasks_options_are_read_in_the_form_a_cause_names_them():
+    from sag.agent.skipped_test_goals import pinned_task_options
+
+    task = _pinned_task("mvn -B verify -DskipITs", "mvn test -Dshop.mode=ci")
+
+    assert pinned_task_options(task) == {"-DskipITs=true", "-Dshop.mode=ci"}
+    assert pinned_task_options(None) == frozenset()
+
+
+def test_a_module_switched_off_by_the_pinned_tasks_own_option_is_listed_apart(monkeypatch):
+    receipts = [_receipt(_skip("it", SKIP_ITS, plugin="failsafe"), sequence=3,
+                         rows=("core", "apps/server"), argv="mvn -B verify -DskipITs",
+                         action="verify")]
+    validator = _validator(monkeypatch, receipts, trunk=TRUNK)
+    unpinned = validator._test_switched_off_decision(ROOT, {})
+    validator.docker_orchestrator = SimpleNamespace(
+        acceptance_task=_pinned_task("mvn -B verify -DskipITs"))
+
+    decision = validator._test_switched_off_decision(ROOT, {})
+
+    assert unpinned["by_option"] == [{"module": "it", "declared": 4816}]
+    assert decision["by_option"] == [] and decision["options"] == []
+    assert decision["by_pinned_task"] == [{"module": "it", "declared": 4816}]
+    assert decision["pinned_options"] == ["-DskipITs=true"]
+    assert decision["cause_unknown"] == []
+
+
+def test_an_option_the_pinned_task_does_not_carry_is_judged_as_in_any_run(monkeypatch):
+    receipts = [_receipt(_skip("apps/server", SHOP_OPTION), sequence=3, rows=("core",),
+                         argv="mvn clean test -Dshop.test.skip=true")]
+    validator = _validator(monkeypatch, receipts, trunk=TRUNK)
+    validator.docker_orchestrator = SimpleNamespace(acceptance_task=_pinned_task("mvn test"))
+
+    decision = validator._test_switched_off_decision(ROOT, {})
+
+    assert decision["by_option"] == [{"module": "apps/server", "declared": 4518}]
+    assert "by_pinned_task" not in decision
+
+
+def test_the_pinned_tasks_own_modules_are_a_note_not_the_conflict_or_the_check():
+    from sag.agent.verdict_finalizer import validate_verdict_snapshot_v3
+    from sag.verdict import TEST_SWITCHED_OFF_CONFLICT
+
+    tests, conflicts = _sealed(PINNED)
+    snapshot = _sealed_snapshot(PINNED)
+    payload = snapshot.model_dump(mode="json")
+    card = _card(PINNED)
+
+    assert TEST_SWITCHED_OFF_CONFLICT not in conflicts
+    assert _word(tests, conflicts) == "success"
+    assert snapshot.verdict == "success"
+    assert payload["rates"]["test"]["cases"]["band"] == "fully"
+    assert len(payload["sag_checks"]) == 4
+    assert validate_verdict_snapshot_v3(payload) == snapshot
+    assert PINNED_NOTE in card.notes
+    unconfirmed = next((row for row in card.rows if row.key == "unconfirmed"), None)
+    assert unconfirmed is None or not any("switched off" in i for i in unconfirmed.items)
+
+
+def test_the_pinned_tasks_own_modules_count_in_the_gates_reason_and_are_never_refused(
+    phase_tool,
+):
+    gate = _gate(PINNED)
+
+    assert gate.accepted
+    assert gate.reason.endswith("the tests of 1 module that declares tests was switched off")
+    assert _done(phase_tool(PINNED)).error_code is None
+
+
+def test_a_decision_that_names_the_pinned_tasks_modules_without_its_options_is_refused():
+    from sag.agent.skipped_test_goals import validate_switched_off
+
+    no_options = {key: value for key, value in PINNED.items() if key != "pinned_options"}
+    empty = {**PINNED, "by_pinned_task": [], "pinned_options": []}
+    bad_entry = {**PINNED, "by_pinned_task": [{"module": "it"}]}
+
+    assert validate_switched_off(PINNED) == PINNED
+    for bad in (no_options, empty, bad_entry):
+        with pytest.raises(ValueError):
+            validate_switched_off(bad)

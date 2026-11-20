@@ -5826,6 +5826,13 @@ class ReActEngine:
             or any(type(counts.get(k)) is not int or counts[k] != 0 for k in ("failed", "errors"))
         ):
             return False
+        from sag.agent.skipped_test_goals import by_option_total
+
+        if by_option_total(rollup.get("switched_off")):
+            # An option the pinned task does not carry switched off a
+            # module's tests. The model is told that once, at its own close,
+            # as in any other run; the harness does not close over it.
+            return False
         self._seal_engine_gate(claim, gate, carry=False)
         self._record_gate_facts("test", gate)
         record = machine.close_attempt(gate)

@@ -130,3 +130,64 @@ def test_reuse_never_promotes_incomplete_or_mismatched_evidence(tmp_path, defect
     run.validator.validate_test_status = lambda project_name=None: observation
     assert engine._reuse_verified_test_phase() is False
     assert not run.state.sealed
+
+
+# --- a test command that switches off a module's tests, in a pinned run --------
+#
+# Both ways a pinned run closes Test (the model's own claim through the phase
+# tool, and the harness's reuse close) treat a switched-off module the same:
+# when the pinned task's own option did it, neither refuses; when an option the
+# task does not carry did it, the model is told once, so the harness's close
+# leaves that turn to the model.
+
+
+def _switched_off(run, option, property_name, command):
+    from test_test_goal_skips import _receipt, _skipped_record
+
+    from sag.agent.skipped_test_goals import pinned_task_options, switched_off_modules
+
+    record = _skipped_record(
+        ("it", {"cause": "option", "option": option, "property": property_name}),
+        modules=("core", "it"),
+    )
+    receipt = _receipt(record, rows=("core",), argv=command)
+    return switched_off_modules(
+        [receipt], {"core": 3, "it": 12}, pinned_options=pinned_task_options(run.task)
+    )
+
+
+def _with_switched_off(run, decision):
+    observation = run.validator.validate_test_status()
+    observation["test_switched_off"] = decision
+    run.validator.validate_test_status = lambda project_name=None: dict(observation)
+
+
+def test_a_pinned_tasks_own_option_is_not_refused_by_either_close(tmp_path):
+    command = "mvn test -DskipTests"
+    engine, run = reuse_engine(tmp_path, (command,))
+    decision = _switched_off(run, "-DskipTests=true", "skipTests", command)
+    assert decision["by_option"] == [] and decision["by_pinned_task"]
+    _with_switched_off(run, decision)
+
+    claim = engine.tools["phase"].execute(action="done", outcome="success",
+                                          key_results="the pinned task ran")
+    assert claim.error_code != "TEST_SCOPE_SWITCHED_OFF"
+    assert claim.metadata["gate_result"]["accepted"] is True
+
+    engine, run = reuse_engine(tmp_path / "reuse", (command,))
+    _with_switched_off(run, _switched_off(run, "-DskipTests=true", "skipTests", command))
+    assert engine._reuse_verified_test_phase() is True
+
+
+def test_an_option_the_pinned_task_does_not_carry_is_told_to_the_model_once(tmp_path):
+    engine, run = reuse_engine(tmp_path)
+    decision = _switched_off(run, "-Dshop.test.skip=true", "shop.test.skip", "mvn test")
+    assert decision["by_option"]
+    _with_switched_off(run, decision)
+
+    assert engine._reuse_verified_test_phase() is False
+    assert not run.state.sealed
+    assert engine.phase_machine.current_phase == "test"
+    first = engine.tools["phase"].execute(action="done", outcome="success",
+                                          key_results="the pinned task ran")
+    assert first.error_code == "TEST_SCOPE_SWITCHED_OFF"
