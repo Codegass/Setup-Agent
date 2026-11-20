@@ -25,6 +25,7 @@ from sag.agent.physical_survey import (
 from sag.agent.physical_survey import normalize_java_version as _normalize_java_version
 from sag.agent.physical_survey import path_exists as _path_exists
 from sag.agent.physical_survey import root_has_installable_package as _root_has_installable_package
+from sag.runtime.overlay_stretch import in_overlay_stretch
 from sag.project_fact_sheet import (
     is_project_fact_sheet_metadata,
     project_analysis_error_metadata,
@@ -483,6 +484,7 @@ class ProjectAnalyzerTool(BaseTool):
         # a transiently unavailable probe must not thrash a good pinned survey.
         return bool(current) and current != stored
 
+    @in_overlay_stretch()
     def execute(
         self,
         action: str = "analyze",
@@ -1353,7 +1355,11 @@ class ProjectAnalyzerTool(BaseTool):
         nothing.
         """
         from sag.agent.claim_records import entry_has_extractors, extract_policy_claims
-        from sag.agent.document_map import DocumentSourceChangedError, read_entry_text
+        from sag.agent.document_map import (
+            DocumentSourceChangedError,
+            prefetch_entry_texts,
+            read_entry_text,
+        )
 
         domain_roots = [
             str(domain.get("root") or "")
@@ -1361,12 +1367,22 @@ class ProjectAnalyzerTool(BaseTool):
             if domain.get("root")
         ]
         claims: List[Any] = []
-        for entry in document_map.get("entries") or ():
-            body = entry.payload() if hasattr(entry, "payload") else dict(entry)
-            if not entry_has_extractors(body):
-                continue
+        bodies = [
+            body
+            for body in (
+                entry.payload() if hasattr(entry, "payload") else dict(entry)
+                for entry in document_map.get("entries") or ()
+            )
+            if entry_has_extractors(body)
+        ]
+        # The bodies' bytes in a few batched commands; any the batch could not
+        # answer is read on its own below, exactly as before.
+        prefetched = prefetch_entry_texts(execute, bodies)
+        for body, batched in zip(bodies, prefetched):
             try:
-                text = read_entry_text(execute, body, complete_lines_only=True)
+                text = read_entry_text(
+                    execute, body, complete_lines_only=True, prefetched=batched
+                )
             except DocumentSourceChangedError as exc:
                 self._record_survey_conflict(analysis, "document_source_changed", exc)
                 continue

@@ -4,13 +4,15 @@ import json
 import posixpath
 import re
 import shlex
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
 from loguru import logger
 
 from sag.runtime.env_overlay import EnvOverlayStore
+from sag.runtime.overlay_stretch import overlay_stretch
 from sag.tools.internal.build_preflight import read_live_build_requirements
 from sag.tools.internal.java_versions import (
     java_constraint_matches,
@@ -166,9 +168,44 @@ class ToolchainManager:
     def __init__(self, orchestrator):
         self.orchestrator = orchestrator
         self.env_overlay = EnvOverlayStore(orchestrator) if orchestrator is not None else None
+        # Within one resolution (one snapshot of the overlay, no command of the
+        # model's and no write in between) the same probe of the same path is
+        # the same question; it is asked once. None outside a resolution.
+        self._resolution_probes: Optional[Dict[Tuple[str, str], Any]] = None
+
+    @contextmanager
+    def _one_resolution(self) -> Iterator[None]:
+        """One resolution: its probes asked once, its commands one overlay stretch."""
+        outer = self._resolution_probes
+        if outer is None:
+            self._resolution_probes = {}
+        try:
+            if self.orchestrator is not None:
+                with overlay_stretch(self.orchestrator):
+                    yield
+            else:
+                yield
+        finally:
+            if outer is None:
+                self._resolution_probes = None
+
+    def _probe_once(self, kind: str, path: str, ask: Callable[[], Any]) -> Any:
+        memo = self._resolution_probes
+        if memo is None:
+            return ask()
+        key = (kind, path)
+        if key not in memo:
+            memo[key] = ask()
+        return memo[key]
 
     def resolve(
         self, spec: ToolchainSpec, working_directory: str = "/workspace"
+    ) -> Optional[ResolvedToolExecutable]:
+        with self._one_resolution():
+            return self._resolve(spec, working_directory)
+
+    def _resolve(
+        self, spec: ToolchainSpec, working_directory: str
     ) -> Optional[ResolvedToolExecutable]:
         overlay = self._env_overlay_snapshot()
         observed_requirements = self._observed_requirements_from_overlay(
@@ -295,8 +332,9 @@ class ToolchainManager:
     def discover(
         self, spec: ToolchainSpec, working_directory: str = "/workspace"
     ) -> List[ToolExecutableCandidate]:
-        overlay = self._env_overlay_snapshot()
-        return self._discover_with_overlay(spec, working_directory, overlay)
+        with self._one_resolution():
+            overlay = self._env_overlay_snapshot()
+            return self._discover_with_overlay(spec, working_directory, overlay)
 
     def _discover_with_overlay(
         self,
@@ -541,6 +579,9 @@ class ToolchainManager:
         )
 
     def _is_executable(self, path: str) -> bool:
+        return self._probe_once("executable", path, lambda: self._ask_is_executable(path))
+
+    def _ask_is_executable(self, path: str) -> bool:
         result = self.orchestrator.execute_command(
             f"test -x {shlex.quote(path)} && echo EXISTS || echo MISSING"
         )
@@ -610,6 +651,9 @@ class ToolchainManager:
         return None
 
     def _probe_version(self, path: str) -> Optional[str]:
+        return self._probe_once("version", path, lambda: self._ask_version(path))
+
+    def _ask_version(self, path: str) -> Optional[str]:
         result = self.orchestrator.execute_command(f"{shlex.quote(path)} -version")
         if result.get("exit_code") != 0:
             return None

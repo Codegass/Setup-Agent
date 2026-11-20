@@ -8393,7 +8393,20 @@ class ReActEngine:
         )
 
     def _execute_tool_call(self, call: ToolCall) -> ToolExecution:
-        """Execute one call and audit construction-time persistence failure."""
+        """Execute one call and audit construction-time persistence failure.
+
+        The model's call may run anything in the container, so it ends every
+        open overlay stretch's reading when it starts and when it ends.
+        """
+        from sag.runtime.env_overlay import end_overlay_stretches
+
+        end_overlay_stretches()
+        try:
+            return self._execute_tool_call_once(call)
+        finally:
+            end_overlay_stretches()
+
+    def _execute_tool_call_once(self, call: ToolCall) -> ToolExecution:
         try:
             return self._get_tool_orchestrator().execute(call)
         except OutputPersistenceError as exc:

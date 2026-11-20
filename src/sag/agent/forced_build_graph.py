@@ -33,6 +33,7 @@ from typing import Any, Literal, Mapping
 
 from loguru import logger
 
+from sag.runtime.overlay_stretch import overlay_stretch
 from sag.runtime.container_io import (
     ContainerFileReadError,
     read_container_text,
@@ -993,14 +994,15 @@ class BuildGraphProofs:
         observations: list[tuple[str, str, str]] = []
         token = _OBSERVATIONS.set(observations)
         try:
-            boundary = verify_forced_candidate_build_graph(
-                orchestrator,
-                project_root=project_root,
-                candidate_root=candidate_root,
-                system=system,
-                max_depth=max_depth,
-                max_nodes=max_nodes,
-            )
+            with overlay_stretch(orchestrator):
+                boundary = verify_forced_candidate_build_graph(
+                    orchestrator,
+                    project_root=project_root,
+                    candidate_root=candidate_root,
+                    system=system,
+                    max_depth=max_depth,
+                    max_nodes=max_nodes,
+                )
         finally:
             _OBSERVATIONS.reset(token)
         self.walks += 1

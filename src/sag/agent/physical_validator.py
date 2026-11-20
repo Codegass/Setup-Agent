@@ -24,6 +24,8 @@ Example Usage:
         print("Project built and tested successfully!")
 """
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -32,8 +34,20 @@ import re
 import shlex
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 from urllib.parse import quote, unquote, urlparse
 
 from loguru import logger
@@ -48,6 +62,7 @@ from sag.agent.receipt_structure import module_key as _receipt_module_key
 from sag.agent.receipt_test_rows import _SUREFIRE_RETRIES_SOURCE
 from sag.case_census import TestCensus, census_from_catalog_summary, produce_census
 from sag.config.settings import DEFAULT_BUILD_COVERAGE_THRESHOLD
+from sag.runtime.overlay_stretch import in_overlay_stretch
 from sag.runtime.container_io import (
     ContainerFileReadError,
 )
@@ -1393,6 +1408,15 @@ def decide_test_evidence(
     )
 
 
+#: How many probe commands one batched container command asks.
+PROBE_BATCH_SIZE = 200
+_PROBE_MARK = "SAG_PROBE_V1"
+_PROBE_END = "SAG_PROBES_END_V1"
+
+#: The largest report file read in a batch; a larger one is read on its own.
+REPORT_READ_MAX_BYTES = 512_000
+
+
 def _format_build_duration(seconds: float) -> str:
     """Human-friendly build duration.
 
@@ -1516,7 +1540,13 @@ class PhysicalValidator:
                     "error": "No docker orchestrator available",
                 }
 
-            result = self.docker_orchestrator.execute_command(command)
+            answered = getattr(self, "_probe_answers", None)
+            if answered and command in answered:
+                # Answered by the batched probe this command was asked in;
+                # the same text, the same environment, the same moment.
+                result = answered.pop(command)
+            else:
+                result = self.docker_orchestrator.execute_command(command)
 
             # Standardize result format
             exit_code = result.get("exit_code", 1)  # Default to failure if not provided
@@ -1552,6 +1582,107 @@ class PhysicalValidator:
                 "error": str(e),
                 "command": command[:100] + "..." if len(command) > 100 else command,
             }
+
+    @contextmanager
+    def _probes_answered_together(self, commands: Sequence[str]) -> Iterator[None]:
+        """Ask ``commands`` in one container command; inside, each is answered from it.
+
+        ``_execute_command_with_logging`` takes a command's answer from here
+        once, exactly as its own command would have answered: the same text
+        run by the same shell in the same environment. A command the batch
+        could not answer exactly, or one asked again, runs on its own.
+        """
+        previous = getattr(self, "_probe_answers", None)
+        answers = dict(previous or {})
+        try:
+            answers.update(self._probe_many(commands))
+        except Exception as exc:
+            logger.debug(f"batched probes unavailable: {exc}")
+        self._probe_answers = answers
+        try:
+            yield
+        finally:
+            self._probe_answers = previous
+
+    def _probe_many(self, commands: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """Run several probe commands in one container command, each answer exact.
+
+        Each command runs as ``/bin/bash -c <its text>`` inside the batch, with
+        its stdout and stderr captured apart and its exit status kept, and its
+        answer is rebuilt as ``execute_command`` builds one (decoded, stripped,
+        and cut by the orchestrator's presentation rule). Only a clean answer
+        is kept: status 0 or 1 and nothing on stderr. Everything else, and
+        every command of a batch whose reply does not verify, is left out and
+        runs on its own.
+        """
+        orchestrator = self.docker_orchestrator
+        present = getattr(orchestrator, "present_command_output", None)
+        if orchestrator is None or not callable(present):
+            return {}
+        wanted = list(dict.fromkeys(command for command in commands if command))
+        answers: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(wanted), PROBE_BATCH_SIZE):
+            batch = wanted[start : start + PROBE_BATCH_SIZE]
+            lines = ['t="$(mktemp -d)" || exit 97']
+            for index, command in enumerate(batch):
+                lines.append(
+                    f'/bin/bash -c {shlex.quote(command)} >"$t/o" 2>"$t/e"; s=$?; '
+                    f"printf '{_PROBE_MARK}\\t{index}\\t%s\\t' \"$s\"; "
+                    'base64 -w 0 <"$t/o" || exit 98; printf \'\\t\'; '
+                    'base64 -w 0 <"$t/e" || exit 98; printf \'\\n\''
+                )
+            lines.append(f"rm -rf -- \"$t\"; printf '{_PROBE_END}\\n'")
+            script = "\n".join(lines)
+            try:
+                result = orchestrator.execute_command(script, truncate_output=False)
+            except Exception as exc:
+                logger.debug(f"batched probe command failed: {exc}")
+                continue
+            if (
+                not isinstance(result, Mapping)
+                or result.get("exit_code") != 0
+                or result.get("dispatch_status")
+                or (result.get("stderr") or "")
+            ):
+                continue
+            frames = str(result.get("stdout") or result.get("output") or "").split("\n")
+            if not frames or frames[-1] != _PROBE_END or len(frames) != len(batch) + 1:
+                continue
+            parsed: Dict[str, Dict[str, Any]] = {}
+            for index, (command, frame) in enumerate(zip(batch, frames)):
+                fields = frame.split("\t")
+                if (
+                    len(fields) != 5
+                    or fields[0] != _PROBE_MARK
+                    or fields[1] != str(index)
+                    or re.fullmatch(r"0|[1-9][0-9]{0,2}", fields[2]) is None
+                ):
+                    parsed = {}
+                    break
+                try:
+                    stdout = base64.b64decode(fields[3], validate=True)
+                    stderr = base64.b64decode(fields[4], validate=True)
+                except (binascii.Error, ValueError):
+                    parsed = {}
+                    break
+                if stderr or fields[2] not in ("0", "1"):
+                    # Not a clean answer: this probe runs on its own.
+                    continue
+                exit_code = int(fields[2])
+                output = present(
+                    command,
+                    stdout.decode("utf-8", errors="replace").strip() if stdout else "",
+                    True,
+                )
+                parsed[command] = {
+                    "success": exit_code == 0,
+                    "exit_code": exit_code,
+                    "output": output,
+                    "stdout": output,
+                    "stderr": "",
+                }
+            answers.update(parsed)
+        return answers
 
     def validate_build_artifacts(self, project_name: str = None) -> Dict[str, any]:
         """
@@ -4313,6 +4444,7 @@ class PhysicalValidator:
         logger.warning(f"Could not extract any test data from {file_path}, returning zeros")
         return {"total": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "testcases": []}
 
+    @in_overlay_stretch()
     def validate_build_status(self, project_name: str) -> Dict[str, any]:
         """
         Build status validation based on physical evidence hierarchy.
@@ -6659,6 +6791,7 @@ class PhysicalValidator:
         ]
         return relative[:limit]
 
+    @in_overlay_stretch()
     def validate_test_status(self, project_name: str) -> Dict[str, any]:
         """
         Validate test execution status with pass rate calculation.
@@ -6920,6 +7053,7 @@ class PhysicalValidator:
 
         return result
 
+    @in_overlay_stretch()
     def validate_project_analysis_status(self, project_name: str = None) -> Dict[str, any]:
         """
         Validate whether project analysis has been performed.
@@ -7580,6 +7714,50 @@ class PhysicalValidator:
         if project_dir not in module_dirs:
             module_dirs = [project_dir] + module_dirs
 
+        # Every module's probes of one kind are asked together, in one
+        # container command per kind; the loop below takes each answer as its
+        # own command would have given it.
+        per_kind: List[List[str]] = [[], [], [], []]
+        for module_dir in module_dirs:
+            per_kind[0].append(
+                f"find '{module_dir}/{classes_glob}' -name '*.class' -type f 2>/dev/null | wc -l"
+            )
+            per_kind[1].append(
+                f"find '{module_dir}/{jars_glob}' -name '*.jar' -type f "
+                f"-not -path '*/gradle/wrapper/*' 2>/dev/null | wc -l"
+            )
+            per_kind[2].extend(
+                f"test -d {module_dir}/{sub} && echo EXISTS" for sub in report_subdirs
+            )
+            per_kind[3].append(f"test -d {module_dir}/src/test && echo EXISTS")
+        with ExitStack() as answered:
+            if len(module_dirs) > 1:
+                for kind in per_kind:
+                    answered.enter_context(self._probes_answered_together(kind))
+            return self._scan_module_records(
+                project_dir,
+                build_system,
+                module_dirs,
+                classes_glob=classes_glob,
+                jars_glob=jars_glob,
+                report_subdirs=report_subdirs,
+                sep=sep,
+                declared_count=declared_count,
+            )
+
+    def _scan_module_records(
+        self,
+        project_dir: str,
+        build_system: str,
+        module_dirs: List[str],
+        *,
+        classes_glob: str,
+        jars_glob: str,
+        report_subdirs: List[str],
+        sep: str,
+        declared_count: int,
+    ) -> List[Dict[str, any]]:
+        """The per-module records of ``scan_modules``, probe by probe."""
         modules: List[Dict[str, any]] = []
         for module_dir in module_dirs:
             rel = module_dir[len(project_dir) :].strip("/") or "."
@@ -7712,14 +7890,34 @@ class PhysicalValidator:
         Sums testsuite attributes across the module's XML files; failing names
         are testcases containing a <failure> or <error> child.
         """
-        if not self.docker_orchestrator or not report_dirs:
-            return {}
+        return self.parse_modules_test_reports([(module_dir, report_dirs)])[0]
 
-        import re as _re
+    def parse_modules_test_reports(
+        self, requests: Sequence[Tuple[str, List[str]]]
+    ) -> List[Dict[str, any]]:
+        """``parse_module_test_reports`` for several modules, their files read together.
 
-        totals = {"tests_total": 0, "tests_failed": 0, "tests_errors": 0, "tests_skipped": 0}
-        failing: List[str] = []
+        Each module's report files are listed as before; then the files of all
+        of them are read at once (``_report_file_outputs``), so a reactor
+        costs a few commands, not one per file, and a file unchanged since
+        this validator last read it is not read again.
+        """
+        if not self.docker_orchestrator:
+            return [{} for _ in requests]
+        listed = [
+            self._module_report_files(report_dirs) if report_dirs else None
+            for _module_dir, report_dirs in requests
+        ]
+        outputs = self._report_file_outputs(
+            [path for files in listed if files for path in files]
+        )
+        return [
+            self._module_report_totals(report_dirs, files, outputs) if files is not None else {}
+            for (_module_dir, report_dirs), files in zip(requests, listed)
+        ]
 
+    def _module_report_files(self, report_dirs: List[str]) -> List[str]:
+        """One module's report XML files, in order, each once."""
         # Collect XML file paths from ALL report dirs, then dedupe by absolute
         # path BEFORE parsing. Gradle's modern layout nests report dirs
         # (build/test-results/test lives inside build/test-results), and
@@ -7742,9 +7940,86 @@ class PhysicalValidator:
                 seen_files.add(f)
                 ordered_files.append(f)
 
+        return ordered_files
+
+    def _report_file_outputs(self, paths: Sequence[str]) -> Dict[str, str]:
+        """Each report file's output as its own ``cat '<path>'`` would have given it.
+
+        Files are read in batches through the bounded prefix reader, and the
+        bytes are turned into exactly the text ``execute_command`` returns for
+        that ``cat`` (decoded, stripped, and cut by the orchestrator's own
+        presentation rule). A file this validator read before is first asked
+        for its size and digest, all of them in one command; one whose identity
+        is unchanged is not read again. Anything the batch cannot answer
+        exactly (a file over the bound, an unreadable one, a name the ``cat``
+        command would quote differently, a batch that did not verify) is read
+        with today's ``cat``.
+        """
+        from sag.runtime.container_io import (
+            container_file_identities,
+            read_container_prefixes,
+        )
+
+        wanted = list(dict.fromkeys(paths))
+        outputs: Dict[str, str] = {}
+        present = getattr(self.docker_orchestrator, "present_command_output", None)
+        known: Dict[str, Tuple[int, str, str]] = getattr(self, "_report_reads", None) or {}
+        self._report_reads = known
+        batchable = [path for path in wanted if "'" not in path] if callable(present) else []
+
+        cached = [path for path in batchable if path in known]
+        if cached:
+            try:
+                identities = container_file_identities(self.docker_orchestrator, cached)
+            except Exception as exc:
+                logger.debug(f"report identity probe unavailable: {exc}")
+                identities = [None] * len(cached)
+            for path, identity in zip(cached, identities):
+                size, digest, output = known[path]
+                if identity is not None and identity == (size, digest):
+                    outputs[path] = output
+                else:
+                    known.pop(path, None)
+
+        to_read = [path for path in batchable if path not in outputs]
+        if to_read:
+            try:
+                answers = read_container_prefixes(
+                    self.docker_orchestrator,
+                    [(path, REPORT_READ_MAX_BYTES) for path in to_read],
+                    batch_bytes=REPORT_READ_MAX_BYTES,
+                )
+            except Exception as exc:
+                logger.debug(f"batched report reads unavailable: {exc}")
+                answers = [None] * len(to_read)
+            for path, answer in zip(to_read, answers):
+                if answer is None or answer[1]:
+                    continue
+                raw = answer[0]
+                command = f"cat '{path}'"
+                output = present(
+                    command, raw.decode("utf-8", errors="replace").strip(), True
+                )
+                outputs[path] = output
+                known[path] = (len(raw), hashlib.sha256(raw).hexdigest(), output)
+
+        for path in wanted:
+            if path not in outputs:
+                cat = self._execute_command_with_logging(f"cat '{path}'", f"reading {path}")
+                outputs[path] = cat.get("output") or ""
+        return outputs
+
+    def _module_report_totals(
+        self, report_dirs: List[str], ordered_files: List[str], outputs: Mapping[str, str]
+    ) -> Dict[str, any]:
+        """One module's counts and failing names from its files' read outputs."""
+        import re as _re
+
+        totals = {"tests_total": 0, "tests_failed": 0, "tests_errors": 0, "tests_skipped": 0}
+        failing: List[str] = []
+
         for xml_file in ordered_files:
-            cat = self._execute_command_with_logging(f"cat '{xml_file}'", f"reading {xml_file}")
-            content = cat.get("output") or ""
+            content = outputs.get(xml_file) or ""
             # Parse each <testsuite ...> open tag, reading attributes
             # independently. Surefire and Gradle emit them in different orders
             # (Gradle: name, tests, skipped, failures, errors), so a single
@@ -8615,6 +8890,34 @@ class PhysicalValidator:
         snapshot = snapshot or self._bounded_maven_reactor(project_dir)
         expected: List[Dict[str, str]] = []
         artifact_conflicts = set(snapshot.conflicts)
+        leaves = [record for record in snapshot.records if not record.has_safe_children]
+        if len(leaves) > 1:
+            # The per-module probes the leaves may ask, each kind for all of
+            # them in one container command. A probe a leaf does not ask is
+            # never read; one it asks that the batch could not answer runs
+            # on its own.
+            with ExitStack() as answered:
+                for kind in (
+                    "cat {}/target/maven-archiver/pom.properties 2>/dev/null",
+                    "test -d {}/src/main/java && echo EXISTS",
+                    "find {}/src/main/java -name '*.java' -type f 2>/dev/null | wc -l",
+                ):
+                    answered.enter_context(
+                        self._probes_answered_together(
+                            [kind.format(record.module_dir) for record in leaves]
+                        )
+                    )
+                return self._collect_maven_expected_artifacts(
+                    snapshot, expected, artifact_conflicts
+                )
+        return self._collect_maven_expected_artifacts(snapshot, expected, artifact_conflicts)
+
+    def _collect_maven_expected_artifacts(
+        self,
+        snapshot: _MavenReactorSnapshot,
+        expected: List[Dict[str, str]],
+        artifact_conflicts: set,
+    ) -> List[Dict[str, str]]:
         for record in snapshot.records:
             # Preserve the historical rule: aggregator nodes with active modules
             # contribute no direct artifact expectation; their safe leaves do.

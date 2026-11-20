@@ -32,6 +32,11 @@ CONTROL_EXEC_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bi
 DETACHED_TERMINAL_AUTHORITY = "docker_exec_inspect_v1"
 DETACHED_POLL_TAIL_MAX_BYTES = 6144
 DETACHED_INLINE_OUTPUT_MAX_CHARS = 10000
+# What a project command prints, and the status it exits with, when the
+# overlay file no longer holds the bytes of the stretch reading it was given.
+# The random part keeps any command's own output from being taken for it.
+OVERLAY_CHANGED_MARKER = f"__SAG_OVERLAY_CHANGED_{uuid.uuid4().hex}__"
+OVERLAY_CHANGED_EXIT = 86
 
 # What SAG's own steps run inside the container. Container creation installs
 # the commands (apt) and SAG's execs name the absolute paths; an adopted
@@ -543,10 +548,36 @@ class DockerOrchestrator:
             return runtime_environment
         return {**runtime_environment, **project_user_environment(project_user)}
 
-    def _default_exec_environment(
-        self, environment: Optional[Dict[str, str]] = None
+    def _exec_environment_with_reading(
+        self, environment: Optional[Dict[str, str]], reading: Optional[Dict[str, Any]]
     ) -> Dict[str, str]:
-        """Merge controller env with the exact host-authorized runtime overlay."""
+        """``_default_exec_environment`` with a stretch reading where it takes one.
+
+        A replacement that does not take ``reading`` (a test seam) is called
+        as before and never reuses a reading.
+        """
+        if reading is None:
+            return self._default_exec_environment(environment)
+        try:
+            return self._default_exec_environment(environment, reading=reading)
+        except TypeError as exc:
+            if "reading" not in str(exc):
+                raise
+            reading.clear()
+            return self._default_exec_environment(environment)
+
+    def _default_exec_environment(
+        self,
+        environment: Optional[Dict[str, str]] = None,
+        *,
+        reading: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, str]:
+        """Merge controller env with the exact host-authorized runtime overlay.
+
+        Given ``reading``, an open overlay stretch may answer the container read
+        and ``reading`` says whether it did (``held``) and with which bytes
+        (``raw``, at ``path``); the caller must then guard its command.
+        """
 
         base = {
             **default_utf8_environment(environment),
@@ -573,7 +604,78 @@ class DockerOrchestrator:
             )
         from sag.runtime.env_overlay import EnvOverlayStore
 
-        return EnvOverlayStore(self).authorized_environment(base)
+        store = EnvOverlayStore(self)
+        if reading is None:
+            return store.authorized_environment(base)
+        resolved = store.authorized_environment(base, reuse_stretch_reading=True)
+        reading["held"] = store.last_reading_held
+        reading["raw"] = store._loaded_raw
+        reading["path"] = store.overlay_json
+        return resolved
+
+    def present_command_output(self, command: str, output: str, truncate_output: bool) -> str:
+        """The output ``execute_command`` returns for ``command``, from its stripped text.
+
+        The cut that protects the model's context (JSON- and XML-aware, else
+        head and tail) is decided here, from the command text and the output
+        alone, so a batched read can give each file exactly the output its own
+        ``cat`` would have given.
+        """
+        # IMPROVED: Content-aware truncation logic
+        original_length = len(output)
+        if truncate_output and original_length > 10000:  # ~100 lines threshold
+            lines = output.split("\n")
+            if len(lines) > 100:
+                # Check if this is JSON content that needs protection
+                if self._is_json_content(output, command):
+                    # For JSON files, apply smart truncation that preserves validity
+                    output = self._smart_json_truncate(output, max_entries=10)
+                    logger.info(f"🔧 Applied JSON-aware truncation to preserve file integrity")
+                # Check if this is XML/POM content that needs special handling
+                elif self._is_xml_content(output, command):
+                    # For XML/POM files, apply smart truncation that preserves error-prone sections
+                    output = self._smart_xml_truncate(output, max_lines=150)
+                    logger.info(
+                        f"🔧 Applied XML-aware truncation to preserve error-prone sections"
+                    )
+                else:
+                    # Head and tail only. Bookkeeping, not an alarm: every
+                    # caller left on this path reads the exit code, and the
+                    # model-facing tools opt out of the cut (`bash` passes
+                    # truncate_output=False; a detached build log is read
+                    # whole). The marker stays in the output because it is
+                    # true; the log states what was kept, at DEBUG.
+                    truncated = (
+                        "\n".join(lines[:25])
+                        + f"\n... [ORCHESTRATOR TRUNCATED: {len(lines)} lines, {original_length} chars] ...\n"
+                        + "\n".join(lines[-25:])
+                    )
+                    logger.debug(
+                        f"{command[:60]}: {len(lines)} lines ({original_length} chars); "
+                        "kept the first 25 and last 25"
+                    )
+                    output = truncated
+
+        # Smart debug logging: show structure of truncated output
+        if (
+            original_length > 10000 and len(output.split("\n")) <= 60
+        ):  # If we applied truncation
+            # For truncated output, show the structure more clearly
+            output_lines = output.split("\n")
+            if len(output_lines) > 10:
+                debug_display = (
+                    "\n".join(output_lines[:5])
+                    + f"\n... [Truncated output: showing first 5 + last 5 lines of {len(output_lines)} total] ...\n"
+                    + "\n".join(output_lines[-5:])
+                )
+            else:
+                debug_display = output
+            logger.debug(f"Command output (showing truncation structure):\n{debug_display}")
+        else:
+            # For normal output, use character limit
+            debug_output = output[:500] + "..." if len(output) > 500 else output
+            logger.debug(f"Command output (truncated for logs):\n{debug_output}")
+        return output
 
     def _is_json_content(self, output: str, command: str) -> bool:
         """
@@ -840,20 +942,33 @@ class DockerOrchestrator:
             logger.info(f"Working directory: {workdir}")
 
         runner_dispatched = False
+        overlay_reading: Dict[str, Any] = {}
         try:
             # Prepare environment
             project_user = (
                 None if _clean_control_path else self._dispatch_project_user(as_project_user)
             )
+            # A command that drops to the project user cannot be trusted to
+            # see the overlay file as root does, so it never reuses a reading.
             runtime_environment = (
                 None
                 if _clean_control_path
                 else self._with_project_user_identity(
-                    self._default_exec_environment(environment), project_user
+                    self._exec_environment_with_reading(
+                        environment, overlay_reading if project_user is None else None
+                    ),
+                    project_user,
                 )
             )
+            overlay_guard = ""
+            if overlay_reading.get("held"):
+                from sag.runtime.env_overlay import overlay_unchanged_guard
+
+                overlay_guard = overlay_unchanged_guard(
+                    overlay_reading["path"], overlay_reading["raw"], OVERLAY_CHANGED_MARKER
+                )
             exec_command = self._isolated_exec_argv(
-                wrapped_command,
+                overlay_guard + wrapped_command,
                 runtime_environment=runtime_environment,
                 timeout_seconds=timeout_seconds,
                 project_user=project_user,
@@ -892,62 +1007,31 @@ class DockerOrchestrator:
                 stderr_str = ""
                 exit_code = result.exit_code
 
+            if (
+                overlay_guard
+                and exit_code == OVERLAY_CHANGED_EXIT
+                and output == OVERLAY_CHANGED_MARKER
+            ):
+                # The file changed since the stretch read it, or could not be
+                # checked; nothing of the command ran. Read it again and run
+                # the command exactly as it would have run without a stretch.
+                from sag.runtime.env_overlay import end_overlay_stretches
+
+                logger.debug("env overlay changed inside a stretch; reading it again")
+                end_overlay_stretches()
+                return self.execute_command(
+                    command,
+                    workdir=workdir,
+                    capture_stderr=capture_stderr,
+                    environment=environment,
+                    timeout=timeout,
+                    truncate_output=truncate_output,
+                    as_project_user=as_project_user,
+                )
+
             logger.debug(f"Command finished with exit code: {exit_code}")
 
-            # IMPROVED: Content-aware truncation logic
-            original_length = len(output)
-            if truncate_output and original_length > 10000:  # ~100 lines threshold
-                lines = output.split("\n")
-                if len(lines) > 100:
-                    # Check if this is JSON content that needs protection
-                    if self._is_json_content(output, command):
-                        # For JSON files, apply smart truncation that preserves validity
-                        output = self._smart_json_truncate(output, max_entries=10)
-                        logger.info(f"🔧 Applied JSON-aware truncation to preserve file integrity")
-                    # Check if this is XML/POM content that needs special handling
-                    elif self._is_xml_content(output, command):
-                        # For XML/POM files, apply smart truncation that preserves error-prone sections
-                        output = self._smart_xml_truncate(output, max_lines=150)
-                        logger.info(
-                            f"🔧 Applied XML-aware truncation to preserve error-prone sections"
-                        )
-                    else:
-                        # Head and tail only. Bookkeeping, not an alarm: every
-                        # caller left on this path reads the exit code, and the
-                        # model-facing tools opt out of the cut (`bash` passes
-                        # truncate_output=False; a detached build log is read
-                        # whole). The marker stays in the output because it is
-                        # true; the log states what was kept, at DEBUG.
-                        truncated = (
-                            "\n".join(lines[:25])
-                            + f"\n... [ORCHESTRATOR TRUNCATED: {len(lines)} lines, {original_length} chars] ...\n"
-                            + "\n".join(lines[-25:])
-                        )
-                        logger.debug(
-                            f"{command[:60]}: {len(lines)} lines ({original_length} chars); "
-                            "kept the first 25 and last 25"
-                        )
-                        output = truncated
-
-            # Smart debug logging: show structure of truncated output
-            if (
-                original_length > 10000 and len(output.split("\n")) <= 60
-            ):  # If we applied truncation
-                # For truncated output, show the structure more clearly
-                output_lines = output.split("\n")
-                if len(output_lines) > 10:
-                    debug_display = (
-                        "\n".join(output_lines[:5])
-                        + f"\n... [Truncated output: showing first 5 + last 5 lines of {len(output_lines)} total] ...\n"
-                        + "\n".join(output_lines[-5:])
-                    )
-                else:
-                    debug_display = output
-                logger.debug(f"Command output (showing truncation structure):\n{debug_display}")
-            else:
-                # For normal output, use character limit
-                debug_output = output[:500] + "..." if len(output) > 500 else output
-                logger.debug(f"Command output (truncated for logs):\n{debug_output}")
+            output = self.present_command_output(command, output, truncate_output)
 
             # Enhanced success detection for build tools
             # Check for explicit failure markers in addition to exit code
@@ -997,6 +1081,11 @@ class DockerOrchestrator:
                 "runner_dispatched": True,
             }
         except Exception as e:
+            if not _clean_control_path:
+                # An error inside a stretch ends its reading.
+                from sag.runtime.env_overlay import end_overlay_stretches
+
+                end_overlay_stretches()
             logger.error(f"Failed to execute command '{command}': {e}")
             dispatch_status = (
                 "environment_overlay_unavailable"
@@ -1387,6 +1476,30 @@ class DockerOrchestrator:
         the pid/pgid/identity files and the log descriptors stay root; only the
         final ``exec`` drops to the user, in place, so pid = pgid = sid holds.
         """
+        # A job starting, or a look at one that may have ended, ends every
+        # overlay stretch's reading.
+        from sag.runtime.env_overlay import end_overlay_stretches
+
+        end_overlay_stretches()
+        try:
+            return self._execute_command_detached_once(
+                command,
+                workdir=workdir,
+                environment=environment,
+                _clean_control_path=_clean_control_path,
+                as_project_user=as_project_user,
+            )
+        finally:
+            end_overlay_stretches()
+
+    def _execute_command_detached_once(
+        self,
+        command: str,
+        workdir: Optional[str] = None,
+        environment: Optional[Dict[str, str]] = None,
+        _clean_control_path: bool = False,
+        as_project_user: bool = False,
+    ) -> Dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
         log_path = f"{self.DISPATCH_DIR}/{job_id}.log"
         exit_code_path = f"{log_path}.exit"
@@ -1860,6 +1973,28 @@ class DockerOrchestrator:
         slack)? ``NOW:`` always carries the container clock so the caller's
         next ``progress_since`` never mixes host and container time.
         """
+        # A job starting, or a look at one that may have ended, ends every
+        # overlay stretch's reading.
+        from sag.runtime.env_overlay import end_overlay_stretches
+
+        end_overlay_stretches()
+        try:
+            return self._poll_detached_command_once(
+                handle,
+                tail_lines=tail_lines,
+                progress_workdir=progress_workdir,
+                progress_since=progress_since,
+            )
+        finally:
+            end_overlay_stretches()
+
+    def _poll_detached_command_once(
+        self,
+        handle: Dict[str, Any],
+        tail_lines: int = 40,
+        progress_workdir: Optional[str] = None,
+        progress_since: Optional[int] = None,
+    ) -> Dict[str, Any]:
         terminal = self.inspect_detached_terminal(handle)
         if terminal.get("probe_success") is not True:
             return {
@@ -2352,6 +2487,19 @@ class DockerOrchestrator:
         self, handle: Dict[str, Any], poll: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Build an execute_command-shaped result for a finished detached command."""
+        # A job starting, or a look at one that may have ended, ends every
+        # overlay stretch's reading.
+        from sag.runtime.env_overlay import end_overlay_stretches
+
+        end_overlay_stretches()
+        try:
+            return self._collect_detached_result_once(handle, poll)
+        finally:
+            end_overlay_stretches()
+
+    def _collect_detached_result_once(
+        self, handle: Dict[str, Any], poll: Dict[str, Any]
+    ) -> Dict[str, Any]:
         state = self._detached_poll_state(poll)
         exit_code = poll.get("exit_code")
         accepted = bool(

@@ -208,6 +208,11 @@ class FakeTree:
         tokens = (
             shlex.split(command) if "\n" not in command or command.startswith("python3 -c ") else []
         )
+        if "SAG_FILE_PREFIXES_END_V1" in command:
+            # This fake answers only the one-file read: a batched read fails
+            # here, so these tests run the one-by-one path every batch falls
+            # back to (the batch itself is tested on a real shell).
+            return fail("batched read: not answered by this fake")
         if "SAG_FILE_PREFIX_V1" in command:
             path, limit = tokens[-2:]
             relative = self.relative(path)
@@ -268,7 +273,11 @@ class FakeTree:
         ]
 
     def reads(self):
-        return [command for command in self.commands if "SAG_FILE_PREFIX_V1" in command]
+        return [
+            command
+            for command in self.commands
+            if "SAG_FILE_PREFIX_V1" in command and "SAG_FILE_PREFIXES_END_V1" not in command
+        ]
 
 
 def paths_of(result):

@@ -219,6 +219,28 @@ def _record_richness(module: dict[str, Any]) -> int:
     )
 
 
+def _parse_reports(
+    validator: Any, wanted: list[tuple[str, str, list[str]]]
+) -> list[dict[str, Any]]:
+    """Each module's parsed reports: all modules' files read together when the
+    validator can (``parse_modules_test_reports``), else one module at a time."""
+    together = getattr(validator, "parse_modules_test_reports", None)
+    if callable(together):
+        try:
+            answers = list(together([(module_dir, dirs) for _, module_dir, dirs in wanted]))
+            if len(answers) == len(wanted) and all(isinstance(a, dict) for a in answers):
+                return answers
+        except Exception:
+            pass
+    parsed: list[dict[str, Any]] = []
+    for _path, module_dir, report_dirs in wanted:
+        try:
+            parsed.append(validator.parse_module_test_reports(module_dir, report_dirs))
+        except Exception:
+            parsed.append({})
+    return parsed
+
+
 def module_coverage(validator, project_name) -> dict[str, Any] | None:
     """Scan both JVM systems, merge per path (richer record wins — the July
     mixed-layout semantics), parse per-module test reports, and roll up.
@@ -267,15 +289,18 @@ def module_coverage(validator, project_name) -> dict[str, Any] | None:
             return None
 
         tests: dict[str, Any] = {}
-        for path, module in merged.items():
-            report_dirs = module.get("report_dirs") or []
-            if not report_dirs:
-                continue
-            module_dir = f"{project_dir}/{path}" if path != "." else project_dir
-            try:
-                parsed = validator.parse_module_test_reports(module_dir, report_dirs)
-            except Exception:
-                parsed = {}
+        wanted = [
+            (
+                path,
+                f"{project_dir}/{path}" if path != "." else project_dir,
+                module.get("report_dirs") or [],
+            )
+            for path, module in merged.items()
+            if module.get("report_dirs")
+        ]
+        for path, parsed in zip(
+            (path for path, _, _ in wanted), _parse_reports(validator, wanted)
+        ):
             if parsed:
                 tests[path] = parsed
 

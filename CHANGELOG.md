@@ -8,6 +8,54 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### SAG's own time per run, second round: the same facts from far fewer container commands (2026-11-20)
+
+- **The environment overlay is read once per stretch.** Every project command
+  read `env_overlay.json` from the container before it ran: 8,245 of the six
+  recorded attempts' commands, 418 s. The phase-close validations, the survey,
+  the module-graph walk, the report and one toolchain resolution now each run
+  as a stretch: its first command reads the file, the later ones reuse that
+  reading. The host check of the bytes still runs for every command. A
+  reused reading is never trusted blindly: each such command first checks, in
+  the same container process, that the file still holds exactly those bytes,
+  and if not (a process the model left running wrote it, or the check cannot
+  run) nothing of it runs and it reads the file again and runs as before. The
+  reading also ends when the model's tool call starts or ends, when a job
+  starts or is looked at, on SAG's own overlay write, on an error, and when
+  the held bytes no longer pass the host check. A command that drops to the
+  project user never reuses a reading, and a read that decides something
+  other than a command's environment always reads the file itself.
+- **Test report files are read together, and an unchanged one is not read
+  again.** The module scan read each surefire, failsafe or Gradle report with
+  its own `cat` (plus its overlay read), at the build close and again at the
+  test close: 560 in one attempt. All modules' reports are now read in a few
+  commands of at most 512,000 bytes of content each, and each file's text is
+  exactly what its own `cat` returned, including the orchestrator's cut of a
+  long output. At a later close the files read before are asked their size
+  and digest in one command; an unchanged one is not read again. A file over
+  the bound, one that cannot be read, a name the `cat` would quote another
+  way, or a batch whose answer does not verify is read with `cat` as before.
+- **The survey reads its files in batches.** The document map and the claim
+  rereads read one bounded prefix per process (1,323 commands, 165 s). They
+  now read as many files per command as fit in 512,000 bytes of content, with
+  the same per-file bound, the same extra byte, digest and base64 framing;
+  the map, its fingerprint and the claims are the same bytes. A file the batch
+  cannot answer is read on its own, where an unreadable file stays unreadable.
+- **A phase close's per-module probes are asked once per kind.** The class
+  and jar counts, the report-directory and test-source checks of the module
+  scan, and the `pom.properties`, `src/main/java` and source-count probes of
+  the expected-artifact walk were one command each per module (about 1,400 at
+  one 44-module test close). Each kind is now one command that runs every
+  module's probe with its own shell and keeps its output and exit status
+  apart; each answer is the one its own command gave. A probe that wrote to
+  stderr or exited other than 0 or 1 runs on its own.
+- **One toolchain resolution asks each executable once.** Finding Maven
+  under `/opt` and again on `PATH` ran `mvn -version` (about 0.9 s) and
+  `test -x` twice for the same file. Within one resolution each is asked
+  once; a new resolution asks again. The other `mvn -version` before a launch
+  (the launch's own check in the project directory) asks another question
+  and is unchanged.
+
 ### The CI's test commands as facts, closing what the review check left open (2026-11-20)
 
 - **A quoted `<(` cannot reach a shell.** The command check let a quoted

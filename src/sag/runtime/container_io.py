@@ -217,6 +217,258 @@ def read_container_prefix(source: Any, path: str, *, max_bytes: int) -> tuple[by
     return raw, has_more
 
 
+_BATCH_SKIP_MARKER = "SAG_FILE_PREFIX_SKIP_V1"
+_BATCH_DEFER_MARKER = "SAG_FILE_PREFIX_DEFER_V1"
+_BATCH_END_MARKER = "SAG_FILE_PREFIXES_END_V1"
+#: How many files one batched command names, and how many bytes their names
+#: may take on its command line.
+PREFIX_BATCH_FILES = 200
+PREFIX_BATCH_ARGV_BYTES = 64 * 1024
+
+_PREFIX_BATCH_SCRIPT = (
+    "import base64,hashlib,sys\n"
+    "budget=int(sys.argv[1])\n"
+    "args=sys.argv[2:]\n"
+    "used=0\n"
+    "for i in range(0,len(args),2):\n"
+    " n=i//2\n"
+    " limit=int(args[i])\n"
+    " try:\n"
+    "  with open(args[i+1],'rb') as source:\n"
+    "   data=source.read(limit+1)\n"
+    " except Exception:\n"
+    f"  print('{_BATCH_SKIP_MARKER}\\t'+str(n))\n"
+    "  continue\n"
+    " raw=data[:limit]\n"
+    " if used and used+len(raw)>budget:\n"
+    f"  print('{_BATCH_DEFER_MARKER}\\t'+str(n))\n"
+    "  break\n"
+    " used+=len(raw)\n"
+    f" print('{_PREFIX_MARKER}\\t'+str(n)+'\\t'+str(len(raw))+'\\t'+"
+    "hashlib.sha256(raw).hexdigest()+'\\t'+str(int(len(data)>limit))+'\\t'+"
+    "base64.b64encode(raw).decode('ascii'))\n"
+    f"print('{_BATCH_END_MARKER}')\n"
+)
+
+
+def _prefix_frame(fields: list[str], max_bytes: int) -> tuple[bytes, bool] | None:
+    """One file's answer, verified exactly as ``read_container_prefix`` verifies it."""
+
+    if (
+        len(fields) != 4
+        or re.fullmatch(r"0|[1-9][0-9]*", fields[0]) is None
+        or len(fields[0]) > len(str(max_bytes))
+        or re.fullmatch(r"[0-9a-f]{64}", fields[1]) is None
+        or fields[2] not in ("0", "1")
+    ):
+        return None
+    byte_count = int(fields[0])
+    has_more = fields[2] == "1"
+    if byte_count > max_bytes or (has_more and byte_count != max_bytes):
+        return None
+    try:
+        raw = base64.b64decode(fields[3], validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if (
+        len(raw) != byte_count
+        or hashlib.sha256(raw).hexdigest() != fields[1]
+        or base64.b64encode(raw).decode("ascii") != fields[3]
+    ):
+        return None
+    return raw, has_more
+
+
+def read_container_prefixes(
+    source: Any,
+    requests: list[tuple[str, int]],
+    *,
+    batch_bytes: int,
+) -> list[tuple[bytes, bool] | None]:
+    """``read_container_prefix`` for many files, in as few commands as the bounds allow.
+
+    ``requests`` holds ``(path, max_bytes)`` pairs. Each answer is exactly what
+    ``read_container_prefix(source, path, max_bytes=max_bytes)`` returns, with
+    the same extra byte, digest and base64 framing, or None where the batch
+    could not give that answer: a file the batch could not open or read, a
+    frame that does not verify, or a whole batch that exited non-zero, came
+    back cut or lost a marker. A caller reads each None one by one, which is
+    where an unreadable file raises as it always did.
+
+    One command's file contents never exceed ``batch_bytes`` unless it holds a
+    single file, so no command answers with more than the largest single read
+    in it would; the files that do not fit go to the next command.
+    """
+
+    answers: list[tuple[bytes, bool] | None] = [None] * len(requests)
+    for path, max_bytes in requests:
+        if type(max_bytes) is not int or max_bytes < 0:
+            raise ValueError("max_bytes must be a nonnegative integer")
+    if type(batch_bytes) is not int or batch_bytes < 0:
+        raise ValueError("batch_bytes must be a nonnegative integer")
+    position = 0
+    while position < len(requests):
+        indices: list[int] = []
+        argv_bytes = 0
+        while (
+            position + len(indices) < len(requests)
+            and len(indices) < PREFIX_BATCH_FILES
+        ):
+            path, limit = requests[position + len(indices)]
+            size = len(shlex.quote(path).encode("utf-8")) + len(str(limit)) + 2
+            if indices and argv_bytes + size > PREFIX_BATCH_ARGV_BYTES:
+                break
+            argv_bytes += size
+            indices.append(position + len(indices))
+        arguments = " ".join(
+            f"{requests[index][1]} {shlex.quote(requests[index][0])}" for index in indices
+        )
+        command = f"python3 -c {shlex.quote(_PREFIX_BATCH_SCRIPT)} {batch_bytes} {arguments}"
+        try:
+            result = _execute_untruncated(source, command)
+        except Exception:
+            result = None
+        verified = (
+            _batch_frames(result, [requests[index][1] for index in indices], batch_bytes)
+            if result is not None
+            else None
+        )
+        if verified is None:
+            # Nothing of a failed batch is trusted; every file in it is read
+            # one by one.
+            position += len(indices)
+            continue
+        frames, consumed = verified
+        for offset, frame in frames.items():
+            answers[indices[offset]] = frame
+        position += consumed
+    return answers
+
+
+def _batch_frames(
+    result: Mapping[str, Any], limits: list[int], batch_bytes: int
+) -> tuple[dict[int, tuple[bytes, bool] | None], int] | None:
+    """One batch's verified answers and how many files it covered, or None for all of it.
+
+    A file the batch deferred (it did not fit) is not covered: the next batch
+    starts with it.
+    """
+
+    if (
+        result.get("success") is False
+        or type(result.get("exit_code")) is not int
+        or result["exit_code"] != 0
+        or result.get("dispatch_status")
+    ):
+        return None
+    output = result.get("output")
+    largest = max([batch_bytes, *limits]) if limits else batch_bytes
+    bound = ((largest + 2) // 3 * 4) + 160 * (len(limits) + 1)
+    if not isinstance(output, str) or len(output) > bound:
+        return None
+    lines = output.removesuffix("\n").split("\n")
+    if not lines or lines[-1] != _BATCH_END_MARKER:
+        return None
+    frames: dict[int, tuple[bytes, bool] | None] = {}
+    for expected, line in enumerate(lines[:-1]):
+        fields = line.split("\t")
+        if len(fields) < 2 or fields[1] != str(expected) or expected >= len(limits):
+            return None
+        if fields[0] == _PREFIX_MARKER:
+            frames[expected] = _prefix_frame(fields[2:], limits[expected])
+        elif fields[0] == _BATCH_SKIP_MARKER and len(fields) == 2:
+            frames[expected] = None
+        elif fields[0] == _BATCH_DEFER_MARKER and len(fields) == 2:
+            if expected == 0 or expected != len(lines) - 2:
+                return None
+            return frames, expected
+        else:
+            return None
+    if len(frames) != len(limits):
+        return None
+    return frames, len(limits)
+
+
+_IDENTITY_MARKER = "SAG_FILE_IDENTITY_V1"
+_IDENTITY_SCRIPT = (
+    "import hashlib,sys\n"
+    "for n,path in enumerate(sys.argv[1:]):\n"
+    " try:\n"
+    "  digest=hashlib.sha256()\n"
+    "  size=0\n"
+    "  with open(path,'rb') as source:\n"
+    "   for block in iter(lambda: source.read(1048576), b''):\n"
+    "    digest.update(block)\n"
+    "    size+=len(block)\n"
+    f"  print('{_IDENTITY_MARKER}\\t'+str(n)+'\\t'+str(size)+'\\t'+digest.hexdigest())\n"
+    " except Exception:\n"
+    f"  print('{_BATCH_SKIP_MARKER}\\t'+str(n))\n"
+    f"print('{_BATCH_END_MARKER}')\n"
+)
+
+
+def container_file_identities(source: Any, paths: list[str]) -> list[tuple[int, str] | None]:
+    """Each file's byte size and SHA-256 digest, in as few commands as argv allows.
+
+    None for a file that could not be read and for every file of a command
+    whose answer did not verify; such a file has no identity to compare.
+    """
+
+    answers: list[tuple[int, str] | None] = [None] * len(paths)
+    position = 0
+    while position < len(paths):
+        chunk: list[int] = []
+        argv_bytes = 0
+        while position + len(chunk) < len(paths) and len(chunk) < PREFIX_BATCH_FILES:
+            size = len(shlex.quote(paths[position + len(chunk)]).encode("utf-8")) + 1
+            if chunk and argv_bytes + size > PREFIX_BATCH_ARGV_BYTES:
+                break
+            argv_bytes += size
+            chunk.append(position + len(chunk))
+        position += len(chunk)
+        command = f"python3 -c {shlex.quote(_IDENTITY_SCRIPT)} " + " ".join(
+            shlex.quote(paths[index]) for index in chunk
+        )
+        try:
+            result = _execute_untruncated(source, command)
+        except Exception:
+            continue
+        output = result.get("output")
+        if (
+            not _command_succeeded(result)
+            or result.get("dispatch_status")
+            or not isinstance(output, str)
+            or len(output) > 128 * (len(chunk) + 1)
+        ):
+            continue
+        lines = output.removesuffix("\n").split("\n")
+        if len(lines) != len(chunk) + 1 or lines[-1] != _BATCH_END_MARKER:
+            continue
+        found: dict[int, tuple[int, str] | None] = {}
+        for expected, line in enumerate(lines[:-1]):
+            fields = line.split("\t")
+            if len(fields) < 2 or fields[1] != str(expected):
+                found = {}
+                break
+            if fields[0] == _BATCH_SKIP_MARKER and len(fields) == 2:
+                found[expected] = None
+            elif (
+                fields[0] == _IDENTITY_MARKER
+                and len(fields) == 4
+                and re.fullmatch(r"0|[1-9][0-9]{0,15}", fields[2]) is not None
+                and re.fullmatch(r"[0-9a-f]{64}", fields[3]) is not None
+            ):
+                found[expected] = (int(fields[2]), fields[3])
+            else:
+                found = {}
+                break
+        if len(found) != len(chunk):
+            continue
+        for offset, identity in found.items():
+            answers[chunk[offset]] = identity
+    return answers
+
+
 def _direct_read(
     orchestrator: Any, path: str, *, exact_bytes: bool = False
 ) -> tuple[bool, Optional[str]]:
