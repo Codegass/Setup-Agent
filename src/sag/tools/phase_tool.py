@@ -24,6 +24,7 @@ from sag.agent.phase_gates import (
     ANALYSIS_FACTS_RECOVERY_CODES,
     ANALYSIS_RECOVERY_FACT,
     JOB_INTEGRITY_FACT,
+    SCOPE_REFUSAL_CODE,
     ClaimDisposition,
     GateControlDisposition,
     GateResult,
@@ -49,8 +50,6 @@ from sag.agent.project_execution_plan import (
 
 from .base import BaseTool, ToolResult
 
-#: The code of the one refusal of a test close whose command switched tests off.
-SCOPE_REFUSAL_CODE = "TEST_SCOPE_SWITCHED_OFF"
 
 
 class PhaseTool(BaseTool):
@@ -115,7 +114,7 @@ class PhaseTool(BaseTool):
         opens no repair context, changes no tool schema and forces no action.
         """
 
-        from sag.agent.test_scope import by_option_total, refusal_guidance
+        from sag.agent.skipped_test_goals import by_option_total, refusal_guidance
 
         if phase != "test" or verb != "done" or self._scope_refusal_given:
             return None
@@ -138,10 +137,11 @@ class PhaseTool(BaseTool):
             control_disposition=GateControlDisposition.TERMINAL_CLAIMABLE,
             blocker_owner="none",
             validated_facts={"test.switched_off": dict(decision)},
+            # The sentence already names the option and the modules. The gate
+            # record keeps the decision; the model's observation carries the
+            # sentence once and none of the decision's fields.
+            sentence_only=True,
         )
-        # The sentence already names the option and the modules; the record
-        # keeps the decision, the model reads the sentence alone.
-        result.output = guidance
         return result
 
     def bind_analysis_facts_recovery(
@@ -386,8 +386,13 @@ class PhaseTool(BaseTool):
         blocker_owner: str,
         validated_facts: Optional[Dict[str, Any]] = None,
         evidence_refs: Optional[List[str]] = None,
+        sentence_only: bool = False,
     ) -> ToolResult:
-        """One non-prescriptive control rejection for the engine to route."""
+        """One non-prescriptive control rejection for the engine to route.
+
+        With ``sentence_only`` the model's observation is the reason alone:
+        the facts stay in the gate record and are not shown to it.
+        """
 
         gate = GateResult(
             accepted=False,
@@ -404,11 +409,15 @@ class PhaseTool(BaseTool):
             blocker_owner=blocker_owner,
         )
         facts = dict(validated_facts or {})
+        shown: Dict[str, Any] = (
+            {"output": "", "facts": {}, "error_tail_preview": code}
+            if sentence_only
+            else {"output": PhaseTool._rejection_output(reason, facts), "facts": facts}
+        )
         return ToolResult.completed_failure(
-            output=PhaseTool._rejection_output(reason, facts),
+            **shown,
             error=reason,
             error_code=code,
-            facts=facts,
             metadata={
                 "phase": claim.phase,
                 "control_disposition": control_disposition.value,

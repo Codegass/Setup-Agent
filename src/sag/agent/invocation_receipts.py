@@ -3156,7 +3156,7 @@ def validate_receipt_v2(
     if "module_outcomes" in receipt:
         _validate_module_outcomes(receipt.get("module_outcomes"), receipt=receipt)
     if "test_goal_skips" in receipt:
-        from sag.agent.test_scope import validate_test_goal_skips
+        from sag.agent.skipped_test_goals import validate_test_goal_skips
 
         validate_test_goal_skips(receipt.get("test_goal_skips"))
     if "excluded_claimed_paths" in receipt:
@@ -3488,9 +3488,9 @@ def build_receipt(
         )
     # What Maven itself said about each test goal of this run: which ones it
     # printed "Tests are skipped." for, or that this could not be read
-    # (`test_scope`). Absent for every runner but Maven.
+    # (`skipped_test_goals`). Absent for every runner but Maven.
     if test_goal_skips is not None:
-        from sag.agent.test_scope import validate_test_goal_skips
+        from sag.agent.skipped_test_goals import validate_test_goal_skips
 
         _attach(
             "test_goal_skips",
@@ -3789,7 +3789,7 @@ def record_invocation(
     # dispatch kept no log). A failure here is a "not known" record, never a
     # lost receipt.
     try:
-        from sag.agent.test_scope import read_test_goal_skips
+        from sag.agent.skipped_test_goals import read_test_goal_skips
 
         goal_skips = read_test_goal_skips(
             execute,

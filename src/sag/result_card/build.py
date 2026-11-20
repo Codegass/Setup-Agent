@@ -360,7 +360,7 @@ def _dimensions(snapshot: Any) -> tuple[Any, Any, Any, Any]:
 
 
 def _notes(snapshot: Any) -> tuple[str, ...]:
-    from sag.agent.test_scope import data_notes
+    from sag.agent.skipped_test_goals import data_notes
 
     seen: list[str] = []
     for conflict in getattr(snapshot, "conflicts", ()) or ():

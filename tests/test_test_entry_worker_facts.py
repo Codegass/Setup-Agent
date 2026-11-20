@@ -107,3 +107,45 @@ def test_the_test_phase_entry_message_carries_them_under_the_objective():
 
     objective = next(index for index, line in enumerate(lines) if line.startswith("Objective:"))
     assert lines[objective + 1 : objective + 3] == [SURVEY, REQUIRED]
+
+
+def test_a_single_module_projects_catalog_counts_its_root_module():
+    from sag.agent.react_engine import ReActEngine
+
+    assert ReActEngine._catalog_totals({"total_tests": 473, "by_module": {}}) == {
+        "modules_declaring_tests": 1, "declared_tests": 473,
+    }
+    assert ReActEngine._catalog_totals({"total_tests": 130, "by_module": {"core": 100}}) == {
+        "modules_declaring_tests": 2, "declared_tests": 130,
+    }
+    assert ReActEngine._catalog_totals(CATALOG) == {
+        "modules_declaring_tests": 2, "declared_tests": 120,
+    }
+
+
+def test_an_over_long_test_intro_keeps_both_entry_lines():
+    from sag.agent.react_engine import ReActEngine
+
+    engine = ReActEngine.__new__(ReActEngine)
+    engine.phase_machine = SimpleNamespace(current_phase="test")
+    engine.output_storage = SimpleNamespace(store_output=lambda **_kwargs: "output_abcdef123456")
+    filler = [f"Detail line {index}: {'x' * 60}" for index in range(80)]
+    contract = "\n".join(
+        ["=== PHASE: TEST ===", "Objective: run the tests", *filler[:40], SURVEY, REQUIRED,
+         *filler[40:]]
+    )
+
+    text, ref = engine._bounded_phase_contract(contract, 1200)
+
+    assert ref == "output_abcdef123456"
+    assert SURVEY in text.splitlines() and REQUIRED in text.splitlines()
+
+
+def test_only_the_required_attempt_refusal_hands_the_next_step_to_the_harness():
+    from sag.agent.react_engine import ReActEngine
+
+    def result(code):
+        return SimpleNamespace(error_code=code)
+
+    assert ReActEngine._result_forces_test_attempt(result("TEST_ATTEMPT_REQUIRED")) is True
+    assert ReActEngine._result_forces_test_attempt(result("TEST_SCOPE_SWITCHED_OFF")) is False

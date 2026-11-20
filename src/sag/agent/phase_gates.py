@@ -689,7 +689,7 @@ class _GradedDecision:
 def _test_execution_decision(rollup: Mapping[str, Any]) -> _GradedDecision:
     """The one green test decision, rendered from the counts that earned it."""
 
-    from .test_scope import gate_reason_clause
+    from .skipped_test_goals import gate_reason_clause
 
     unique = rollup.get("unique") if isinstance(rollup.get("unique"), Mapping) else {}
     reason = execution_sentence(
@@ -702,7 +702,7 @@ def _test_execution_decision(rollup: Mapping[str, Any]) -> _GradedDecision:
     )
     # The counts stay as they are; beside them, how many modules that declare
     # tests the run's own test commands switched off, or that this is not
-    # known (`test_scope`). Nothing is added when there is nothing to say.
+    # known (`skipped_test_goals`). Nothing is added when there is nothing to say.
     clause = gate_reason_clause(rollup.get("switched_off"))
     return _GradedDecision(
         state=ValidatorState.GREEN,
@@ -810,6 +810,13 @@ class _JobLedgerObservation:
         return facts
 
 
+#: The code of the controller's one refusal of a test close whose command
+#: switched off a module's tests (``sag.tools.phase_tool``). It refuses a claim
+#: the gate accepted, whatever outcome was claimed, so a regrade of its record
+#: refuses it again.
+SCOPE_REFUSAL_CODE = "TEST_SCOPE_SWITCHED_OFF"
+
+
 def validate_phase_claim(
     claim: PhaseClaim | PhaseOutcome | str,
     validator_state: ValidatorState | str,
@@ -839,6 +846,21 @@ def validate_phase_claim(
     # or a still-running job into a project-level failed/partial outcome.  The
     # ClaimDisposition remains the legacy-compatible rejection shape while the
     # orthogonal control disposition states the actual owner and next action.
+    if code == SCOPE_REFUSAL_CODE:
+        return GateResult(
+            accepted=False,
+            validated_outcome=PhaseOutcome.UNKNOWN,
+            claim_disposition=ClaimDisposition.CONTRADICTED,
+            validator_state=ValidatorState.UNAVAILABLE,
+            control_disposition=control,
+            blocker_owner=owner,
+            reason=reason,
+            evidence_refs=tuple(evidence_refs),
+            suggestions=(),
+            code=code,
+            validated_facts=facts,
+            claim=phase_claim,
+        )
     integrity_failures = _job_integrity_failures(facts)
     barrier_jobs = _barrier_job_ids(facts)
     if integrity_failures:
@@ -1810,7 +1832,7 @@ def _validated_test_rollup(status: Mapping[str, Any]) -> dict[str, Any] | None:
                     or None
                 ),
                 # Which modules that declare tests the test commands switched
-                # off, and by what (`test_scope.switched_off_modules`).
+                # off, and by what (`skipped_test_goals.switched_off_modules`).
                 "switched_off": _switched_off(status.get("test_switched_off")),
             }.items()
             if value is not None
@@ -1819,7 +1841,7 @@ def _validated_test_rollup(status: Mapping[str, Any]) -> dict[str, Any] | None:
 
 
 def _switched_off(value: Any) -> dict[str, Any] | None:
-    from .test_scope import validate_switched_off
+    from .skipped_test_goals import validate_switched_off
 
     if value is None:
         return None

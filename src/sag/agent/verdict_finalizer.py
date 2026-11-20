@@ -164,14 +164,14 @@ class SnapshotTestStats(BaseModel):
     # not describe them as files anyone can go look at, so it says so.
     unattributed_source: Literal["tool_observations"] | None = None
     # Which modules that declare tests the run's test commands switched off,
-    # and by what; or that this could not be read (`test_scope`). Absent when
+    # and by what; or that this could not be read (`skipped_test_goals`). Absent when
     # no test receipt of a JVM runner was graded.
     switched_off: dict[str, Any] | None = None
 
     @model_validator(mode="after")
     def _switched_off_shape(self):
         if self.switched_off is not None:
-            from .test_scope import validate_switched_off
+            from .skipped_test_goals import validate_switched_off
 
             validate_switched_off(self.switched_off)
         return self
@@ -962,7 +962,7 @@ _COUNT_DERIVED_CONFLICTS = COUNT_DERIVED_CONFLICTS
 
 
 def _switched_off_decision(value: Any) -> dict[str, Any] | None:
-    from .test_scope import validate_switched_off
+    from .skipped_test_goals import validate_switched_off
 
     if value is None:
         return None
@@ -973,7 +973,7 @@ def _switched_off_decision(value: Any) -> dict[str, Any] | None:
 
 
 def _switched_off_by_option(decision: Mapping[str, Any] | None) -> bool:
-    from .test_scope import by_option_total
+    from .skipped_test_goals import by_option_total
 
     return by_option_total(decision) > 0
 
@@ -1418,7 +1418,7 @@ def test_grain_rates(
         # It is not every test the project declares: an option of the run's
         # own test command switched off a module's tests, so the word beside
         # the fraction is not "fully" (the conflict says why).
-        from .test_scope import switch_off_sentence
+        from .skipped_test_goals import switch_off_sentence
 
         clause = (
             switch_off_sentence(stats.switched_off)

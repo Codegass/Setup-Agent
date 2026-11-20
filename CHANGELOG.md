@@ -8,6 +8,59 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### A test command that switches off a module's tests, after review (2026-11-20)
+
+- **The module is in the commit.** The code that reads Maven's skipped test
+  goals was named `test_scope.py`, a name the repository's `.gitignore`
+  ignores, so the commit did not carry it and every checkout of it failed to
+  close a test phase or seal a verdict. It is now
+  `sag/agent/skipped_test_goals.py`, and a test fails whenever a module under
+  `src/` has a name an ignore rule matches.
+- **`-fn`, `-ff` and `-fae` are flags.** Maven's fail-never, fail-fast and
+  fail-at-end were read as `-f` naming a POM, which moved every module's
+  directory (`n/core`): a module that ran was reported as switched off, and a
+  project property lost its cause. Only `-f`/`--file` moves the reactor root
+  now, read with SAG's one Maven argument parser.
+- **The cause is the setting that governs the skipped execution.** A skip is
+  tied to an option only when the plugin's configuration, or the
+  configuration of the execution Maven named, comes out `true` through that
+  option, with the nearer POM's setting and property definition winning and
+  nothing inside a `<profile>` counted. A setting that is `true` by itself
+  (`<skip>true</skip>`, a property the module sets to `true`) means the
+  project skips the goal: cause not known, whatever the command says. Maven's
+  own switch still names itself when the POMs cannot be read or nothing
+  outside a profile explains the skip. POMs are read in batches, a wave of
+  modules per command, so a large reactor is no longer cut off after 40.
+- **Only the test command counts, and modules are compared by directory.** A
+  run whose command switched every test off with one of Maven's own switches
+  (`mvn clean verify -DskipTests`) and that left no test result is a build,
+  not the test command, and is not read. A later run from a module's own
+  directory clears it. A single-module project's root is matched against the
+  tests the catalog counts outside any named module; before, it was always
+  "the survey's test catalog could not be read". When a record lists fewer
+  skipped goals than Maven printed, the answer is "not known".
+- **What "not known" says is true.** A scan above SAG's bound is "the log's
+  goal lines were more than SAG reads" (it read as "could not be read"); a
+  quiet build (`-q`) and one that wrote its log elsewhere (`-l`) say so; a
+  builder other than the sequential one (`-b smart`) is a parallel build.
+- **The refusal names an action that reaches the tests.** When a failsafe
+  goal was switched off, the refusal offers `build(action='verify', …)`, not
+  `test`, which never reaches it, and the directory is that of the run that
+  switched them off. The model's observation carries the sentence once and
+  none of the decision's fields. A regrade of the refusal's record refuses
+  it again whatever outcome was claimed, and the decision fits the depth the
+  control record keeps, so replay reproduces both.
+- **The advisor counts a single-module project as one module**, not zero
+  modules beside hundreds of declared tests.
+- **A later run that failed does not keep the self-cleaned build.** Only a
+  later pre-package run that finished with exit 0 is passed over; a later
+  run that failed or was stopped leaves the file checks as they were. A run
+  that builds nothing (`dependency:resolve`, `mvn -v`) is passed over in any
+  order.
+- **The Workbench knows the fifth check and the `partly` band.** The check
+  reads "Tests switched off", and the served bundle is rebuilt with it and
+  with the conflict's gloss.
+
 ### A test command that switches off a module's tests (2026-11-20)
 
 - **Maven's own word on each test goal is recorded.** When SAG makes the
@@ -49,7 +102,8 @@ three cannot describe the same run differently.
   carries the conflict `test_modules_switched_off_by_command`, SAG's checks
   gain a line that is not confirmed ("the test command's option
   `-D<name>=true` switched off the tests of 1 module that declares tests:
-  …"), and the word is `partial`. The test cases keep their fraction, but
+  …"), and, in a run with no pinned task, the word is `partial` (a pinned
+  task's word stays its CI command's). The test cases keep their fraction, but
   their band reads `partly`, not `fully`. A skip whose cause is not known,
   and a record that could not be read, are data notes in the report; the
   word does not change.

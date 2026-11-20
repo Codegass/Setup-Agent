@@ -162,6 +162,52 @@ def _maven_run_stops_before_packaging(argv: str) -> Optional[tuple[str, ...]]:
     return goals
 
 
+def _maven_run_builds_nothing(argv: str) -> Optional[tuple[str, ...]]:
+    """What a Maven run that neither builds nor cleans ran, else None.
+
+    Plugin goals named by prefix, none of them the compiler's, a test
+    runner's or the clean plugin's (``dependency:tree``, ``help:evaluate``), or
+    a call that only prints Maven's version or help. Anything else, or an
+    argument list that cannot be read, is None.
+    """
+    from sag.metrics.build_scope import parse_ci_command
+
+    try:
+        tokens = shlex.split(argv)
+        command = parse_ci_command(argv)
+    except Exception:
+        return None
+    if command.tool != "maven":
+        return None
+    goals = tuple(str(goal).strip().lower() for goal in command.goals or ())
+    informational = [token for token in tokens if token in _MAVEN_INFORMATIONAL_FLAGS]
+    if not goals:
+        return (informational[0],) if informational else None
+    for goal in goals:
+        prefix, colon, name = goal.partition(":")
+        if (
+            not colon
+            or not prefix
+            or not name
+            or ":" in name
+            or prefix in _MAVEN_COMPILING_PLUGIN_PREFIXES
+            or prefix == "clean"
+        ):
+            return None
+    return goals
+
+
+def _maven_receipt_finished_green(receipt: Mapping[str, Any]) -> bool:
+    """The run reached its end with exit 0 (its tests may still be red)."""
+
+    return (
+        type(receipt.get("exit_code")) is int
+        and receipt.get("exit_code") == 0
+        and str(receipt.get("outcome") or "completed") != "failed"
+        and str(receipt.get("lifecycle_state") or "finished") == "finished"
+    )
+
+
 def _maven_goals_clean_after_building(goals: Sequence[str]) -> bool:
     """A build phase, then a ``clean``, then nothing that compiles or tests.
 
@@ -2724,7 +2770,17 @@ class PhysicalValidator:
         later: List[Dict[str, Any]] = []
         if past_later_test_runs:
             while len(ordered) > 1:
-                stopped = _maven_run_stops_before_packaging(str(ordered[-1].get("argv") or ""))
+                newest = ordered[-1]
+                argv = str(newest.get("argv") or "")
+                # A run that builds nothing (a plugin goal such as
+                # `dependency:tree`, `mvn -v`) neither makes nor removes the
+                # build's output, whatever its exit. A run that compiles and
+                # tests without packaging is passed over only when it finished
+                # with exit 0: one that failed or was stopped may have left
+                # the tree half rebuilt, and the file checks then stand.
+                stopped = _maven_run_builds_nothing(argv)
+                if stopped is None and _maven_receipt_finished_green(newest):
+                    stopped = _maven_run_stops_before_packaging(argv)
                 if stopped is None:
                     break
                 later.insert(
@@ -3018,8 +3074,13 @@ class PhysicalValidator:
             "reason": "bound test tasks completed with assessed runtime outcomes",
         }
 
-    def _survey_test_catalog_by_module(self) -> Optional[Dict[str, Any]]:
-        """The survey's test catalog by module (the trunk's ``test_catalog_summary``)."""
+    def _survey_test_catalog(self) -> Optional[Dict[str, Any]]:
+        """The survey's test catalog summary (the trunk's ``test_catalog_summary``).
+
+        ``by_module`` names a module for tests under ``<dir>/src``; the tests of
+        the project's root module are counted in ``total_tests`` only, so a
+        single-module project has an empty map beside a positive total.
+        """
 
         import json
 
@@ -3039,8 +3100,22 @@ class PhysicalValidator:
             summary = (json.loads(loaded.get("output") or "").get("environment_summary") or {})
         except (TypeError, ValueError, AttributeError):
             return None
-        catalog = (summary.get("test_catalog_summary") or {}).get("by_module")
-        return dict(catalog) if isinstance(catalog, Mapping) and catalog else None
+        catalog = summary.get("test_catalog_summary")
+        if not isinstance(catalog, Mapping) or not isinstance(catalog.get("by_module"), Mapping):
+            return None
+        total = catalog.get("total_tests")
+        if not catalog["by_module"] and not (type(total) is int and total > 0):
+            return None
+        return {"by_module": dict(catalog["by_module"]), "total_tests": total}
+
+    @staticmethod
+    def _catalog_root_declared(by_module: Mapping[str, Any], total: Any) -> Optional[int]:
+        """The catalog's tests that no named module holds: the root module's."""
+
+        if type(total) is not int or total < 0:
+            return None
+        named = sum(count for count in by_module.values() if type(count) is int and count > 0)
+        return max(total - named, 0)
 
     def _test_switched_off_decision(
         self, project_dir: str, test_metrics: Mapping[str, Any]
@@ -3050,9 +3125,9 @@ class PhysicalValidator:
         Over the same test receipts the execution summary reads (this run,
         this project), beside the survey's test catalog; the catalog this
         validator built in the same pass stands in when the survey's cannot
-        be read. See ``sag.agent.test_scope``.
+        be read. See ``sag.agent.skipped_test_goals``.
         """
-        from sag.agent.test_scope import switched_off_modules
+        from sag.agent.skipped_test_goals import switched_off_modules
 
         try:
             receipts = self._current_scoped_receipts(project_dir)
@@ -3072,13 +3147,25 @@ class PhysicalValidator:
         if not tests:
             return None
         try:
-            catalog = self._survey_test_catalog_by_module()
+            catalog = self._survey_test_catalog()
         except Exception as exc:
             logger.debug(f"survey test catalog unavailable: {exc}")
             catalog = None
         if catalog is None and isinstance(test_metrics.get("catalog_by_module"), Mapping):
-            catalog = dict(test_metrics["catalog_by_module"]) or None
-        return switched_off_modules(tests, catalog)
+            catalog = {
+                "by_module": dict(test_metrics["catalog_by_module"]),
+                "total_tests": test_metrics.get("catalog_test_count"),
+            }
+        return switched_off_modules(
+            tests,
+            catalog["by_module"] if catalog is not None else None,
+            root_declared=(
+                self._catalog_root_declared(catalog["by_module"], catalog.get("total_tests"))
+                if catalog is not None
+                else None
+            ),
+            project_root=project_dir,
+        )
 
     def _read_live_evidence_assessments(self) -> Optional[List[Dict[str, Any]]]:
         """Return the complete strict host-published assessment union."""
@@ -4693,9 +4780,10 @@ class PhysicalValidator:
             self_cleaned = self._self_cleaned_root_maven_build(project_dir)
         elif build_system == "maven" and not complete and terminal_reactor is None:
             # The self-cleaned build stays the authority past later runs that
-            # compiled and tested again without packaging (commons-dbutils
-            # dev4: the forced `test` left classes and no jar, and the file
-            # check judged the build against it).
+            # compiled and tested again without packaging (a single-module
+            # project whose default goal cleans after verify, then the forced
+            # `test`: classes and no jar, and the file check judged the build
+            # against that run).
             self_cleaned = self._self_cleaned_root_maven_build(
                 project_dir, past_later_test_runs=True
             )
@@ -4721,8 +4809,8 @@ class PhysicalValidator:
                     " ran clean after the build, which removed its output; the later run"
                     + ("s " if len(later_runs) > 1 else " ")
                     + named
-                    + (" stop" if len(later_runs) > 1 else " stops")
-                    + " before packaging, so the filesystem class and module scans are "
+                    + (" package" if len(later_runs) > 1 else " packages")
+                    + " nothing, so the filesystem class and module scans are "
                     "diagnostic"
                 )
             else:

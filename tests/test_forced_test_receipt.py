@@ -1096,9 +1096,10 @@ def test_a_later_maven_run_takes_the_question_back(monkeypatch):
 
 
 def _compiled_again(monkeypatch, later):
-    """commons-dbutils dev4: the self-cleaned bare `mvn` built the project and
-    removed its output; the harness's forced `test` then compiled the classes
-    again and packaged nothing, so the file check finds classes and no jar."""
+    """A single-module project whose default goal cleans after verify: the
+    self-cleaned bare `mvn` built the project and removed its output; the
+    harness's forced `test` then compiled the classes again and packaged
+    nothing, so the file check finds classes and no jar."""
     validator = _zero_class_build(monkeypatch, later=later)
     validator.docker_orchestrator.files.add(f"{ROOT}/target/classes/org/example/App.class")
     validator._verify_expected_artifacts = lambda *a, **k: {
@@ -1122,7 +1123,7 @@ def test_a_later_test_run_that_stops_before_packaging_keeps_the_builds_authority
     assert result["evidence"]["authority"] == "self_cleaned_build_receipt"
     assert result["evidence"]["reactor_modules_succeeded"] == 1
     assert "inv-maven-1-0002" in result["reason"]
-    assert "stops before packaging" in result["reason"]
+    assert "packages nothing" in result["reason"]
     build, conflicts = _fold_build_evidence(_ready_state(), validator, "proj")
     assert build.reactor_modules_succeeded == build.reactor_modules_total == 1
     assert "build_modules_incomplete" not in conflicts
@@ -1139,4 +1140,70 @@ def test_a_later_run_that_packages_is_the_builds_authority_itself(monkeypatch):
 
     assert result["evidence"]["authority"] == "terminal_reactor_receipt"
     assert "inv-maven-1-0002" in result["reason"]
-    assert "stops before packaging" not in result["reason"]
+    assert "packages nothing" not in result["reason"]
+
+
+def _bare_build(sequence, argv_args=""):
+    receipt, contract = default_goal_build(sequence, argv_args=argv_args, statuses=())
+    receipt.update(report_delta={"new": [], "changed": []})
+    receipt.pop("testcase_execution_totals")
+    return receipt, contract
+
+
+def _failed(record, *, exit_code=1):
+    receipt, contract = record
+    receipt.update(exit_code=exit_code, outcome="failed")
+    return receipt, contract
+
+
+def _file_checks_stand(result):
+    assert result["evidence"].get("authority") != "self_cleaned_build_receipt"
+    assert "packages nothing" not in result["reason"]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [
+        pytest.param(lambda: _failed(forced_test_run(2)), id="forced-test-exit-1"),
+        pytest.param(lambda: forced_test_run(2, finished=False), id="forced-test-killed"),
+        pytest.param(lambda: _failed(_bare_build(2, "compile")), id="compile-failed"),
+    ],
+)
+def test_a_later_pre_package_run_that_did_not_finish_green_leaves_the_file_checks(
+    monkeypatch, later
+):
+    with_classes = _compiled_again(monkeypatch, (later(),)).validate_build_status("proj")
+    _file_checks_stand(with_classes)
+    assert "build_modules_incomplete" in with_classes["conflicts"]
+
+    _refused(_zero_class_build(monkeypatch, later=(later(),)).validate_build_status("proj"))
+
+
+def test_a_later_clean_then_test_takes_the_question_back_with_classes_present(monkeypatch):
+    later = (_bare_build(2, "clean"), forced_test_run(3))
+
+    _file_checks_stand(_compiled_again(monkeypatch, later).validate_build_status("proj"))
+
+
+def test_the_recorded_shape_two_self_cleaned_builds_then_the_forced_test(monkeypatch):
+    later = (_bare_build(2), forced_test_run(3))
+
+    result = _compiled_again(monkeypatch, later).validate_build_status("proj")
+
+    assert result["evidence"]["authority"] == "self_cleaned_build_receipt"
+    assert result["conflicts"] == []
+    assert "Root Maven receipt inv-maven-1-0002" in result["reason"]
+    assert "inv-maven-1-0003 (test) packages nothing" in result["reason"]
+
+
+@pytest.mark.parametrize("order", ["between", "after"])
+def test_a_run_that_builds_nothing_keeps_the_self_cleaned_authority(monkeypatch, order):
+    deps = _bare_build(2 if order == "between" else 3, "dependency:resolve")
+    test = forced_test_run(3 if order == "between" else 2)
+    later = (deps, test) if order == "between" else (test, deps)
+
+    result = _compiled_again(monkeypatch, later).validate_build_status("proj")
+
+    assert result["evidence"]["authority"] == "self_cleaned_build_receipt"
+    assert result["conflicts"] == []
+    assert "dependency:resolve" in result["reason"]

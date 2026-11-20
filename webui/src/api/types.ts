@@ -368,7 +368,7 @@ export interface ResultDimensions {
     agentErrors: number | null
   }
   sagChecks: {
-    check: "java requirement decided" | "built modules confirmed" | "test outcome graded" | "test reports tied to the command"
+    check: "java requirement decided" | "built modules confirmed" | "test outcome graded" | "test reports tied to the command" | "tests not switched off by the command"
     confirmed: boolean
     reason: string | null
   }[]
@@ -479,7 +479,7 @@ export interface TaskCompletion {
 
 /** A grain is one of three shapes: measured, unbounded, or unavailable. */
 export interface GrainRate {
-  band: "fully" | "most" | "half" | "few" | "none" | "unavailable" | "unbounded"
+  band: "fully" | "most" | "partly" | "half" | "few" | "none" | "unavailable" | "unbounded"
   rate?: number | null
   numerator?: number
   denominator?: number

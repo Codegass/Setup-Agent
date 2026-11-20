@@ -1312,6 +1312,17 @@ class ReActEngine:
         )
         return float(started_at) + float(cap) - self._report_reserve_seconds(cap)
 
+    @staticmethod
+    def _result_forces_test_attempt(result) -> bool:
+        """Whether a refused claim hands the next step to the harness's own test run.
+
+        Only TEST_ATTEMPT_REQUIRED does. The one refusal of a test close whose
+        command switched tests off (TEST_SCOPE_SWITCHED_OFF) leaves the next
+        step to the model.
+        """
+
+        return getattr(result, "error_code", None) == "TEST_ATTEMPT_REQUIRED"
+
     def _scope_refusal_allowed(self) -> bool:
         """Whether a test close may still be refused for tests its command switched off.
 
@@ -9933,7 +9944,11 @@ class ReActEngine:
         declared = total if type(total) is int and total >= 0 else sum(counts)
         if not counts and not declared:
             return None
-        return {"modules_declaring_tests": len(counts), "declared_tests": declared}
+        # The catalog names a module only for tests under `<dir>/src`; the
+        # root module's own tests are the ones no named module holds, so a
+        # single-module project is one module, not none.
+        root = 1 if declared > sum(counts) else 0
+        return {"modules_declaring_tests": len(counts) + root, "declared_tests": declared}
 
     def _test_entry_worker_lines(self) -> List[str]:
         """What the worker reads at test entry: the facts the advisor is given.
@@ -10915,7 +10930,7 @@ class ReActEngine:
             logger.debug("Stopping the action batch after agent_no_progress closure")
             return "the finalizer closed this phase after agent no progress"
 
-        if result.error_code == "TEST_ATTEMPT_REQUIRED":
+        if self._result_forces_test_attempt(result):
             required_attempt = self._missing_required_test_attempt()
             if required_attempt is not None:
                 self._force_required_test_attempt(

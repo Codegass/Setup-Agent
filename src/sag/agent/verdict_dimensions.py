@@ -524,7 +524,7 @@ def sag_checks(
     """The four checks, in order. ``java_unresolved`` None means the record was unreadable.
 
     A fifth, not confirmed, follows them when ``switched_off`` (the sealed
-    ``test_scope`` decision) says an option of the test command switched off
+    ``skipped_test_goals`` decision) says an option of the test command switched off
     the tests of a module that declares tests.
     """
 
@@ -533,7 +533,7 @@ def sag_checks(
     modules_ok = "maven_reactor_unverified" not in tags
     graded = str(test_judgment) != "unknown"
     tied = "test_primary_coordinate_unresolved" not in tags
-    from .test_scope import by_option_total, check_reason
+    from .skipped_test_goals import by_option_total, check_reason
 
     switched = (
         (SagCheck(check=TESTS_SWITCHED_OFF_CHECK, confirmed=False,
