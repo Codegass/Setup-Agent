@@ -689,18 +689,25 @@ class _GradedDecision:
 def _test_execution_decision(rollup: Mapping[str, Any]) -> _GradedDecision:
     """The one green test decision, rendered from the counts that earned it."""
 
+    from .test_scope import gate_reason_clause
+
     unique = rollup.get("unique") if isinstance(rollup.get("unique"), Mapping) else {}
+    reason = execution_sentence(
+        executed=int(unique.get("executed") or 0),
+        discovered=rollup.get("discovered"),
+        passed=int(unique.get("passed") or 0),
+        failed=int(unique.get("failed") or 0),
+        errors=int(unique.get("errors") or 0),
+        skipped=int(unique.get("skipped") or 0),
+    )
+    # The counts stay as they are; beside them, how many modules that declare
+    # tests the run's own test commands switched off, or that this is not
+    # known (`test_scope`). Nothing is added when there is nothing to say.
+    clause = gate_reason_clause(rollup.get("switched_off"))
     return _GradedDecision(
         state=ValidatorState.GREEN,
         code="test_execution_observed",
-        reason=execution_sentence(
-            executed=int(unique.get("executed") or 0),
-            discovered=rollup.get("discovered"),
-            passed=int(unique.get("passed") or 0),
-            failed=int(unique.get("failed") or 0),
-            errors=int(unique.get("errors") or 0),
-            skipped=int(unique.get("skipped") or 0),
-        ),
+        reason=f"{reason} · {clause}" if clause else reason,
     )
 
 
@@ -1802,10 +1809,24 @@ def _validated_test_rollup(status: Mapping[str, Any]) -> dict[str, Any] | None:
                     ]
                     or None
                 ),
+                # Which modules that declare tests the test commands switched
+                # off, and by what (`test_scope.switched_off_modules`).
+                "switched_off": _switched_off(status.get("test_switched_off")),
             }.items()
             if value is not None
         },
     }
+
+
+def _switched_off(value: Any) -> dict[str, Any] | None:
+    from .test_scope import validate_switched_off
+
+    if value is None:
+        return None
+    try:
+        return validate_switched_off(value)
+    except ValueError:
+        return None
 
 
 def _excluded_report_counts(value: Any) -> dict[str, int] | None:

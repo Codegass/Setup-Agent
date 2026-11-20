@@ -49,6 +49,9 @@ from sag.agent.project_execution_plan import (
 
 from .base import BaseTool, ToolResult
 
+#: The code of the one refusal of a test close whose command switched tests off.
+SCOPE_REFUSAL_CODE = "TEST_SCOPE_SWITCHED_OFF"
+
 
 class PhaseTool(BaseTool):
     #: The engine's module-graph proof records for this run, installed by the
@@ -87,9 +90,59 @@ class PhaseTool(BaseTool):
         self._analysis_facts_recovery: Optional[Callable[[], Optional[str]]] = None
         self._analysis_facts_recovery_attempted = False
         self._report_delivery_provider = None
+        self._scope_refusal_allowed: Optional[Callable[[], bool]] = None
+        self._scope_refusal_given = False
 
     def bind_report_delivery(self, provider: Callable[[], Any]) -> None:
         self._report_delivery_provider = provider
+
+    def bind_scope_refusal_allowed(self, provider: Callable[[], bool]) -> None:
+        """Bind the engine's answer to "may a test close still be refused?".
+
+        It is False when the close is driven by the budget or the deadline:
+        the model could not act on what the refusal tells it.
+        """
+
+        self._scope_refusal_allowed = provider
+
+    def _switched_off_refusal(self, claim: PhaseClaim, phase: str, verb: str, gate):
+        """The one refusal of a test close whose own command switched tests off.
+
+        Only an option of the command counts (a skip whose cause is not known
+        never refuses), only a ``done`` claim the gate accepted, and only once
+        per run: the next claim is graded as usual. Like TEST_ATTEMPT_REQUIRED
+        it is a control rejection, but the model owns what comes next, so it
+        opens no repair context, changes no tool schema and forces no action.
+        """
+
+        from sag.agent.test_scope import by_option_total, refusal_guidance
+
+        if phase != "test" or verb != "done" or self._scope_refusal_given:
+            return None
+        rollup = dict(gate.validated_facts).get("test.stats")
+        decision = rollup.get("switched_off") if isinstance(rollup, dict) else None
+        if not by_option_total(decision):
+            return None
+        allowed = self._scope_refusal_allowed
+        try:
+            if callable(allowed) and not allowed():
+                return None
+        except Exception:
+            return None
+        self._scope_refusal_given = True
+        guidance = refusal_guidance(decision)
+        result = self._rejected_claim_result(
+            claim,
+            code=SCOPE_REFUSAL_CODE,
+            reason=guidance,
+            control_disposition=GateControlDisposition.TERMINAL_CLAIMABLE,
+            blocker_owner="none",
+            validated_facts={"test.switched_off": dict(decision)},
+        )
+        # The sentence already names the option and the modules; the record
+        # keeps the decision, the model reads the sentence alone.
+        result.output = guidance
+        return result
 
     def bind_analysis_facts_recovery(
         self,
@@ -736,6 +789,10 @@ class PhaseTool(BaseTool):
                     "gate_result": gate.to_metadata(),
                 },
             )
+
+        refusal = self._switched_off_refusal(claim, phase, verb, gate)
+        if refusal is not None:
+            return refusal
 
         if plan_candidate is not None:
             gate = replace(

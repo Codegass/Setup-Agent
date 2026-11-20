@@ -1770,6 +1770,7 @@ def _settle_one(
         **harvested,
         cached_report_roots=cached_roots,
         excluded_claimed_paths=len(excluded),
+        job_log_path=_text(obligation.get("log_path")) or None,
     )
     persisted_id = _text((metadata or {}).get("receipt_id"))
     if persisted_id:

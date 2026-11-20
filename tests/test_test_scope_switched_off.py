@@ -1,0 +1,393 @@
+"""A test command that switched off a module's tests: the gate, the model, the seal.
+
+The decision itself is `sag.agent.test_scope.switched_off_modules`
+(test_test_goal_skips.py). Here it travels: the test gate's accepted reason
+says how many test-bearing modules had their tests switched off, the model is
+refused once at its test close when an option of its own command did it, and
+the sealed verdict carries a conflict of its own, a check that is not
+confirmed and no "fully" beside it. A skip whose cause is not known, and a
+record that could not be read, become data notes and change nothing else.
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+from test_test_attempt_policy import _ready_state
+
+from sag.agent.evidence_state import StateScope
+from sag.agent.phase_gates import (
+    ClaimDisposition,
+    GateControlDisposition,
+    GateResult,
+    ValidatorState,
+    check_phase_claim,
+)
+from sag.agent.phase_machine import PhaseClaim, PhaseOutcome
+from sag.tools.phase_tool import PhaseTool
+
+ROOT = "/workspace/shop"
+BY_OPTION = {
+    "state": "known",
+    "by_option": [
+        {"module": "apps/server", "declared": 4518, "options": ["-Dshop.test.skip=true"]}
+    ],
+    "cause_unknown": [{"module": "it", "declared": 4816}],
+    "unmatched": [],
+    "unknown": [],
+    "working_directory": ROOT,
+}
+CAUSE_UNKNOWN = {**BY_OPTION, "by_option": []}
+NOT_KNOWN = {
+    **BY_OPTION,
+    "state": "unknown",
+    "by_option": [],
+    "cause_unknown": [],
+    "unknown": [{"receipt_id": "inv-maven-1-abcdef123456-0003", "reason": "log_cut"}],
+}
+NOTHING = {**BY_OPTION, "by_option": [], "cause_unknown": []}
+
+GUIDANCE = (
+    "Test phase not closed yet: the test command's option `-Dshop.test.skip=true` switched "
+    "off the tests of 1 module that declares tests: `apps/server` (4,518 declared). Maven "
+    "printed 'Tests are skipped.' for its test goal, and no test result of this run comes "
+    "from it. Either run that module's tests (the harness's own test action "
+    "build(action='test', working_directory='/workspace/shop') adds no such option), or "
+    "claim done again and say in key_results why they cannot run here. This is said once; "
+    "the next claim is graded as usual."
+)
+CHECK_LINE = (
+    "the test command's option `-Dshop.test.skip=true` switched off the tests of 1 module "
+    "that declares tests: `apps/server` (4,518 declared)"
+)
+
+
+class _StatusValidator:
+    def __init__(self, switched_off):
+        self.switched_off = switched_off
+
+    def validate_test_status(self, project_name=None):
+        status = {
+            "has_test_reports": True,
+            "evidence_status": "success",
+            "status": "SUCCESS",
+            "reason": "tests ran",
+            "report_files": [f"{ROOT}/core/target/surefire-reports/TEST-a.xml"],
+            "total_tests": 1481,
+            "failed_tests": 0,
+            "test_stats": {"discovered": 10961, "executed": 1481, "passed": 1477,
+                           "failed": 0, "errors": 0, "skipped": 4},
+            "unique_tests": 1481,
+            "unique_passed_tests": 1477,
+            "unique_failed_tests": 0,
+            "unique_error_tests": 0,
+            "unique_skipped_tests": 4,
+            "receipt_scoped": True,
+            "test_execution_state": "completed",
+            "test_execution_reason": "bound test tasks completed",
+            "test_execution_receipt_ids": ["inv-maven-1-abcdef123456-0003"],
+        }
+        if self.switched_off is not None:
+            status["test_switched_off"] = self.switched_off
+        return status
+
+
+def _gate(switched_off):
+    from test_phase_gates import _orch
+
+    return check_phase_claim(
+        "test",
+        PhaseClaim(phase="test", claimed_outcome=PhaseOutcome.SUCCESS),
+        validator=_StatusValidator(switched_off),
+        orchestrator=_orch(),
+        project_name="shop",
+    )
+
+
+# --- the gate's accepted reason ----------------------------------------------
+
+
+def test_the_accepted_reason_keeps_its_counts_and_adds_the_switched_off_modules():
+    gate = _gate(BY_OPTION)
+
+    assert gate.accepted and gate.validator_state is ValidatorState.GREEN
+    assert gate.code == "test_execution_observed"
+    assert gate.reason == (
+        "executed 1,481 of 10,961 discovered · 1,477 passed, 0 failed, 4 skipped · "
+        "the tests of 2 modules that declare tests were switched off"
+    )
+    assert gate.validated_facts["test.stats"]["switched_off"] == BY_OPTION
+
+
+def test_the_accepted_reason_says_when_this_is_not_known():
+    assert _gate(NOT_KNOWN).reason.endswith(
+        "· whether the command switched off any module's tests is not known"
+    )
+
+
+def test_the_accepted_reason_is_unchanged_when_nothing_was_switched_off():
+    expected = "executed 1,481 of 10,961 discovered · 1,477 passed, 0 failed, 4 skipped"
+    assert _gate(NOTHING).reason == expected
+    assert _gate(None).reason == expected
+    assert "switched_off" not in _gate(None).validated_facts["test.stats"]
+
+
+# --- the model is told once ----------------------------------------------------
+
+
+def _accepting(switched_off):
+    def gate_fn(phase, claim, validator, orchestrator, project_name, **_kwargs):
+        facts = {"test.stats": {"execution_state": "completed"}}
+        if switched_off is not None:
+            facts["test.stats"]["switched_off"] = switched_off
+        return GateResult(
+            accepted=True,
+            validated_outcome=PhaseOutcome.SUCCESS,
+            claim_disposition=ClaimDisposition.CONFIRMED,
+            validator_state=ValidatorState.GREEN,
+            reason="executed 1,481 of 10,961 discovered",
+            claim=claim,
+            code="test_execution_observed",
+            validated_facts=facts,
+        )
+
+    return gate_fn
+
+
+@pytest.fixture
+def phase_tool(monkeypatch):
+    import sag.tools.phase_tool as module
+
+    monkeypatch.setattr(module, "read_obligations", lambda _orchestrator: [])
+    monkeypatch.setattr(module, "test_closure_survey", lambda *a, **k: None)
+    monkeypatch.setattr(module, "required_test_attempt", lambda *a, **k: None)
+
+    def make(switched_off=BY_OPTION, *, phase="test"):
+        machine = SimpleNamespace(current_phase=phase, current_attempt_id=f"{phase}-1",
+                                  is_complete=False)
+        return PhaseTool(
+            machine=machine,
+            validator=None,
+            orchestrator=SimpleNamespace(),
+            project_name="shop",
+            gate_fn=_accepting(switched_off),
+        )
+
+    return make
+
+
+def _done(tool):
+    return tool.execute(action="done", outcome="success", key_results="tests ran")
+
+
+def test_the_first_close_is_refused_once_with_the_option_the_modules_and_the_ways_on(
+    phase_tool,
+):
+    tool = phase_tool()
+
+    first = _done(tool)
+
+    assert first.error_code == "TEST_SCOPE_SWITCHED_OFF"
+    assert first.error == GUIDANCE
+    assert GUIDANCE in first.output
+    metadata = first.metadata
+    assert metadata["control_disposition"] == GateControlDisposition.TERMINAL_CLAIMABLE.value
+    gate = metadata["gate_result"]
+    assert gate["accepted"] is False
+    assert gate["code"] == "TEST_SCOPE_SWITCHED_OFF"
+
+    second = _done(tool)
+    assert second.error_code is None
+    assert second.metadata.get("phase_signal") == "done"
+
+
+def test_one_refusal_per_run_whatever_happens_next(phase_tool):
+    tool = phase_tool()
+    assert _done(tool).error_code == "TEST_SCOPE_SWITCHED_OFF"
+    tool.machine.current_attempt_id = "test-2"
+
+    assert _done(tool).error_code is None
+    assert _done(tool).error_code is None
+
+
+def test_a_cause_that_is_not_known_or_a_record_not_read_is_never_refused(phase_tool):
+    for decision in (CAUSE_UNKNOWN, NOT_KNOWN, NOTHING, None):
+        assert _done(phase_tool(decision)).error_code is None
+
+
+def test_a_close_under_budget_or_deadline_pressure_is_never_refused(phase_tool):
+    tool = phase_tool()
+    tool.bind_scope_refusal_allowed(lambda: False)
+
+    assert _done(tool).error_code is None
+
+
+def test_another_phase_and_a_blocked_claim_are_not_refused(phase_tool):
+    assert _done(phase_tool(phase="build")).error_code is None
+    blocked = phase_tool().execute(
+        action="blocked", outcome="partial", reason="the database is not reachable"
+    )
+    assert blocked.error_code != "TEST_SCOPE_SWITCHED_OFF"
+
+
+def test_the_refusal_opens_no_repair_mode_forces_no_action_and_keeps_the_schemas(
+    phase_tool, monkeypatch
+):
+    from test_terminal_claim_convergence import _BuildAffordance, _engine
+
+    from sag.agent.phase_machine import PhaseMachine
+    from sag.agent.react_llm import ReactLLMClient
+    from sag.agent.tool_orchestration import ToolCall, ToolExecution
+
+    engine = _engine()
+    engine.phase_machine = PhaseMachine(start_phase="test")
+    forced = []
+    engine._force_required_test_attempt = lambda *a, **k: forced.append(a) or True
+    result = _done(phase_tool())
+    call = ToolCall(name="phase", raw_params={"action": "done", "outcome": "success"})
+    execution = ToolExecution(
+        call=call, result=result, status="failure", raw_params=call.raw_params,
+        attempted_execution=True, observation_text=result.output,
+    )
+
+    prepared = engine._prepare_rejected_completion(execution)
+
+    assert prepared is not None and prepared.context is None
+    assert engine._apply_rejected_completion_control(prepared) is False
+    assert engine._pending_repair_context is None
+    assert getattr(engine, "_fatal_harness_control_failure", None) is None
+    assert forced == []
+    client = ReactLLMClient.__new__(ReactLLMClient)
+    client.repair_context_provider = lambda: engine._pending_repair_context
+    schema = client._repair_aware_schema("build", _BuildAffordance.get_parameter_schema())
+    assert schema == _BuildAffordance.get_parameter_schema()
+
+
+# --- the sealed verdict and the report ----------------------------------------
+
+
+def _sealed(decision, *, executed=1481):
+    from sag.agent.verdict_finalizer import _fold_test_stats
+
+    rollup = {
+        "unique": {"executed": executed, "passed": executed, "failed": 0, "errors": 0,
+                   "skipped": 0},
+        "raw": {"executed": executed, "passed": executed, "failed": 0, "errors": 0,
+                "skipped": 0},
+        "discovered": 10961,
+        "receipt_scoped": True,
+        "execution_state": "completed",
+    }
+    if decision is not None:
+        rollup["switched_off"] = decision
+    state = _ready_state()
+    state.register_fact(StateScope.TEST_RUNTIME, "test.stats", rollup, "gate-1")
+    return _fold_test_stats(state)
+
+
+def _word(tests, conflicts):
+    from sag.agent.verdict_finalizer import BuildEvidenceSnapshot, _snapshot_verdict
+
+    build = BuildEvidenceSnapshot(observed=True, green=True, judgment="success",
+                                  source="physical")
+    return _snapshot_verdict(build, tests, conflicts)
+
+
+def test_a_switch_off_by_an_option_is_a_conflict_a_check_and_a_partial_word():
+    from sag.agent.verdict_dimensions import sag_checks
+    from sag.agent.verdict_finalizer import test_grain_rates
+    from sag.verdict import TEST_SWITCHED_OFF_CONFLICT
+
+    tests, conflicts = _sealed(BY_OPTION)
+
+    assert tests.switched_off == BY_OPTION
+    assert TEST_SWITCHED_OFF_CONFLICT in conflicts
+    assert _word(tests, conflicts) == "partial"
+    checks = sag_checks(
+        conflicts=conflicts, test_judgment=tests.judgment, test_reason=None,
+        java_unresolved=(), switched_off=tests.switched_off,
+    )
+    assert [check.confirmed for check in checks] == [True, True, True, True, False]
+    assert checks[-1].reason == CHECK_LINE
+    grains, _ = test_grain_rates(tests, set(), set())
+    cases = grains["cases"].payload()
+    assert (cases["numerator"], cases["denominator"], cases["rate"]) == (1481, 1481, 100.0)
+    assert cases["band"] != "fully"
+    assert "switched off the tests of 1 module" in cases["reason"]
+
+
+@pytest.mark.parametrize("decision", [CAUSE_UNKNOWN, NOT_KNOWN, NOTHING, None])
+def test_a_cause_or_record_that_is_not_known_changes_neither_the_word_nor_the_checks(decision):
+    from sag.agent.verdict_dimensions import sag_checks
+    from sag.agent.verdict_finalizer import test_grain_rates
+    from sag.verdict import TEST_SWITCHED_OFF_CONFLICT
+
+    tests, conflicts = _sealed(decision)
+
+    assert TEST_SWITCHED_OFF_CONFLICT not in conflicts
+    assert _word(tests, conflicts) == "success"
+    checks = sag_checks(
+        conflicts=conflicts, test_judgment=tests.judgment, test_reason=None,
+        java_unresolved=(), switched_off=tests.switched_off,
+    )
+    assert len(checks) == 4 and all(check.confirmed for check in checks)
+    grains, _ = test_grain_rates(tests, set(), set())
+    assert grains["cases"].payload()["band"] == "fully"
+
+
+def _card(decision):
+    from result_card_fakes import snapshot_dict
+
+    from sag.agent.verdict_finalizer import RunVerdictSnapshot
+    from sag.result_card.build import build_result_card
+
+    tests, conflicts = _sealed(decision)
+    payload = snapshot_dict(test_stats=tests.model_dump(), conflicts=list(conflicts))
+    return build_result_card(RunVerdictSnapshot.model_validate(payload))
+
+
+def test_the_report_names_the_option_in_the_unconfirmed_line_and_the_unknown_cause_as_a_note():
+    card = _card(BY_OPTION)
+
+    unconfirmed = next(row for row in card.rows if row.key == "unconfirmed")
+    assert any(CHECK_LINE in item for item in unconfirmed.items)
+    assert (
+        "the test goal reported 'Tests are skipped.' in 1 module that declares tests: `it` "
+        "(4,816 declared); SAG could not tie this to an option of the command"
+    ) in card.notes
+
+
+def test_a_record_that_could_not_be_read_is_one_data_note():
+    card = _card(NOT_KNOWN)
+
+    assert (
+        "SAG could not read whether the test command switched off any module's tests: "
+        "the job log ends before Maven's BUILD line"
+    ) in card.notes
+    unconfirmed = next(row for row in card.rows if row.key == "unconfirmed")
+    assert not any("switched off" in item for item in unconfirmed.items)
+
+
+def test_the_engine_allows_the_refusal_only_away_from_the_budget_floor_and_the_deadline():
+    import time
+
+    from sag.agent.phase_machine import PhaseMachine
+    from sag.agent.react_engine import ReActEngine
+
+    engine = ReActEngine.__new__(ReActEngine)
+    engine.phase_machine = PhaseMachine(start_phase="test")
+    engine.config = SimpleNamespace(
+        max_iterations=100, phase_min_floors={}, max_wall_clock_seconds=7200
+    )
+    engine._run_started_at = time.time()
+    engine.current_iteration = 10
+    assert engine._scope_refusal_allowed() is True
+
+    _, reserved, _ = engine._phase_budget_numbers("test")
+    engine.current_iteration = 100 - reserved - 2
+    assert engine._scope_refusal_allowed() is False
+
+    engine.current_iteration = 10
+    engine._run_started_at = time.time() - 7200
+    assert engine._scope_refusal_allowed() is False

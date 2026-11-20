@@ -111,6 +111,57 @@ _MAVEN_INFORMATIONAL_FLAGS = frozenset({"-v", "-version", "--version", "-h", "-h
 _MAVEN_COMPILING_PLUGIN_PREFIXES = frozenset({"compiler", "surefire", "failsafe"})
 
 
+# The lifecycle phases a run can name without reaching `package`: Maven's
+# clean lifecycle and the default lifecycle up to and including `test`.
+_MAVEN_CLEAN_PHASES = frozenset({"pre-clean", "clean", "post-clean"})
+_MAVEN_PRE_PACKAGE_PHASES = _MAVEN_CLEAN_PHASES | frozenset(
+    {
+        "validate",
+        "initialize",
+        "generate-sources",
+        "process-sources",
+        "generate-resources",
+        "process-resources",
+        "compile",
+        "process-classes",
+        "generate-test-sources",
+        "process-test-sources",
+        "generate-test-resources",
+        "process-test-resources",
+        "test-compile",
+        "process-test-classes",
+        "test",
+    }
+)
+
+
+def _maven_run_stops_before_packaging(argv: str) -> Optional[tuple[str, ...]]:
+    """The goals of a Maven run that compiles or tests and packages nothing, else None.
+
+    Every goal is a lifecycle phase before ``package`` and at least one is not
+    a clean phase, so the run neither produces a build's packaged output nor
+    only removes it. A bare ``mvn`` (the POM's default goal), a plugin goal or a
+    goal list that cannot be read is None.
+    """
+    from sag.metrics.build_scope import parse_ci_command
+
+    try:
+        command = parse_ci_command(argv)
+    except Exception:
+        return None
+    goals = tuple(str(goal).strip().lower() for goal in command.goals or ())
+    # A property can narrow which modules or tests run (the parser's scope
+    # caveat); it cannot make a run whose phases stop before `package` package.
+    if (
+        command.tool != "maven"
+        or not goals
+        or any(goal not in _MAVEN_PRE_PACKAGE_PHASES for goal in goals)
+        or all(goal in _MAVEN_CLEAN_PHASES for goal in goals)
+    ):
+        return None
+    return goals
+
+
 def _maven_goals_clean_after_building(goals: Sequence[str]) -> bool:
     """A build phase, then a ``clean``, then nothing that compiles or tests.
 
@@ -2638,7 +2689,9 @@ class PhysicalValidator:
             return False
         return config is None or not config.strip()
 
-    def _self_cleaned_root_maven_build(self, project_dir: str) -> Optional[Dict[str, Any]]:
+    def _self_cleaned_root_maven_build(
+        self, project_dir: str, *, past_later_test_runs: bool = False
+    ) -> Optional[Dict[str, Any]]:
         """The newest root Maven run, when it succeeded and then cleaned up.
 
         Its own receipt is the evidence: a bound exact call that finished with
@@ -2646,6 +2699,13 @@ class PhysicalValidator:
         goal list that removed its own output after building. Any later Maven run in
         the root, or any doubt about one of these, leaves the file checks as
         they are.
+
+        With ``past_later_test_runs``, later root runs that stop before
+        packaging (``test``, ``clean test``, the harness's forced test action)
+        are passed over: they compile and test again and package nothing, so
+        they are not the build's authority and cannot answer for its output.
+        The answer then names them (``later_runs``), and is None when there
+        are none: the question is asked only for that case.
         """
 
         receipts = self._current_scoped_receipts(project_dir)
@@ -2660,7 +2720,21 @@ class PhysicalValidator:
         ]
         if not root_runs:
             return None
-        latest = max(root_runs, key=self._receipt_sequence)
+        ordered = sorted(root_runs, key=self._receipt_sequence)
+        later: List[Dict[str, Any]] = []
+        if past_later_test_runs:
+            while len(ordered) > 1:
+                stopped = _maven_run_stops_before_packaging(str(ordered[-1].get("argv") or ""))
+                if stopped is None:
+                    break
+                later.insert(
+                    0, {"receipt_id": str(ordered[-1].get("receipt_id") or ""),
+                        "goals": list(stopped)}
+                )
+                ordered.pop()
+            if not later:
+                return None
+        latest = ordered[-1]
         goals = self._maven_goals_ending_in_clean(latest, project_dir)
         if goals is None or self._test_execution_contract(latest) is None:
             return None
@@ -2683,7 +2757,7 @@ class PhysicalValidator:
         reactor = self._proven_root_maven_reactor(latest, project_dir)
         if reactor is None:
             return None
-        return {**reactor, "goals": list(goals)}
+        return {**reactor, "goals": list(goals), "later_runs": later}
 
     @staticmethod
     def _test_argv_scope(tool: str, argv: str) -> Optional[tuple[str, ...]]:
@@ -2943,6 +3017,68 @@ class PhysicalValidator:
             "state": "completed",
             "reason": "bound test tasks completed with assessed runtime outcomes",
         }
+
+    def _survey_test_catalog_by_module(self) -> Optional[Dict[str, Any]]:
+        """The survey's test catalog by module (the trunk's ``test_catalog_summary``)."""
+
+        import json
+
+        listed = self._execute_command_with_logging(
+            f"ls {self.project_path}/.setup_agent/contexts/trunk_*.json 2>/dev/null | head -1",
+            "finding trunk context file",
+        )
+        path = str(listed.get("output") or "").strip() if listed.get("success") else ""
+        if not path:
+            return None
+        loaded = self._execute_command_with_logging(
+            f"cat {shlex.quote(path)}", "loading the survey's test catalog"
+        )
+        if not loaded.get("success"):
+            return None
+        try:
+            summary = (json.loads(loaded.get("output") or "").get("environment_summary") or {})
+        except (TypeError, ValueError, AttributeError):
+            return None
+        catalog = (summary.get("test_catalog_summary") or {}).get("by_module")
+        return dict(catalog) if isinstance(catalog, Mapping) and catalog else None
+
+    def _test_switched_off_decision(
+        self, project_dir: str, test_metrics: Mapping[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Which modules that declare tests the run's test commands switched off.
+
+        Over the same test receipts the execution summary reads (this run,
+        this project), beside the survey's test catalog; the catalog this
+        validator built in the same pass stands in when the survey's cannot
+        be read. See ``sag.agent.test_scope``.
+        """
+        from sag.agent.test_scope import switched_off_modules
+
+        try:
+            receipts = self._current_scoped_receipts(project_dir)
+        except Exception as exc:
+            logger.debug(f"test receipts for the switched-off check unavailable: {exc}")
+            return None
+        if not receipts:
+            return None
+        test_actions = {"test", "verify", "integration-test", "run_tests"}
+        tests = []
+        for receipt in sorted(receipts, key=self._receipt_sequence):
+            requested = str(receipt.get("requested_action") or "").strip().lower()
+            effective = str(receipt.get("effective_action") or "").strip().lower()
+            reported, _, _, _ = self._test_receipt_observations(receipt)
+            if requested in test_actions or effective in test_actions or reported:
+                tests.append(receipt)
+        if not tests:
+            return None
+        try:
+            catalog = self._survey_test_catalog_by_module()
+        except Exception as exc:
+            logger.debug(f"survey test catalog unavailable: {exc}")
+            catalog = None
+        if catalog is None and isinstance(test_metrics.get("catalog_by_module"), Mapping):
+            catalog = dict(test_metrics["catalog_by_module"]) or None
+        return switched_off_modules(tests, catalog)
 
     def _read_live_evidence_assessments(self) -> Optional[List[Dict[str, Any]]]:
         """Return the complete strict host-published assessment union."""
@@ -4552,11 +4688,17 @@ class PhysicalValidator:
         terminal_receipt_can_complete = terminal_reactor is not None and (
             not has_source_obligation or class_count > 0
         )
-        self_cleaned = (
-            self._self_cleaned_root_maven_build(project_dir)
-            if build_system == "maven" and jvm_no_compiled_evidence
-            else None
-        )
+        self_cleaned = None
+        if build_system == "maven" and jvm_no_compiled_evidence:
+            self_cleaned = self._self_cleaned_root_maven_build(project_dir)
+        elif build_system == "maven" and not complete and terminal_reactor is None:
+            # The self-cleaned build stays the authority past later runs that
+            # compiled and tested again without packaging (commons-dbutils
+            # dev4: the forced `test` left classes and no jar, and the file
+            # check judged the build against it).
+            self_cleaned = self._self_cleaned_root_maven_build(
+                project_dir, past_later_test_runs=True
+            )
         if self_cleaned is not None:
             # No class files is what this build's own clean leaves behind,
             # not a sign that nothing compiled. Its receipt says what ran.
@@ -4569,13 +4711,32 @@ class PhysicalValidator:
             evidence["reactor_modules_succeeded"] = self_cleaned["modules_succeeded"]
             evidence["reactor_modules_total"] = self_cleaned["modules_total"]
             success, complete = True, True
+            later_runs = self_cleaned.get("later_runs") or []
+            if later_runs:
+                evidence["self_cleaned_later_runs"] = [run["receipt_id"] for run in later_runs]
+                named = ", ".join(
+                    f"{run['receipt_id']} ({' '.join(run['goals'])})" for run in later_runs
+                )
+                after = (
+                    " ran clean after the build, which removed its output; the later run"
+                    + ("s " if len(later_runs) > 1 else " ")
+                    + named
+                    + (" stop" if len(later_runs) > 1 else " stops")
+                    + " before packaging, so the filesystem class and module scans are "
+                    "diagnostic"
+                )
+            else:
+                after = (
+                    " ran clean after the build, which removed the class files, so "
+                    "the filesystem class and module scans are diagnostic"
+                )
             reason = (
                 f"Root Maven receipt {self_cleaned['receipt_id']} finished with exit 0 and "
                 f"{self_cleaned['modules_succeeded']} of {self_cleaned['modules_total']} "
                 "reactor modules successful; its goal list ("
                 + " ".join(self_cleaned["goals"])
-                + ") ran clean after the build, which removed the class files, so "
-                "the filesystem class and module scans are diagnostic"
+                + ")"
+                + after
             )
         elif terminal_receipt_can_complete:
             evidence["authority"] = "terminal_reactor_receipt"
@@ -6609,6 +6770,9 @@ class PhysicalValidator:
             "conflicts": list(dict.fromkeys(conflicts)),
             "evidence_refs": list(report_files) or [project_dir],
         }
+        switched_off = self._test_switched_off_decision(project_dir, test_metrics)
+        if switched_off is not None:
+            result["test_switched_off"] = switched_off
         if execution_summary.get("state") is not None:
             result["test_execution_state"] = execution_summary["state"]
             result["test_execution_reason"] = execution_summary.get("reason")

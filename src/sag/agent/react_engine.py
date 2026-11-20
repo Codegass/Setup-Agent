@@ -702,6 +702,9 @@ class ReActEngine:
         bind_recovery = getattr(phase_tool, "bind_analysis_facts_recovery", None)
         if callable(bind_recovery):
             bind_recovery(self._recover_analysis_facts_once)
+        bind_scope_refusal = getattr(phase_tool, "bind_scope_refusal_allowed", None)
+        if callable(bind_scope_refusal):
+            bind_scope_refusal(self._scope_refusal_allowed)
         # Share the validator with the context manager so ContextTool's
         # completion-evidence gate reuses it (probe cache + threshold) instead
         # of constructing a fresh one per completion attempt.
@@ -1308,6 +1311,24 @@ class ReActEngine:
             getattr(self, "config", None), "max_wall_clock_seconds", 7200
         )
         return float(started_at) + float(cap) - self._report_reserve_seconds(cap)
+
+    def _scope_refusal_allowed(self) -> bool:
+        """Whether a test close may still be refused for tests its command switched off.
+
+        Not when the close is the budget's or the deadline's: in the last turns
+        before the later phases' reserve, or past the hold deadline, the model
+        could not act on what the refusal tells it.
+        """
+
+        machine = getattr(self, "phase_machine", None)
+        phase = getattr(machine, "current_phase", None)
+        if phase not in PHASE_NAMES:
+            return False
+        _, reserved, remaining = self._phase_budget_numbers(phase)
+        if remaining <= reserved + 2:
+            return False
+        deadline = self._hold_deadline()
+        return deadline is None or time.time() < deadline
 
     def _install_hold_deadline_provider(self) -> None:
         orchestrator = getattr(self, "orchestrator", None)
@@ -3415,6 +3436,13 @@ class ReActEngine:
             if java_line:
                 anchor = lines.index(f"Objective: {objective}") + 1
                 lines.insert(anchor, java_line)
+        if phase == "test":
+            # The facts the test-entry advisor is given, in the worker's own
+            # entry message (dev4: only the advisor was told).
+            entry_facts = self._test_entry_worker_lines()
+            if entry_facts:
+                anchor = lines.index(f"Objective: {objective}") + 1
+                lines[anchor:anchor] = entry_facts
         if phase == "provision":
             # What the harness already did from the pinned task, right under
             # the objective. Every line starts with "Provisioned: ", which the
@@ -3530,7 +3558,7 @@ class ReActEngine:
         # The ref is only known after storing the omitted lines, so reserve room
         # for the widest possible count and a store_output-sized ref id.
         reserved_footer = footer_template.format(count=len(candidates), ref="output_" + "x" * 12)
-        important = ("=== PHASE:", "Objective:", "Budget:", "Task ", "Required task", "Runtime observed:", "Receipt source:", "Survey:", "Departure", "Provisioned: ")
+        important = ("=== PHASE:", "Objective:", "Budget:", "Task ", "Required task", "Runtime observed:", "Receipt source:", "Survey:", "Departure", "Provisioned: ", "At test entry ")
         ordered = sorted(candidates, key=lambda pair: (not pair[1].startswith(important), pair[0]))
         selected = []
         used = len(reserved_footer)
@@ -9842,12 +9870,14 @@ class ReActEngine:
         from .survey_brief import render_test_command_survey_line
 
         facts: Dict[str, Any] = {}
+        catalog = None
         try:
             trunk = self.context_manager.load_trunk_context()
             summary = getattr(trunk, "environment_summary", None) or {}
             line = render_test_command_survey_line(summary.get("survey_facts"))
             if line:
                 facts["survey_test_command"] = line
+            catalog = self._catalog_totals(summary.get("test_catalog_summary"))
         except Exception as exc:
             logger.debug(f"test-entry survey facts unavailable: {exc}")
         from .attempt_policy import NO_TEST_ATTEMPT_FORCED
@@ -9863,6 +9893,12 @@ class ReActEngine:
                         str(requirement.required_action.get("tool")),
                         "the action named here",
                     ),
+                    # What the requirement is: dev4's advisor read it as the
+                    # whole gap ("one receipt, run it once").
+                    "still_requires_is": (
+                        "the least the harness accepts before the test phase can close, "
+                        "not the extent of the project's tests"
+                    ),
                     "required_action": requirement.action_text(),
                     "reason_code": requirement.reason_code,
                 }
@@ -9871,6 +9907,8 @@ class ReActEngine:
                     "still_requires": None,
                     "because": NO_TEST_ATTEMPT_FORCED[why],
                 }
+        if catalog is not None:
+            facts["test_catalog"] = catalog
         if not facts:
             return []
         return [
@@ -9878,6 +9916,70 @@ class ReActEngine:
                 self._ADVISOR_TEST_ENTRY_SECTION, canonical_json(facts), priority=10, policy="keep"
             )
         ]
+
+    @staticmethod
+    def _catalog_totals(summary: Any) -> Optional[Dict[str, int]]:
+        """How many modules declare tests and how many tests, from the survey's catalog."""
+
+        if not isinstance(summary, Mapping):
+            return None
+        by_module = summary.get("by_module")
+        counts = [
+            count
+            for count in (by_module.values() if isinstance(by_module, Mapping) else ())
+            if type(count) is int and count > 0
+        ]
+        total = summary.get("total_tests")
+        declared = total if type(total) is int and total >= 0 else sum(counts)
+        if not counts and not declared:
+            return None
+        return {"modules_declaring_tests": len(counts), "declared_tests": declared}
+
+    def _test_entry_worker_lines(self) -> List[str]:
+        """What the worker reads at test entry: the facts the advisor is given.
+
+        The survey's documented test command, when there is one; and, while the
+        harness still requires a test attempt in this phase, that it does, the
+        action it will run, and that the worker may issue that action itself.
+        Computed once per test-phase attempt, so the entry message stays what
+        it was when the phase opened.
+        """
+
+        machine = getattr(self, "phase_machine", None)
+        if str(getattr(machine, "current_phase", "") or "") != "test":
+            return []
+        attempt = str(getattr(machine, "current_attempt_id", "") or "")
+        cached = getattr(self, "_test_entry_worker_cache", None)
+        if cached is not None and cached[0] == attempt:
+            return list(cached[1])
+        from .survey_brief import render_test_command_survey_line
+
+        lines: List[str] = []
+        try:
+            trunk = self.context_manager.load_trunk_context()
+            summary = getattr(trunk, "environment_summary", None) or {}
+            line = render_test_command_survey_line(summary.get("survey_facts"))
+            if line:
+                lines.append(line)
+        except Exception as exc:
+            logger.debug(f"test-entry survey facts unavailable for the worker: {exc}")
+        try:
+            requirement, _why = self._test_attempt_floor()
+        except Exception as exc:
+            logger.debug(f"test-entry forced test attempt unavailable for the worker: {exc}")
+            requirement = None
+        if requirement is not None:
+            still = self._FORCED_TEST_ATTEMPT_REQUIRES.get(
+                str(requirement.required_action.get("tool")), "the action named here"
+            )
+            action = requirement.action_text()
+            lines.append(
+                f"At test entry the harness still requires {still} before the phase can "
+                f"close. If none is recorded, it runs {action} itself; you may issue that "
+                "action yourself now."
+            )
+        self._test_entry_worker_cache = (attempt, tuple(lines))
+        return lines
 
     def _advisor_review_messages(self):
         """Task and observed facts first; archived originals stay behind source IDs."""

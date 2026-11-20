@@ -26,6 +26,11 @@ BAND_UNAVAILABLE = "unavailable"
 # exist and stay visible; naming the top band here would let broken
 # arithmetic manufacture the most flattering verdict (P4).
 BAND_UNBOUNDED = "unbounded"
+# Every execution that ran is accounted for, but an option of the run's own
+# test command switched off the tests of modules that declare tests, so these
+# cases are not all of the project's tests and "fully" would say they were.
+# The fraction is unchanged; only its word is (spec 2026-11-20, test scope).
+BAND_PARTLY = "partly"
 
 MOST_FLOOR = 75.0
 HALF_FLOOR = 50.0

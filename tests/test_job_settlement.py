@@ -1181,3 +1181,45 @@ def test_a_settlement_that_carried_everything_has_no_omission_warning():
     assert settlement.evidence_omissions == ()
     assert settlement.notice().splitlines()[0].endswith("2 report paths claimed")
     assert "was observed but not recorded" not in settlement.notice()
+
+
+def test_a_settled_maven_receipt_reads_its_test_goals_from_the_jobs_own_log():
+    log = (
+        "[INFO] ------------------< org.example:shop-core >------------------\n"
+        "[INFO]   from pom.xml\n"
+        "[INFO] --- surefire:3.1.2:test (default-test) @ shop-core ---\n"
+        "[INFO] Tests are skipped.\n"
+        "[INFO] BUILD SUCCESS\n"
+    )
+    import subprocess
+
+    orchestrator = _with_obligation(
+        _orchestrator(files={LOG_PATH: log}), tool="maven", argv=f"{ROOT}/mvnw test -DskipTests"
+    )
+    scans = []
+
+    class Grepping(type(orchestrator.filesystem)):
+        """The real scan command, run by a real shell over the job's log."""
+
+        def __call__(self, command, **kwargs):
+            if "grep -a -E" in command and LOG_PATH in command:
+                scans.append(command)
+                completed = subprocess.run(
+                    ["bash", "-c", command.replace(shlex.quote(LOG_PATH), "/dev/stdin")],
+                    input=self.files[LOG_PATH].encode(), capture_output=True,
+                )
+                return {**ok(completed.stdout.decode()), "exit_code": completed.returncode}
+            return super().__call__(command, **kwargs)
+
+    orchestrator.filesystem.__class__ = Grepping
+
+    settle_open_obligations(orchestrator)
+
+    (receipt,) = _receipts(orchestrator)
+    assert len(scans) == 1
+    record = receipt["test_goal_skips"]
+    assert record["state"] == "skipped"
+    (goal,) = record["goals"]
+    assert (goal["module"], goal["module_coordinate"], goal["option"]) == (
+        "shop-core", ".", "-DskipTests=true"
+    )

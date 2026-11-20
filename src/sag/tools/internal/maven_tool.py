@@ -1395,6 +1395,13 @@ class MavenTool(BaseTool):
             # facade froze for it. Absent when the runner was called outside
             # the facade, and `compliance` is the argv comparison's verdict.
             **contract_receipt_fields(argv),
+            # A dispatch that ran detached and finished inside its window kept
+            # its log in the container; the test goals are read from there.
+            job_log_path=(
+                str((result.get("dispatch") or {}).get("log_path") or "") or None
+                if isinstance(result.get("dispatch"), Mapping)
+                else None
+            ),
         )
 
     @staticmethod

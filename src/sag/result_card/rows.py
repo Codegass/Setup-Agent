@@ -551,6 +551,9 @@ _CHECK_QUESTION: dict[str, str] = {
     "built modules confirmed": "which modules the build produced",
     "test outcome graded": "whether the tests passed",
     "test reports tied to the command": "which command the test reports came from",
+    "tests not switched off by the command": (
+        "whether the test command ran the tests of every module that declares tests"
+    ),
 }
 
 _RUN_WORD: dict[str, str] = {

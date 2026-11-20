@@ -87,6 +87,7 @@ export const REASON_GLOSS: Record<string, string> = {
   "test_execution_interrupted": "the test run stopped before it finished; the counts are what it reached",
   "test_stats_basis_incomparable": "two test counts were measured differently and cannot be combined",
   "build_oracle_divergence": "two checks disagree about whether the build succeeded",
+  "test_modules_switched_off_by_command": "an option of the test command switched off the tests of modules that declare tests",
   // Conflicts raised inline by the validator, the runners and the job layer.
   // None is exported as a named constant on the Python side, so the inventory
   // test there cannot reach them; they are 39% of every conflict occurrence in

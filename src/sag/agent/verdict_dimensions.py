@@ -39,6 +39,12 @@ CHECK_NAMES: tuple[str, ...] = (
     "test reports tied to the command",
 )
 
+#: The check SAG adds, not confirmed, when an option of the run's own test
+#: command switched off the tests of a module that declares tests and no test
+#: result of the run comes from it. It is not one of the four: it appears only
+#: beside its conflict (`sag.verdict.TEST_SWITCHED_OFF_CONFLICT`).
+TESTS_SWITCHED_OFF_CHECK = "tests not switched off by the command"
+
 OFFICIAL_CI_BASIS = "ci-target cell summary"
 
 _STEP_PASSED = "complete"
@@ -137,6 +143,7 @@ class SagCheck(_Frozen):
         "built modules confirmed",
         "test outcome graded",
         "test reports tied to the command",
+        "tests not switched off by the command",
     ]
     confirmed: bool
     reason: str | None = None
@@ -155,8 +162,14 @@ class RunControl(_Frozen):
 
 
 def validate_sag_checks(checks: Sequence[SagCheck]) -> None:
-    if tuple(check.check for check in checks) != CHECK_NAMES:
+    names = tuple(check.check for check in checks)
+    if names[: len(CHECK_NAMES)] != CHECK_NAMES:
         raise ValueError("SAG's checks are exactly four, in their fixed order")
+    extra = checks[len(CHECK_NAMES) :]
+    if extra and (
+        len(extra) != 1 or extra[0].check != TESTS_SWITCHED_OFF_CHECK or extra[0].confirmed
+    ):
+        raise ValueError("only the switched-off tests check may follow the four, unconfirmed")
 
 
 # --- the pinned CI command --------------------------------------------------
@@ -506,14 +519,28 @@ def sag_checks(
     test_judgment: str,
     test_reason: str | None,
     java_unresolved: Sequence[str] | None,
+    switched_off: Mapping[str, Any] | None = None,
 ) -> tuple[SagCheck, ...]:
-    """The four checks, in order. ``java_unresolved`` None means the record was unreadable."""
+    """The four checks, in order. ``java_unresolved`` None means the record was unreadable.
+
+    A fifth, not confirmed, follows them when ``switched_off`` (the sealed
+    ``test_scope`` decision) says an option of the test command switched off
+    the tests of a module that declares tests.
+    """
 
     tags = set(str(conflict) for conflict in conflicts)
     java_ok = "build_requirements_unavailable" not in tags
     modules_ok = "maven_reactor_unverified" not in tags
     graded = str(test_judgment) != "unknown"
     tied = "test_primary_coordinate_unresolved" not in tags
+    from .test_scope import by_option_total, check_reason
+
+    switched = (
+        (SagCheck(check=TESTS_SWITCHED_OFF_CHECK, confirmed=False,
+                  reason=check_reason(switched_off)),)
+        if by_option_total(switched_off)
+        else ()
+    )
     return (
         SagCheck(
             check=CHECK_NAMES[0],
@@ -529,6 +556,7 @@ def sag_checks(
             reason=None if graded else (_text(test_reason) or _UNGRADED),
         ),
         SagCheck(check=CHECK_NAMES[3], confirmed=tied, reason=None if tied else _REPORTS_GAP),
+        *switched,
     )
 
 
@@ -629,6 +657,7 @@ __all__ = [
     "OfficialCI",
     "RunControl",
     "SagCheck",
+    "TESTS_SWITCHED_OFF_CHECK",
     "ci_command",
     "ci_command_result",
     "official_ci",

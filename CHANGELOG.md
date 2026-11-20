@@ -8,6 +8,66 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### A test command that switches off a module's tests (2026-11-20)
+
+- **Maven's own word on each test goal is recorded.** When SAG makes the
+  receipt of a Maven run, it reads the job's log in the container with one
+  bounded command and records, per surefire or failsafe goal execution,
+  whether Maven printed `Tests are skipped.` for it: the module (its
+  artifactId and the directory Maven names on its `from` line), the plugin,
+  the goal and the execution. `No tests to run.` is not a skip. The record
+  has three states, kept apart everywhere: goals skipped, none skipped (the
+  log was read to Maven's BUILD line), and not known (the log could not be
+  read, ends before that line, or the build ran modules in parallel). Not
+  known never reads as none. Before, a run whose command switched a module's
+  tests off left no trace of it: the reactor said every module succeeded and
+  the test reports simply had nothing from that module.
+- **Which modules, and by what.** A module counts when its test goal was
+  recorded as skipped in a test receipt of the run, the survey's test
+  catalog counts declared tests in it, and no test receipt has results or
+  reports from it (a later run that ran them clears it). The cause is an
+  option of the command when the argv carries one of Maven's own switches
+  (`skipTests`, `maven.test.skip`, `maven.test.skip.exec`, and `skipITs` for
+  failsafe), or a `-D` property that a skip setting of the plugin in the
+  module's POM or an ancestor POM inside the project reads, directly or
+  through property definitions. Anything else is "cause not known". No
+  property, profile or module is known by name. A module that cannot be
+  matched to the catalog is listed as unmatched, never counted either way.
+- **The model is told once.** At a test close the gate would accept, when an
+  option of the command switched off a module's tests, the close is refused
+  once per run with `TEST_SCOPE_SWITCHED_OFF`. The sentence names the option,
+  the modules with their declared tests, and the two ways on: run those
+  modules' tests (the harness's own `build(action='test', …)` adds no such
+  option), or close again and say why they cannot run here. It opens no
+  repair mode, changes no tool schema and forces no action; the next claim is
+  graded as before. A close driven by the budget or the deadline is never
+  refused, and a skip whose cause is not known never refuses.
+- **The verdict and the report say it.** The test gate's accepted reason
+  keeps its counts and adds how many test-bearing modules had their tests
+  switched off, or that this is not known. When the run is sealed with
+  modules still switched off by an option of the command, the verdict
+  carries the conflict `test_modules_switched_off_by_command`, SAG's checks
+  gain a line that is not confirmed ("the test command's option
+  `-D<name>=true` switched off the tests of 1 module that declares tests:
+  …"), and the word is `partial`. The test cases keep their fraction, but
+  their band reads `partly`, not `fully`. A skip whose cause is not known,
+  and a record that could not be read, are data notes in the report; the
+  word does not change.
+- **The worker reads the facts the advisor reads.** The test phase's entry
+  message now carries the survey's documented test command, and, while the
+  harness still requires a test attempt, that it does, the action it will
+  run and that the worker may issue that action now. The advisor's
+  "RECORDED FACTS AT TEST ENTRY" says that this requirement is the least the
+  harness accepts, not the extent of the project's tests, and carries the
+  catalog's totals (about 40 more tokens).
+- **A later test run does not take a self-cleaned build back.** A bare `mvn`
+  whose default goal cleaned after building stays the build's authority past
+  later root runs that stop before `package` (the harness's forced `test`).
+  Before, the forced run compiled the classes again without a jar, the file
+  check judged the build against it, and a green run sealed
+  `build_modules_incomplete` beside "1 of 1 modules"; that conflict then made
+  the model, not the controller, write the report.
+
 ### Maven profiles: what the review check left open (2026-11-19)
 
 - **Receipts that cannot be read are not "no build".** When the run's build

@@ -1093,3 +1093,50 @@ def test_a_later_maven_run_takes_the_question_back(monkeypatch):
     later_receipt.pop("testcase_execution_totals")
     later = ((later_receipt, later_contract),)
     _refused(_zero_class_build(monkeypatch, later=later).validate_build_status("proj"))
+
+
+def _compiled_again(monkeypatch, later):
+    """commons-dbutils dev4: the self-cleaned bare `mvn` built the project and
+    removed its output; the harness's forced `test` then compiled the classes
+    again and packaged nothing, so the file check finds classes and no jar."""
+    validator = _zero_class_build(monkeypatch, later=later)
+    validator.docker_orchestrator.files.add(f"{ROOT}/target/classes/org/example/App.class")
+    validator._verify_expected_artifacts = lambda *a, **k: {
+        "all_present": False,
+        "found": ["classes"],
+        "missing": ["proj-1.0.jar"],
+        "classes_expected": 1,
+    }
+    return validator
+
+
+def test_a_later_test_run_that_stops_before_packaging_keeps_the_builds_authority(monkeypatch):
+    from sag.agent.verdict_finalizer import _fold_build_evidence
+
+    validator = _compiled_again(monkeypatch, (forced_test_run(2),))
+
+    result = validator.validate_build_status("proj")
+
+    assert result["success"] is True and result["build_complete"] is True
+    assert result["conflicts"] == []
+    assert result["evidence"]["authority"] == "self_cleaned_build_receipt"
+    assert result["evidence"]["reactor_modules_succeeded"] == 1
+    assert "inv-maven-1-0002" in result["reason"]
+    assert "stops before packaging" in result["reason"]
+    build, conflicts = _fold_build_evidence(_ready_state(), validator, "proj")
+    assert build.reactor_modules_succeeded == build.reactor_modules_total == 1
+    assert "build_modules_incomplete" not in conflicts
+
+
+def test_a_later_run_that_packages_is_the_builds_authority_itself(monkeypatch):
+    later_receipt, later_contract = default_goal_build(2, argv_args="verify", statuses=())
+    later_receipt.update(report_delta={"new": [], "changed": []})
+    later_receipt.pop("testcase_execution_totals")
+
+    result = _compiled_again(monkeypatch, ((later_receipt, later_contract),)).validate_build_status(
+        "proj"
+    )
+
+    assert result["evidence"]["authority"] == "terminal_reactor_receipt"
+    assert "inv-maven-1-0002" in result["reason"]
+    assert "stops before packaging" not in result["reason"]
