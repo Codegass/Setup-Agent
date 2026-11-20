@@ -332,6 +332,10 @@ def survey_facts_fingerprint(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
+# How many earlier surveys' whole-project fingerprints a stamp carries at most.
+MAX_SAME_MAVEN_INPUTS_FINGERPRINTS = 8
+
+
 def _validate_survey(value: Any) -> Dict[str, Any]:
     survey = _exact_keys(
         value,
@@ -343,8 +347,10 @@ def _validate_survey(value: Any) -> Dict[str, Any]:
             "document_map_fingerprint",
             "survey_fingerprint",
         },
-        # The POMs' and `.mvn/` files' digest (survey v19); an older stamp has none.
-        optional={"maven_inputs_fingerprint"},
+        # The POMs' and `.mvn/` files' digest (survey v19), and the
+        # whole-project fingerprints of the earlier surveys of this commit that
+        # found the same digest; an older stamp has neither.
+        optional={"maven_inputs_fingerprint", "same_maven_inputs_config_fingerprints"},
         field="survey",
     )
     root = _workspace_path(survey["project_path"], "survey.project_path")
@@ -375,6 +381,19 @@ def _validate_survey(value: Any) -> Dict[str, Any]:
             "survey.maven_inputs_fingerprint",
             max_bytes=256,
         )
+    if "same_maven_inputs_config_fingerprints" in survey:
+        earlier = survey["same_maven_inputs_config_fingerprints"]
+        if (
+            "maven_inputs_fingerprint" not in survey
+            or not isinstance(earlier, list)
+            or len(earlier) > MAX_SAME_MAVEN_INPUTS_FINGERPRINTS
+        ):
+            raise ValueError(
+                "survey.same_maven_inputs_config_fingerprints must be a short list beside "
+                "survey.maven_inputs_fingerprint"
+            )
+        for item in earlier:
+            _text(item, "survey.same_maven_inputs_config_fingerprints[]", max_bytes=256)
     _text(
         survey["target_sha"],
         "survey.target_sha",

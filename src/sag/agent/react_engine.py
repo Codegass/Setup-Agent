@@ -1302,6 +1302,27 @@ class ReActEngine:
             )
         return min(float(self._REPORT_RESERVE_SECONDS), max(0.0, float(cap) * 0.10))
 
+    def _run_clock_line(self, run_started_at: float, clock_source: str, cap: Any) -> str:
+        """The one trace line of the run clock: the start it uses and where it
+        came from, the wall-clock cap, and the hold deadline that follows.
+        Never raises: a trace never stops a run."""
+        try:
+            start = _utc_text(run_started_at)
+        except Exception:
+            start = "a time that could not be written"
+        try:
+            deadline = self._hold_deadline()
+            deadline_text = _utc_text(deadline) if deadline is not None else "not known"
+        except Exception:
+            deadline_text = "not known"
+        line = f"Run clock: the run started at {start}, from {clock_source}; "
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:
+            # `wall_clock_exceeded` applies no cap then.
+            return line + (
+                f"no wall-clock cap is applied ({cap}); the hold deadline is {deadline_text}"
+            )
+        return line + f"the wall-clock cap is {cap}s, so the hold deadline is {deadline_text}"
+
     def _hold_deadline(self) -> Optional[float]:
         """When must any hold stop — ONE computation (P3, spec §4.2).
 
@@ -5045,13 +5066,22 @@ class ReActEngine:
         run_started_at = time.time()
         command_started_at = getattr(self, "_command_started_at", None)
         clock_source = "the engine's own clock (no run start was handed over)"
-        if (
-            isinstance(command_started_at, (int, float))
-            and not isinstance(command_started_at, bool)
-            and command_started_at <= run_started_at
+        if isinstance(command_started_at, bool) or not isinstance(
+            command_started_at, (int, float)
         ):
+            if command_started_at is not None:
+                clock_source = (
+                    "the engine's own clock (the run start handed over was not a time, so it "
+                    "was not used)"
+                )
+        elif command_started_at <= run_started_at:
             run_started_at = float(command_started_at)
             clock_source = "the run command's start"
+        else:
+            clock_source = (
+                "the engine's own clock (the run start handed over was later than now, so it "
+                "was not used)"
+            )
         self._logical_tool_calls = 0
         wall_clock_cap = getattr(self.config, "max_wall_clock_seconds", 7200)
         # The evidence-close wait (§3.2, _await_open_obligations) needs the
@@ -5059,12 +5089,7 @@ class ReActEngine:
         # could overrun the cap the loop is about to apply.
         self._run_started_at = run_started_at
         self._wall_clock_cap = wall_clock_cap
-        hold_deadline = self._hold_deadline()
-        logger.info(
-            f"Run clock: the run started at {_utc_text(run_started_at)}, from {clock_source}; "
-            f"the wall-clock cap is {wall_clock_cap}s, so the hold deadline is "
-            f"{_utc_text(hold_deadline) if hold_deadline is not None else 'not known'}"
-        )
+        logger.info(self._run_clock_line(run_started_at, clock_source, wall_clock_cap))
         # The dispatch hold (stall window) must stop at the same line the
         # evidence-close wait stops at; both consume _hold_deadline (P3).
         self._install_hold_deadline_provider()

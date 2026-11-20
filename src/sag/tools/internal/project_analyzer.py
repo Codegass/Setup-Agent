@@ -1514,6 +1514,46 @@ class ProjectAnalyzerTool(BaseTool):
             "root": python_config.get("python_root") or project_path,
         }
 
+    def _same_maven_inputs_config_fingerprints(
+        self, project_path: str, analysis: Mapping[str, Any]
+    ) -> List[str]:
+        """The earlier surveys' whole-project fingerprints this survey agrees with.
+
+        Read from the stamp on the live manifest: the earlier survey's
+        fingerprint and those it carried, when it surveyed the same project on
+        the same commit and found the same Maven-inputs digest, and when this
+        fingerprint differs. [] otherwise, or when the stamp cannot be read.
+        """
+        from .build_preflight import (
+            MAX_SAME_MAVEN_INPUTS_FINGERPRINTS,
+            read_live_build_requirements,
+        )
+
+        digest = analysis.get("maven_inputs_fingerprint")
+        current = analysis.get("config_fingerprint")
+        if not digest or not current or not analysis.get("target_sha"):
+            return []
+        try:
+            live = read_live_build_requirements(self.docker_orchestrator)
+            if not live.complete or live.conflict is not None or not live.payload:
+                return []
+            stamp = live.payload.get("survey") or {}
+            if (
+                stamp.get("project_path") != project_path
+                or stamp.get("target_sha") != analysis.get("target_sha")
+                or stamp.get("maven_inputs_fingerprint") != digest
+            ):
+                return []
+            earlier: List[str] = []
+            carried = stamp.get("same_maven_inputs_config_fingerprints") or ()
+            for item in [stamp.get("config_fingerprint"), *carried]:
+                if isinstance(item, str) and item and item != current and item not in earlier:
+                    earlier.append(item)
+            return earlier[:MAX_SAME_MAVEN_INPUTS_FINGERPRINTS]
+        except Exception as exc:
+            logger.debug(f"the earlier survey stamp could not be read: {exc}")
+            return []
+
     def _persist_build_requirements(
         self,
         project_path: str,
@@ -1575,6 +1615,7 @@ class ProjectAnalyzerTool(BaseTool):
             self.docker_orchestrator.execute_command,
             project_path,
         )
+        earlier = self._same_maven_inputs_config_fingerprints(project_path, analysis)
 
         data = {
             "schema_version": BUILD_REQUIREMENTS_SCHEMA_VERSION,
@@ -1590,6 +1631,12 @@ class ProjectAnalyzerTool(BaseTool):
                     if analysis.get("maven_inputs_fingerprint")
                     else {}
                 ),
+                # The whole-project fingerprints of the earlier surveys of this
+                # commit that found the same POMs and `.mvn/` files: a Maven
+                # build dispatched under one of them ran on the Maven inputs of
+                # this survey (an ignored file a build generates changes only
+                # the whole fingerprint).
+                **({"same_maven_inputs_config_fingerprints": earlier} if earlier else {}),
                 "target_sha": analysis["target_sha"],
                 # The map is a peer publication and may be unavailable.  The
                 # nullable field remains present so absence is typed rather

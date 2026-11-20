@@ -86,7 +86,7 @@ def _run(monkeypatch, *, whole, maven, recorded_maven="mvn-7"):
     return run, manifest
 
 
-def test_an_unrelated_fingerprinted_file_changing_no_longer_keeps_the_profiles_open(monkeypatch):
+def test_an_unrelated_file_changed_after_the_survey_no_longer_keeps_the_profiles_open(monkeypatch):
     run, manifest = _run(monkeypatch, whole="cfg-changed", maven="mvn-7")
 
     result = run.validator._java_requirements_for_invocation(manifest)
@@ -116,7 +116,7 @@ def test_an_older_record_without_the_digest_behaves_as_before(monkeypatch):
     assert run.validator._java_requirements_for_invocation(manifest)["unresolved"] == []
 
 
-def test_the_survey_records_the_digest_in_its_stamp_and_the_preflight_accepts_it():
+def test_the_preflight_accepts_the_digest_in_the_stamp():
     from build_requirements_fakes import complete_build_requirements_v1
 
     from sag.tools.internal.build_preflight import validate_build_requirements_v1

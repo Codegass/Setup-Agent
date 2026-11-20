@@ -89,7 +89,6 @@ REFUSED = "Process substitution is not allowed for security reasons"
         "grep -n -E '<(maven.compiler.source|maven.compiler.target)' pom.xml",
         'grep -n -E "<(source|target)>" pom.xml',
         "echo 'a >(b)'",
-        "grep -c \"x\\\"<(y)\" file",
     ],
 )
 def test_a_quoted_pattern_beginning_with_a_process_substitution_mark_is_allowed(

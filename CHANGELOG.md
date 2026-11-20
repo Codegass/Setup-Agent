@@ -8,6 +8,65 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The CI's test commands as facts, after review (2026-11-20)
+
+- **A workflow that runs no build is no longer "could not be read".** A
+  command counted as a `${{ }}` expression when a word after an assignment
+  was one (`response=$(timeout ${{ vars.T }} curl …)`), and a line of a
+  quoted argument could start a command. Scripts are now split only at
+  separators outside quotes and command substitutions, a comment is dropped,
+  a here-document's body is not a command, and a command is an expression
+  only when its command word is one. A script for another shell (the step's
+  `shell`, the defaults', or PowerShell on a runner named as a Windows one)
+  is not read as a POSIX one. A command cut at a quoted `|` or `;`, or with
+  its quoting left open, is now whole or marked as cut.
+- **What was not read is said.** A job whose command is an expression is
+  counted and named beside the recorded jobs ("N commands or steps could not
+  be read"); every `uses: ./…` SAG does not read is named as not followed;
+  the analyze line says how many calls were not followed instead of "none
+  found" alone; and when no command is on record anywhere, the actions a
+  job calls from elsewhere (other than GitHub's own) are named too.
+- **The sentence about a matrix axis is said only when it is true.** It needs
+  every listed step of the job guarded by one equality between the same axis
+  of the job's literal matrix and a literal, comparing at least two of its
+  values. Steps that are alternatives (`!matrix.flag` / `matrix.flag`, `== 25`
+  / `!= 25`), an unguarded step beside guarded ones, guards that name a
+  second axis or another condition, and an axis the job has no literal
+  matrix for get their guards listed and nothing more. The analyze line names
+  such a job only when it ranks first, with its trigger. Values past the 16
+  shown are counted ("and 4 more").
+- **Bounded work and size.** The reader stops at 500 jobs per workflow, 500
+  steps per job and 20,000 steps in all, as the JDK reader does, and a
+  workflow it stopped in could not be read in full (what was read is kept).
+  The compact copy keeps 4 steps of a job and 3 commands of a step, holds an
+  axis's values once per job, and stays under 8,000 bytes by dropping its
+  last jobs; the fact sheet leaves the key out rather than every fact.
+- **Each command says where it runs** (`working-directory`, the defaults, a
+  `cd` before it) and any `continue-on-error`; a job id is one line, at most
+  60 characters, so a workflow file cannot write lines of its own; a long
+  guard is cut in the middle, so the value that tells steps apart stays in
+  sight; the "more jobs" count no longer includes hidden steps of shown jobs.
+- **A re-survey after a build no longer keeps the profiles open.** A survey
+  that finds the same POMs and `.mvn/` files on the same commit carries the
+  whole-project fingerprints of the earlier surveys it agrees with
+  (`survey.same_maven_inputs_config_fingerprints`), and the receipt check
+  before the Maven reading accepts a last build dispatched under one of
+  them. The digest reads file names NUL-separated, so a POM whose path holds
+  a space is in it.
+- **The command check lets through only what it reads exactly.** A `<(` or
+  `>(` passes only inside quotes of a command with no comment, `${`, escape,
+  line break, grouping, command substitution, here-document, ANSI-C string,
+  changed `PATH` or alias, and only as an argument of a text reader (`grep`,
+  `egrep`, `fgrep`, `rg` without `--pre`, `echo`, `printf`). A comment, a
+  quoted `${x#'"'}` pattern, a string handed to `bash -c`, `eval`, `xargs`
+  or `find -exec`, and a quoted mark beside an unquoted one are refused, as
+  they were before the first version of this change.
+- **Two sentences made true.** A relative `<file>` path with a property in
+  it (`conf/${env.name}.properties`) keeps the "each module's own directory"
+  reason. The run-clock line says when a run start was handed over and not
+  used (later than now, or not a time), says "no wall-clock cap is applied"
+  for a cap of 0, below 0 or none, and can never stop a run.
+
 ### The CI's test commands as surveyed facts, and "unchanged since the survey" for Maven (2026-11-20)
 
 - **The survey records the commands the CI runs its tests with.** For every

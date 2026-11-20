@@ -2705,7 +2705,8 @@ def maven_inputs_fingerprint(orch, project_path: str) -> Optional[str]:
     downloads its jar into ``.mvn/wrapper/`` on its first run, and a build
     extension can keep its own state in a directory there. A build's own
     output elsewhere (a generated ``pyproject.toml``) changes
-    ``config_fingerprint`` and leaves this equal.
+    ``config_fingerprint`` and leaves this equal. File names travel NUL-separated,
+    so a path with a space in it is digested like any other.
     None when the probe is unavailable: callers treat it as CANNOT COMPARE.
     """
     if not orch:
@@ -2713,11 +2714,11 @@ def maven_inputs_fingerprint(orch, project_path: str) -> Optional[str]:
     prunes = " -o ".join(f"-name {d}" for d in FINGERPRINT_PRUNE_DIRS)
     command = (
         f"cd {project_path} && {{ "
-        f"{{ find . \\( {prunes} \\) -prune -o -type f -name pom.xml -print ; "
-        f"find .. -maxdepth 2 -type f -name pom.xml -print ; "
+        f"{{ find . \\( {prunes} \\) -prune -o -type f -name pom.xml -print0 ; "
+        f"find .. -maxdepth 2 -type f -name pom.xml -print0 ; "
         f"find . \\( {prunes} \\) -prune -o -type f -path '*/.mvn/*' "
-        f"! -path '*/.mvn/*/*' -print ; }} "
-        f"| sort -u | xargs -r cksum ; }} 2>/dev/null | cksum"
+        f"! -path '*/.mvn/*/*' -print0 ; }} "
+        f"| sort -z -u | xargs -0 -r cksum ; }} 2>/dev/null | cksum"
     )
     try:
         result = orch.execute_command(command)

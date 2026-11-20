@@ -306,11 +306,13 @@ def os_activation_matches(
 
 
 def _under_module_directory(raw: str) -> bool:
-    """Whether a `<file>` path is read from the module's directory: relative,
-    or starting with `${basedir}` / `${project.basedir}`."""
+    """Whether a `<file>` path is read from the module's directory: one that
+    starts with `${basedir}` / `${project.basedir}`, or any relative path, a
+    property inside it included (`conf/${env.name}.properties`). A path that
+    starts with `/`, a drive letter, or another property (`${user.home}`) is not."""
     if raw.startswith(("${basedir}", "${project.basedir}")):
         return True
-    return not raw.startswith("/") and "${" not in raw
+    return not (raw.startswith(("/", "\\", "${")) or re.match(r"[A-Za-z]:[\\/]", raw))
 
 
 def file_activation_matches(

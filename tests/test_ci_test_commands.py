@@ -98,7 +98,9 @@ def test_two_steps_selected_by_one_axis_are_both_listed_with_the_general_sentenc
         ["mvn clean verify -pl core -am"],
         ["mvn clean install -DskipTests", "mvn clean test -Dsome.module.skip=true"],
     ]
-    assert all(step["axis_values"] == ["first", "second"] for step in job["steps"])
+    assert all(step["axis"] == "part" for step in job["steps"])
+    # The axis's values are held once, on the job.
+    assert job["axes"] == {"part": {"values": ["first", "second"]}}
 
     lines = render_ci_test_commands_entry(compact_ci_test_commands(record))
     assert lines == [
@@ -186,10 +188,10 @@ def test_include_adds_a_value_and_exclude_removes_one():
         """
     )
     (job,) = _workflow(_read({WF + "t.yml": text}), "t.yml")["jobs"]
-    assert job["steps"][0]["axis_values"] == ["a", "c", "d"]
+    assert job["axes"]["part"]["values"] == ["a", "c", "d"]
 
 
-def test_an_axis_from_an_expression_sag_does_not_resolve_says_so():
+def test_an_axis_from_an_expression_sag_does_not_resolve_says_so_and_nothing_more():
     text = _yaml(
         """
         on: push
@@ -206,18 +208,17 @@ def test_an_axis_from_an_expression_sag_does_not_resolve_says_so():
     )
     record = _read({WF + "t.yml": text})
     (job,) = _workflow(record, "t.yml")["jobs"]
-    assert job["steps"][0]["axis_values_unread"] == "the matrix is not a literal mapping"
-    assert "axis_values" not in job["steps"][0]
+    assert job["axes"] == {"part": {"unread": "the matrix is not a literal mapping"}}
     lines = render_ci_test_commands_entry(compact_ci_test_commands(record))
+    assert "Survey:   if matrix.part == 'a': mvn test" in lines
     assert (
-        "Survey:   if matrix.part == 'a': mvn test (values of matrix.part not read: the "
-        "matrix is not a literal mapping)"
+        "Survey:   (the values of matrix.part were not read: the matrix is not a literal "
+        "mapping)"
     ) in lines
-    # The general sentence still holds; it names no values it did not read.
-    assert (
-        "Survey:   In CI every value of matrix.part runs, so this job's test run is all of its "
-        "steps guarded by matrix.part together, not any one of them."
-    ) in lines
+    # Whether every value of the axis selects one of these steps is not read, so
+    # the sentence about the axis is not said.
+    assert "axis_selects_steps" not in job
+    assert not any("every value" in line for line in lines)
 
 
 def test_a_command_that_is_an_expression_makes_the_workflow_unreadable_not_none():
@@ -393,8 +394,8 @@ def test_the_analyze_line_counts_and_names_an_axis_selected_job():
     compact = compact_ci_test_commands(_read({WF + "tests.yml": TWO_LEGS, WF + "ci.yml": ONE_STEP}))
     assert render_ci_test_commands_survey_line(compact) == (
         "Survey: CI test commands on record: 4 commands in 2 jobs of 2 workflows; job tests in "
-        ".github/workflows/tests.yml runs 2 steps selected by matrix.part, and in CI every value "
-        "runs, so its test run is all of them together"
+        ".github/workflows/tests.yml (on push, pull_request) runs 2 steps selected by "
+        "matrix.part, and in CI every value runs, so its test run is all of them together"
     )
 
 

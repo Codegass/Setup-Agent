@@ -4940,7 +4940,19 @@ class PhysicalValidator:
         latest = max(candidates, key=self._receipt_sequence)
         if not _dispatch_terminated(latest):
             return requirements_kept_open(requirements, "the last Maven build had not finished")
-        if latest.get("config_fingerprint") != fingerprint:
+        # The build may have been dispatched under an earlier survey of this
+        # commit that found the same POMs and `.mvn/` files (a build's own
+        # ignored output made the survey run again): it ran on the Maven
+        # inputs this survey read. A stamp without that record compares as before.
+        same_inputs = (
+            survey.get("same_maven_inputs_config_fingerprints") or []
+            if survey.get("maven_inputs_fingerprint")
+            else []
+        )
+        if latest.get("config_fingerprint") != fingerprint and (
+            not latest.get("config_fingerprint")
+            or latest.get("config_fingerprint") not in same_inputs
+        ):
             return requirements_kept_open(
                 requirements,
                 "the last Maven build ran on a build configuration other than the surveyed one",

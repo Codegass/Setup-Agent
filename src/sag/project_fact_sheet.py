@@ -411,6 +411,11 @@ def project_fact_sheet_metadata(analysis: Mapping[str, Any]) -> dict[str, Any]:
     # second recursive pass: legitimate domain coordinates are six levels deep
     # once wrapped in the public envelope and must not become "<depth-limited>".
     projected = with_project_fact_sheet_identity(facts)
+    if len(_json(projected).encode("utf-8")) > _METADATA_LIMIT and "ci_test_commands" in facts:
+        # The CI's commands are bounded on their own; should they still be
+        # what passes the limit, they are left out, not every other fact.
+        facts.pop("ci_test_commands")
+        projected = with_project_fact_sheet_identity(facts)
     if len(_json(projected).encode("utf-8")) > _METADATA_LIMIT:
         return _compact_metadata_fallback(analysis, facts)
     return projected

@@ -30,47 +30,72 @@ SUDO_HINT = (
 )
 
 
-# With any of these the command's quoting is not read here (code inside a
-# command substitution quotes again; a here-document or an ANSI-C string has
-# rules of its own): every `<(` or `>(` is then refused, as before.
-_UNREAD_QUOTING = ("$(", "`", "<<", "$'")
+# With any of these in a command, its quoting is not read here, and every `<(`
+# or `>(` is refused, as before: code inside a command substitution quotes
+# again; a here-document, an ANSI-C string, a `${...}` pattern and a comment
+# have rules of their own; an escape or a line break can end what looks like
+# a quoted span; a grouping, a function or a changed search path can make the
+# command word another program; an alias is read by rules of its own.
+_UNREAD_QUOTING = ("$(", "`", "<<", "$'", "${", "#", "\\", "\n", "\r")
+# Outside quotes, a grouping, a subshell or a function body (refused when a mark is held).
+_GROUPING = "(){}"
+_UNREAD_WORDS = re.compile(r"(?:^|[\s;&|])(?:PATH=|alias\b|function\b)")
+# Commands that read a quoted `<(` as text and run nothing from it. A shell,
+# `eval`, `xargs`, `find -exec`, `sed`, `awk` and the like can run it as code.
+_TEXT_READERS = frozenset({"grep", "egrep", "fgrep", "rg", "echo", "printf"})
+_COMMAND_SEPARATORS = ";|&"
 
 
 def _has_process_substitution(command: str) -> bool:
-    """Whether the command may use process substitution: an unquoted `<(` or `>(`.
+    """Whether the command may use process substitution.
 
     Process substitution exists only outside quotes, so a quoted pattern
-    (`grep -E '<(a|b)' pom.xml`) is not one. A mark after an escaped quote, or
-    between quoted parts, is unquoted and counts.
+    (`grep -E '<(a|b)' pom.xml`) is not one. The check lets a `<(` or `>(`
+    through only when it lies inside quotes it reads exactly (a command with
+    none of `_UNREAD_QUOTING`), and every command holding one is a text reader
+    (`_TEXT_READERS`, named as a bare word, with no assignment before it and,
+    for `rg`, no `--pre` program), with no unquoted grouping anywhere.
+    Anything else holding a mark is refused, as before.
     """
     if "<(" not in command and ">(" not in command:
         return False
-    if any(mark in command for mark in _UNREAD_QUOTING):
+    if any(mark in command for mark in _UNREAD_QUOTING) or _UNREAD_WORDS.search(command):
         return True
     quote = None
-    escaped = False
+    start = 0
+    holding: List[str] = []
+    marked = False
     for index, char in enumerate(command):
-        if escaped:
-            escaped = False
-            continue
-        if quote == "'":
-            if char == "'":
+        if quote:
+            if char == quote:
                 quote = None
+            elif char in "<>" and command[index + 1 : index + 2] == "(":
+                marked = True
             continue
-        if quote == '"':
-            if char == "\\":
-                escaped = True
-            elif char == '"':
-                quote = None
-            continue
-        if char == "\\":
-            escaped = True
-        elif char in "'\"":
+        if char in "'\"":
             quote = char
         elif char in "<>" and command[index + 1 : index + 2] == "(":
             return True
-    # Unbalanced quoting: what bash would do is not read here.
-    return quote is not None
+        elif char in _GROUPING:
+            return True
+        elif char in _COMMAND_SEPARATORS:
+            if marked:
+                holding.append(command[start:index])
+            start, marked = index + 1, False
+    if quote is not None:
+        return True  # Unbalanced quoting: what bash would do is not read here.
+    if marked:
+        holding.append(command[start:])
+    for part in holding:
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            return True
+        if not words or words[0] not in _TEXT_READERS or "=" in words[0]:
+            return True
+        if words[0] == "rg" and any(word.startswith("--pre") for word in words):
+            return True
+    return False
 
 
 @dataclass
