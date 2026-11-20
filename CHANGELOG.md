@@ -8,6 +8,38 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The CI's test commands as facts, closing what the review check left open (2026-11-20)
+
+- **A quoted `<(` cannot reach a shell.** The command check let a quoted
+  mark through when the command holding it was a text reader, whatever read
+  that command's output: `echo 'cat <(…)' | bash` ran the mark as code. Now
+  every command of the line must be a text reader or a text filter (`head`,
+  `tail`, `wc`, `cut`, `tr`, `uniq`, `nl`, `cat`), and output may go only to
+  another file descriptor or to `/dev/null`, never to a file. A line
+  continuation inside a mark (`<\` then a line break then `(`) is read as
+  bash reads it and refused.
+- **No axis sentence for steps that pick an environment.** When the axis
+  whose values select a job's steps is also what the job's `runs-on`, its
+  `container`, a step's `shell` or a setup action's `with:` is taken from,
+  each run of the job takes one of those steps, so the sentence "in CI every
+  value runs, so this job's test run is all of its steps together" is not
+  said, and the steps are listed with their guards.
+- **One job stays within the bounds.** A job keeps the values of at most 4
+  axes, those of its recorded steps, and the compact copy keeps only those
+  of the steps it shows. Past 8,000 bytes with one job left, that job keeps
+  4 values per axis, then one step, then one command, with every total kept;
+  a compact copy handed back is bounded again. The test entry says why an
+  axis's values were not read only for the steps it shows.
+- **The directory a command runs in is never a placeholder or a guess.** A
+  `cd` to a `${{ }}` expression is shown as written; a `cd` inside a subshell
+  `( )` ends with it; after `cd -`, `pushd` or `popd` a command runs "in a
+  directory SAG did not follow" until a `cd` to an absolute path; a relative
+  `cd` is appended to a `working-directory` that holds an expression.
+- **The analyze line's counts come before the job it names.** The commands
+  or steps that could not be read, the workflows that could not be read and
+  the calls not followed are said before the matrix-axis job, so the brief's
+  300-character cap never removes them.
+
 ### The CI's test commands as facts, after review (2026-11-20)
 
 - **A workflow that runs no build is no longer "could not be read".** A

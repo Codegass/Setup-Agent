@@ -16,22 +16,28 @@ What it records, per GitHub Actions workflow file:
   with the directory each runs in when the file says (the step's
   ``working-directory``, else the job's or the workflow's
   ``defaults.run.working-directory``, then any ``cd`` before it in the same
-  script); the step's own ``if:`` as written (capped); its
+  script, a ``cd`` inside a subshell ending with it; after ``cd -``,
+  ``pushd`` or ``popd`` it is "a directory SAG did not follow" until a ``cd``
+  to an absolute path); the step's own ``if:`` as written (capped); its
   ``continue-on-error``; its ``shell`` when that is not a POSIX shell (the
   step's, the defaults', or PowerShell on a runner named literally as a
   Windows one): its text is then not read as a POSIX script, so a word in it
   is never taken for a command SAG does not resolve. When the step's ``if:``
   or the job's names a matrix axis, the axis; the job holds each such axis's
   values once (the list, plus ``include``, minus ``exclude``), or why they
-  could not be read. A step
+  could not be read, for the axes of its recorded steps (at most 4, and how
+  many there are). A step
   whose command carries an option that switches the tests off is listed too,
   as written, when its job runs a tested build: a project's POM can read such
   an option its own way, so whether its tests run is not decided here.
 - ``axis_selects_steps`` on a job only when every listed step of it is guarded
   by one equality between the same axis of the job's literal matrix and a
-  literal, and the steps compare at least two of that axis's values: then in
-  CI every value runs, and the job's test run is all of those steps together.
-  Any other guard is listed as written, and nothing more is said.
+  literal, and the steps compare at least two of that axis's values, and the
+  job's environment (its ``runs-on``, its ``container``, a step's ``shell``, a
+  setup action's ``with:``) is not taken from that axis: then in CI every
+  value runs, and the job's test run is all of those steps together. Steps
+  picked by the axis the environment comes from are each run's variant for
+  its environment, so nothing more is said of them, as of any other guard.
 - one of three states: ``recorded`` (commands recorded), ``none_found`` (read,
   and no tested-build command in it), ``unreadable`` (not parsed, too large,
   not a workflow, past a work bound, or only parts SAG does not resolve, such
@@ -102,6 +108,7 @@ MAX_JOBS_PER_WORKFLOW = 40
 MAX_STEPS_PER_JOB = 12
 MAX_COMMANDS_PER_STEP = 6
 MAX_AXIS_VALUES = 16
+MAX_AXES_PER_JOB = 4
 MAX_NOTES_PER_WORKFLOW = 8
 # How much work the reader does at most, as the JDK reader bounds its own.
 MAX_JOBS_READ = 500
@@ -283,13 +290,14 @@ _SUBSTITUTION_WORD = "$(SAG_COMMAND_SUBSTITUTION)"
 _HEREDOC_RE = re.compile(r"""(['"]?)([^\s'"<>;&|()]+)\1""")
 
 
-def _pieces(script: str) -> List[Tuple[str, str, bool]]:
+def _pieces(script: str) -> List[Tuple[str, str, bool, int]]:
     """Each shell command of a script: (its text as written, its text with each
-    command substitution as one word, whether its quoting is left open).
+    command substitution as one word, whether its quoting is left open, how
+    many subshells `( )` it runs in).
 
     Split at `;`, `&&`, `||`, `|`, `&` and line ends outside quotes and outside
     command substitutions; a comment is dropped; the body of a here-document is
-    not a command.
+    not a command; the parentheses of a subshell are not part of a command.
     """
     text = re.sub(r"\\\r?\n", " ", script)
     expressions: List[str] = []
@@ -305,13 +313,14 @@ def _pieces(script: str) -> List[Tuple[str, str, bool]]:
             f"{_HIDDEN}(\\d+){_HIDDEN}", lambda found: expressions[int(found.group(1))], piece
         )
 
-    pieces: List[Tuple[str, str, bool]] = []
+    pieces: List[Tuple[str, str, bool, int]] = []
     written: List[str] = []
     flat: List[str] = []
     quote: Optional[str] = None
     depth = 0
     backtick = False
     heredocs: List[str] = []
+    subshells = [0]
 
     def emit(chars: str) -> None:
         written.append(chars)
@@ -321,7 +330,7 @@ def _pieces(script: str) -> List[Tuple[str, str, bool]]:
     def close(open_quote: bool = False) -> None:
         piece = "".join(written)
         if piece.strip():
-            pieces.append((shown(piece), shown("".join(flat)), open_quote))
+            pieces.append((shown(piece), shown("".join(flat)), open_quote, subshells[0]))
         written.clear()
         flat.clear()
 
@@ -379,6 +388,15 @@ def _pieces(script: str) -> List[Tuple[str, str, bool]]:
             written.append("$(")
             depth = 1
             index += 2
+            continue
+        if char == "(" and not "".join(written).strip():
+            subshells[0] += 1  # A subshell opens where a command starts.
+            index += 1
+            continue
+        if char == ")" and subshells[0] > 0:
+            close()
+            subshells[0] -= 1
+            index += 1
             continue
         if char == "#" and (not written or written[-1][-1:].isspace()):
             end = masked.find("\n", index)
@@ -457,15 +475,51 @@ def _command_is_expression(words: Sequence[str]) -> bool:
     return index < len(words) and words[index].startswith(_EXPRESSION_WORD)
 
 
+# A directory change SAG does not follow (`cd -`, `pushd`, `popd`, a `cd` it
+# cannot read), and what a command after it is said to run in.
+_UNFOLLOWED_CHANGE = "\x00"
+UNFOLLOWED_DIRECTORY = "a directory SAG did not follow"
+
+
+def _cd_target(flat: str, words: Sequence[str], index: int) -> str:
+    """Where one `cd` goes, as written (a `${{ }}` expression as in the file)."""
+    position = index + 1
+    while position < len(words) and words[position] in ("-P", "-L", "-e", "-@", "--"):
+        position += 1
+    if position >= len(words):
+        return "~"
+    target = words[position]
+    if target == "-":
+        return _UNFOLLOWED_CHANGE
+    if _EXPRESSION_WORD not in target:
+        return target
+    # Put back the expressions the words stand for, in order.
+    found = [match.group(0) for match in _ACTIONS_EXPRESSION_RE.finditer(flat)]
+    before = sum(word.count(_EXPRESSION_WORD) for word in words[:position])
+    needed = target.count(_EXPRESSION_WORD)
+    if before + needed > len(found):
+        return _UNFOLLOWED_CHANGE
+    pieces = target.split(_EXPRESSION_WORD)
+    shown = pieces[0]
+    for offset, rest in enumerate(pieces[1:]):
+        shown += found[before + offset] + rest
+    return shown
+
+
 def _read_script(script: str, env: Mapping[Any, Any]) -> Dict[str, Any]:
     """What one script holds: whether it runs a tested build, its build
     commands (text, cut, reaches the tests, the `cd` words before it) and its
-    commands that are expressions."""
+    commands that are expressions. A `cd` inside a subshell ends with it."""
     tested = False
     commands: List[Dict[str, Any]] = []
     expressions: List[str] = []
     changes: List[str] = []
-    for written, flat, open_quote in _pieces(script):
+    outer: List[List[str]] = []
+    for written, flat, open_quote, subshells in _pieces(script):
+        while len(outer) < subshells:
+            outer.append(list(changes))
+        while len(outer) > subshells:
+            changes = outer.pop()
         words = _piece_words(flat)
         if not words:
             continue
@@ -474,7 +528,10 @@ def _read_script(script: str, env: Mapping[Any, Any]) -> Dict[str, Any]:
             continue
         index, _assignments = _command_start(words)
         if index < len(words) and words[index] == "cd":
-            changes.append(words[index + 1] if index + 1 < len(words) else "~")
+            changes.append(_cd_target(flat, words, index))
+            continue
+        if index < len(words) and words[index] in ("pushd", "popd"):
+            changes.append(_UNFOLLOWED_CHANGE)
             continue
         build = _segment_build(words)
         if build is None:
@@ -499,11 +556,22 @@ def _read_script(script: str, env: Mapping[Any, Any]) -> Dict[str, Any]:
 
 
 def _directory(base: Optional[str], changes: Sequence[str]) -> Optional[str]:
-    """Where a command runs: the step's directory, then each `cd` before it."""
+    """Where a command runs: the step's directory, then each `cd` before it.
+
+    A change SAG does not follow makes it "a directory SAG did not follow"
+    until a `cd` to an absolute path; a base holding an expression or a
+    variable is kept as written, and a relative `cd` is appended to it.
+    """
     where = base
     for change in changes:
-        if where is None or change.startswith(("/", "~", "$")) or "$" in where:
+        if change == _UNFOLLOWED_CHANGE:
+            where = UNFOLLOWED_DIRECTORY
+        elif where is None or change.startswith(("/", "~", "$")):
             where = change
+        elif where == UNFOLLOWED_DIRECTORY:
+            continue
+        elif "$" in where:
+            where = posixpath.join(where, change)
         else:
             where = posixpath.normpath(posixpath.join(where, change))
     if where in (None, "", "."):
@@ -732,7 +800,18 @@ def _read_job(
     equalities: List[Optional[Tuple[str, str]]] = []
     axes_named: List[str] = []
     remote: List[str] = []
+    # What the job's environment is taken from: its runner, its container, a
+    # step's shell, a setup action's inputs.
+    environment: List[Any] = [
+        job.get("runs-on"),
+        job.get("container"),
+        job_run.get("shell"),
+        workflow_run.get("shell"),
+    ]
     for step, step_env, guard in _expanded_steps(raw_steps, actions, job_id, notes, remote):
+        environment.append(step.get("shell"))
+        if step.get("uses") is not None:
+            environment.append(step.get("with"))
         if not reader.spend_step():
             raise _Bound(
                 f"the work bound of {MAX_STEP_EVALUATIONS} steps for all CI files was reached; "
@@ -759,11 +838,11 @@ def _read_job(
             continue
         steps_total += 1
         equalities.append(_axis_equality(guard))
+        if len(steps) >= MAX_STEPS_PER_JOB:
+            continue
         axes = _MATRIX_AXIS_RE.findall(" ".join(str(text) for text in (guard, job_guard) if text))
         if axes and axes[0] not in axes_named:
             axes_named.append(axes[0])
-        if len(steps) >= MAX_STEPS_PER_JOB:
-            continue
         base = (
             _text_setting(step.get("working-directory"))
             or _text_setting(job_run.get("working-directory"))
@@ -805,7 +884,9 @@ def _read_job(
     if continues:
         job_record["continue_on_error"] = continues
     axes_record: Dict[str, Dict[str, Any]] = {}
-    for axis in axes_named:
+    if len(axes_named) > MAX_AXES_PER_JOB:
+        job_record["axes_total"] = len(axes_named)
+    for axis in axes_named[:MAX_AXES_PER_JOB]:
         values, why, total = _axis_values(matrix, axis)
         if values is None:
             axes_record[axis] = {"unread": why}
@@ -818,9 +899,22 @@ def _read_job(
     if axes_record:
         job_record["axes"] = axes_record
     selecting = _selecting_axis(equalities, matrix)
+    if selecting and selecting in _environment_axes(environment):
+        # The steps are the job's variants for each environment it runs in:
+        # each run of the job takes one of them, so nothing more is said.
+        selecting = None
     if selecting:
         job_record["axis_selects_steps"] = selecting
     return job_record
+
+
+def _environment_axes(settings: Sequence[Any]) -> set:
+    """The matrix axes any of these settings is taken from."""
+    try:
+        text = json.dumps(settings, default=str)
+    except (TypeError, ValueError):  # pragma: no cover - YAML gives plain data
+        text = str(settings)
+    return set(_MATRIX_AXIS_RE.findall(text))
 
 
 def _selecting_axis(equalities: Sequence[Optional[Tuple[str, str]]], matrix: Any) -> Optional[str]:
@@ -1012,10 +1106,19 @@ def _compact_job(entry: Mapping[str, Any], job: Mapping[str, Any]) -> Dict[str, 
         "triggers": list(entry.get("triggers") or ()),
         **{
             key: job[key]
-            for key in ("job", "if", "continue_on_error", "axes", "axis_selects_steps")
+            for key in ("job", "if", "continue_on_error", "axis_selects_steps")
             if key in job
         },
     }
+    # Only the axes the kept steps name (and the one that selects the steps).
+    named = {step.get("axis") for step in steps[:COMPACT_STEPS]} | {job.get("axis_selects_steps")}
+    axes = {
+        axis: dict(facts)
+        for axis, facts in (job.get("axes") or {}).items()
+        if axis in named and isinstance(facts, Mapping)
+    }
+    if axes:
+        copy["axes"] = axes
     kept: List[Dict[str, Any]] = []
     for step in steps[:COMPACT_STEPS]:
         small = {
@@ -1045,7 +1148,11 @@ def compact_ci_test_commands(record: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(record, Mapping):
         return None
     if "workflow_states" in record and "jobs" in record:
-        return dict(record)  # Already the compact copy.
+        # Already the compact copy: bounded again, as it may come from elsewhere.
+        try:
+            return _bounded(json.loads(json.dumps(record, ensure_ascii=False, default=str)))
+        except (TypeError, ValueError):
+            return None
     workflows = [entry for entry in record.get("workflows") or () if isinstance(entry, Mapping)]
     if not workflows:
         return None
@@ -1113,11 +1220,59 @@ def compact_ci_test_commands(record: Any) -> Optional[Dict[str, Any]]:
         if items:
             compact[key] = _notes(items)
             compact[f"{key}_total"] = max(count, len(items))
-    while (
-        len(compact["jobs"]) > 1
-        and len(json.dumps(compact, ensure_ascii=False)) > COMPACT_MAX_BYTES
-    ):
-        compact["jobs"].pop()
+    return _bounded(compact)
+
+
+def _size(compact: Mapping[str, Any]) -> int:
+    return len(json.dumps(compact, ensure_ascii=False).encode("utf-8"))
+
+
+def _fewer_values(job: Dict[str, Any]) -> None:
+    for facts in (job.get("axes") or {}).values():
+        values = facts.get("values") if isinstance(facts, dict) else None
+        if isinstance(values, list) and len(values) > 4:
+            facts.setdefault("values_total", len(values))
+            facts["values"] = values[:4]
+
+
+def _one_step(job: Dict[str, Any]) -> None:
+    job["steps"] = list(job.get("steps") or ())[:1]
+    named = {step.get("axis") for step in job["steps"] if isinstance(step, Mapping)}
+    named.add(job.get("axis_selects_steps"))
+    axes = {axis: facts for axis, facts in (job.get("axes") or {}).items() if axis in named}
+    if axes:
+        job["axes"] = axes
+    else:
+        job.pop("axes", None)
+
+
+def _one_command(job: Dict[str, Any]) -> None:
+    for step in job.get("steps") or ():
+        if isinstance(step, dict):
+            commands = list(step.get("commands") or ())
+            step.setdefault("commands_total", len(commands))
+            step["commands"] = commands[:1]
+
+
+def _bounded(compact: Dict[str, Any]) -> Dict[str, Any]:
+    """The compact copy within ``COMPACT_MAX_BYTES``: the last jobs are dropped
+    first; then the one job left keeps fewer axis values, one step and one
+    command; then the notes keep one each. Every total is kept, so what is
+    left out is still counted. A job, a step and a command are each capped, so
+    the last stage always fits."""
+    jobs = compact.get("jobs")
+    if not isinstance(jobs, list):
+        compact["jobs"] = jobs = []
+    while len(jobs) > 1 and _size(compact) > COMPACT_MAX_BYTES:
+        jobs.pop()
+    for shrink in (_fewer_values, _one_step, _one_command):
+        if _size(compact) <= COMPACT_MAX_BYTES or not jobs or not isinstance(jobs[0], dict):
+            break
+        shrink(jobs[0])
+    if _size(compact) > COMPACT_MAX_BYTES:
+        for key in ("unreadable", "not_followed", "unresolved"):
+            if isinstance(compact.get(key), list):
+                compact[key] = compact[key][:1]
     return compact
 
 
@@ -1186,11 +1341,13 @@ def _step_text(step: Mapping[str, Any]) -> str:
     return body
 
 
-def _unread_axes(job: Mapping[str, Any]) -> List[str]:
+def _unread_axes(job: Mapping[str, Any], steps: Sequence[Mapping[str, Any]]) -> List[str]:
+    """Why the values of an axis were not read, for the axes the shown steps name."""
+    named = {step.get("axis") for step in steps}
     return [
-        f"the values of matrix.{axis} were not read: {facts['unread']}"
+        f"the values of matrix.{axis} were not read: {_cut(facts['unread'], ENTRY_NOTE_CHARS)[0]}"
         for axis, facts in (job.get("axes") or {}).items()
-        if isinstance(facts, Mapping) and facts.get("unread")
+        if axis in named and isinstance(facts, Mapping) and facts.get("unread")
     ]
 
 
@@ -1218,7 +1375,7 @@ def render_ci_test_commands_entry(compact: Any) -> List[str]:
         hidden = int(job.get("steps_total") or len(steps)) - len(taken)
         if hidden > 0:
             lines.append(f"{PREFIX}  and {_plural(hidden, 'more step', 'more steps')} in this job")
-        for text in _unread_axes(job):
+        for text in _unread_axes(job, taken):
             lines.append(f"{PREFIX}  ({text})")
         sentence = axis_sentence(job)
         if sentence:
@@ -1295,19 +1452,6 @@ def render_ci_test_commands_survey_line(compact: Any) -> str:
             f"in {_plural(jobs_total, 'job', 'jobs')} of "
             f"{_plural(with_jobs, 'workflow', 'workflows')}"
         )
-        jobs = [job for job in compact.get("jobs") or () if isinstance(job, Mapping)]
-        top = jobs[0] if jobs else {}
-        axis = top.get("axis_selects_steps")
-        if axis:
-            # Only the most relevant job is named, with its trigger.
-            count = sum(1 for step in top.get("steps") or () if step.get("axis") == axis)
-            count = max(count, 2)
-            triggers = ", ".join(top.get("triggers") or ()) or "no trigger read"
-            parts.append(
-                f"job {_job_name(top.get('job'))} in {_one_line(top.get('file'))} (on {triggers}) "
-                f"runs {count} steps selected by matrix.{axis}, and in CI every value runs, so "
-                "its test run is all of them together"
-            )
     elif none_found and not unreadable and not not_followed:
         parts.append(
             f"CI test commands: none found in {_plural(none_found, 'workflow', 'workflows')}"
@@ -1329,6 +1473,20 @@ def render_ci_test_commands_survey_line(compact: Any) -> str:
         parts.append(
             f"{_plural(not_followed, 'call', 'calls')} to reusable workflows or actions not "
             "followed, so commands there are not on record"
+        )
+    jobs = [job for job in compact.get("jobs") or () if isinstance(job, Mapping)]
+    top = jobs[0] if jobs_total and jobs else {}
+    axis = top.get("axis_selects_steps")
+    if axis:
+        # Only the most relevant job is named, with its trigger; it comes after
+        # the counts, so the brief's length cap never takes those away.
+        count = sum(1 for step in top.get("steps") or () if step.get("axis") == axis)
+        count = max(count, 2)
+        triggers = ", ".join(top.get("triggers") or ()) or "no trigger read"
+        parts.append(
+            f"job {_job_name(top.get('job'))} in {_one_line(top.get('file'))} (on {triggers}) "
+            f"runs {count} steps selected by matrix.{axis}, and in CI every value runs, so "
+            "its test run is all of them together"
         )
     return _one_line(PREFIX + "; ".join(parts)) if parts else ""
 

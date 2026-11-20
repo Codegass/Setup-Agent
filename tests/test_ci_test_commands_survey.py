@@ -94,10 +94,10 @@ def test_the_analyze_brief_has_one_line_about_them(tmp_path):
     lines = render_survey_brief(summary)
     (line,) = [line for line in lines if "CI test commands" in line]
     assert line == (
-        "Survey: CI test commands on record: 2 commands in 1 job of 1 workflow; job tests in "
-        ".github/workflows/tests.yml (on push, pull_request) runs 2 steps selected by "
-        "matrix.part, and in CI every value runs, so its test run is all of them together; 1 "
-        "workflow could not be read"
+        "Survey: CI test commands on record: 2 commands in 1 job of 1 workflow; 1 workflow "
+        "could not be read; job tests in .github/workflows/tests.yml (on push, pull_request) "
+        "runs 2 steps selected by matrix.part, and in CI every value runs, so its test run is "
+        "all of them together"
     )
     # Its own 300 characters beside the 900 of the other lines.
     others = [item for item in lines if item != line]
