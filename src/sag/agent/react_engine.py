@@ -470,6 +470,13 @@ def phase_objective(phase: str, build_system: Optional[str] = None) -> str:
     return PHASE_OBJECTIVES.get(phase, "")
 
 
+def _utc_text(timestamp: float) -> str:
+    """A run-clock time as UTC ISO text, to the second."""
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(float(timestamp), tz=timezone.utc).isoformat(timespec="seconds")
+
+
 def wall_clock_exceeded(
     start_time: float, cap_seconds: Optional[float], now: Optional[float] = None
 ) -> bool:
@@ -3703,7 +3710,12 @@ class ReActEngine:
             trunk = self.context_manager.load_trunk_context()
             summary = getattr(trunk, "environment_summary", None) or {}
             released, task_major = self._java_hold_view(summary.get("survey_facts") or {})
-            return render_survey_brief(summary, released=released, task_major=task_major)
+            return render_survey_brief(
+                summary,
+                released=released,
+                task_major=task_major,
+                ci_commands=self._ci_commands_shown(),
+            )
         except Exception as exc:
             logger.debug(f"survey brief unavailable: {exc}")
             return []
@@ -5032,12 +5044,14 @@ class ReActEngine:
         # no start (or one in the future) counts from here.
         run_started_at = time.time()
         command_started_at = getattr(self, "_command_started_at", None)
+        clock_source = "the engine's own clock (no run start was handed over)"
         if (
             isinstance(command_started_at, (int, float))
             and not isinstance(command_started_at, bool)
             and command_started_at <= run_started_at
         ):
             run_started_at = float(command_started_at)
+            clock_source = "the run command's start"
         self._logical_tool_calls = 0
         wall_clock_cap = getattr(self.config, "max_wall_clock_seconds", 7200)
         # The evidence-close wait (§3.2, _await_open_obligations) needs the
@@ -5045,6 +5059,12 @@ class ReActEngine:
         # could overrun the cap the loop is about to apply.
         self._run_started_at = run_started_at
         self._wall_clock_cap = wall_clock_cap
+        hold_deadline = self._hold_deadline()
+        logger.info(
+            f"Run clock: the run started at {_utc_text(run_started_at)}, from {clock_source}; "
+            f"the wall-clock cap is {wall_clock_cap}s, so the hold deadline is "
+            f"{_utc_text(hold_deadline) if hold_deadline is not None else 'not known'}"
+        )
         # The dispatch hold (stall window) must stop at the same line the
         # evidence-close wait stops at; both consume _hold_deadline (P3).
         self._install_hold_deadline_provider()
@@ -9867,6 +9887,14 @@ class ReActEngine:
         "project": "a refreshed survey of where the tests run",
     }
 
+    def _ci_commands_shown(self) -> bool:
+        """Whether the survey's CI test commands are shown: not with a pinned task,
+        which stays the only authority on the command."""
+        try:
+            return self._bound_acceptance_task() is None
+        except Exception:
+            return False
+
     def _advisor_test_entry_sections(self) -> list:
         """At the test phase's entry consult only: what the run has established
         about the test command, and whether the harness still forces a test
@@ -9885,7 +9913,10 @@ class ReActEngine:
         if phase != "test" or trigger.get("reason") != "phase_entry":
             return []
         from .advisor_context import AdvisorSection
-        from .survey_brief import render_test_command_survey_line
+        from .survey_brief import (
+            render_ci_test_command_entry_lines,
+            render_test_command_survey_line,
+        )
 
         facts: Dict[str, Any] = {}
         catalog = None
@@ -9895,6 +9926,13 @@ class ReActEngine:
             line = render_test_command_survey_line(summary.get("survey_facts"))
             if line:
                 facts["survey_test_command"] = line
+            ci_lines = (
+                render_ci_test_command_entry_lines(summary.get("survey_facts"))
+                if self._ci_commands_shown()
+                else []
+            )
+            if ci_lines:
+                facts["survey_ci_test_commands"] = ci_lines
             catalog = self._catalog_totals(summary.get("test_catalog_summary"))
         except Exception as exc:
             logger.debug(f"test-entry survey facts unavailable: {exc}")
@@ -9960,7 +9998,8 @@ class ReActEngine:
     def _test_entry_worker_lines(self) -> List[str]:
         """What the worker reads at test entry: the facts the advisor is given.
 
-        The survey's documented test command, when there is one; and, while the
+        The survey's documented test command, when there is one; the CI's
+        tested-build commands on record, unless a pinned task is bound; and, while the
         harness still requires a test attempt in this phase, that it does, the
         action it will run, and that the worker may issue that action itself.
         Computed once per test-phase attempt, so the entry message stays what
@@ -9974,7 +10013,10 @@ class ReActEngine:
         cached = getattr(self, "_test_entry_worker_cache", None)
         if cached is not None and cached[0] == attempt:
             return list(cached[1])
-        from .survey_brief import render_test_command_survey_line
+        from .survey_brief import (
+            render_ci_test_command_entry_lines,
+            render_test_command_survey_line,
+        )
 
         lines: List[str] = []
         try:
@@ -9983,6 +10025,10 @@ class ReActEngine:
             line = render_test_command_survey_line(summary.get("survey_facts"))
             if line:
                 lines.append(line)
+            if self._ci_commands_shown():
+                # The CI's commands with their job and guard, as the survey read
+                # them: facts, never a pinned task.
+                lines.extend(render_ci_test_command_entry_lines(summary.get("survey_facts")))
         except Exception as exc:
             logger.debug(f"test-entry survey facts unavailable for the worker: {exc}")
         try:

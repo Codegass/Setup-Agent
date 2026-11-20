@@ -1059,20 +1059,29 @@ def resolve_maven_java_requirements(
     also when the reading stops before evaluating any.
     """
     import posixpath
-    from sag.agent.physical_survey import config_fingerprint
+    from sag.agent import physical_survey
     from sag.runtime.container_io import read_container_text
 
     requirements = manifest.get("java_requirements")
     if not isinstance(requirements, dict) or not requirements.get("unresolved"):
         return requirements
     survey = manifest.get("survey") or {}
-    root, fingerprint = survey.get("project_path"), survey.get("config_fingerprint")
+    root = survey.get("project_path")
+    # "Unchanged since the survey" for what this reading depends on: the POMs
+    # and the `.mvn/` files (survey v19). A record without that digest is
+    # compared on the whole-project fingerprint, as before.
+    if survey.get("maven_inputs_fingerprint"):
+        fingerprint = survey.get("maven_inputs_fingerprint")
+        probe = physical_survey.maven_inputs_fingerprint
+    else:
+        fingerprint = survey.get("config_fingerprint")
+        probe = physical_survey.config_fingerprint
     if not root or not fingerprint or not survey.get("target_sha"):
         return requirements_kept_open(
             requirements, "the survey recorded no configuration fingerprint or pinned commit"
         )
     changed = "the project's build configuration has changed since the survey"
-    if config_fingerprint(orchestrator, root) != fingerprint:
+    if probe(orchestrator, root) != fingerprint:
         return requirements_kept_open(requirements, changed)
     path = posixpath.join(root, "pom.xml")
     try:
@@ -1089,7 +1098,7 @@ def resolve_maven_java_requirements(
         return requirements_kept_open(
             requirements, "the root pom.xml no longer gives the survey's reading"
         )
-    if config_fingerprint(orchestrator, root) != fingerprint:
+    if probe(orchestrator, root) != fingerprint:
         return requirements_kept_open(requirements, changed)
     from .maven_profile_activation import MavenActivationFacts
 

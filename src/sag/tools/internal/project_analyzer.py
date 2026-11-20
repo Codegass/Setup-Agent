@@ -122,7 +122,11 @@ def _vouch_for_survey_answer(orchestrator: Any, digest: Optional[str]) -> None:
 # v18: a documented `Java 1.N` is recorded as Java N (logging-flume's README
 # "Java 1.8" was recorded as "1"). A v17 trunk may carry the wrong major, so
 # it is re-surveyed once.
-SURVEY_FACTS_VERSION = 18
+# v19: the survey records the CI's tested-build commands (ci_test_commands)
+# and, in the manifest stamp, a digest of the POMs and `.mvn/` files alone
+# (maven_inputs_fingerprint). A v18 record has neither, so the test entry
+# would list no CI command: it is re-surveyed once.
+SURVEY_FACTS_VERSION = 19
 
 
 def _project_recommendation_coordinates(rec):
@@ -227,6 +231,11 @@ def compact_survey_facts(analysis: Dict[str, Any]) -> Dict[str, Any]:
         values = _survey_fact_list(analysis.get(key), first=8, limit=160)
         if values:
             facts[key] = values
+    from .ci_test_commands import compact_ci_test_commands
+
+    ci_commands = compact_ci_test_commands(analysis.get("ci_test_commands"))
+    if ci_commands is not None:
+        facts["ci_test_commands"] = ci_commands
     if _survey_fact_value(analysis.get("java_version_basis")) and isinstance(
         analysis.get("java_requirements"), Mapping
     ):
@@ -1554,6 +1563,14 @@ class ProjectAnalyzerTool(BaseTool):
         # requires agreement — a manifest-only fingerprint let a stale trunk
         # pass on version+path alone).
         analysis["config_fingerprint"] = config_fingerprint(self.docker_orchestrator, project_path)
+        if "java_requirements" in analysis:
+            # What the Maven Java-requirement reading compares before it reads
+            # the last build: the POMs and `.mvn/` files only.
+            from sag.agent.physical_survey import maven_inputs_fingerprint
+
+            analysis["maven_inputs_fingerprint"] = maven_inputs_fingerprint(
+                self.docker_orchestrator, project_path
+            )
         analysis["target_sha"] = target_sha(
             self.docker_orchestrator.execute_command,
             project_path,
@@ -1568,6 +1585,11 @@ class ProjectAnalyzerTool(BaseTool):
                 # derived from. None when the probe is unavailable — the fast
                 # path then skips the comparison rather than thrash.
                 "config_fingerprint": analysis["config_fingerprint"],
+                **(
+                    {"maven_inputs_fingerprint": analysis["maven_inputs_fingerprint"]}
+                    if analysis.get("maven_inputs_fingerprint")
+                    else {}
+                ),
                 "target_sha": analysis["target_sha"],
                 # The map is a peer publication and may be unavailable.  The
                 # nullable field remains present so absence is typed rather

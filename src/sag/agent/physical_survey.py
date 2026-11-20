@@ -18,6 +18,7 @@ recommendations) stays at the tool layer until Category 3's A/B gate.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import posixpath
@@ -976,7 +977,11 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
                 version_file_major=result.version_file_major,
                 version_file=result.version_file,
             )
-        return result
+        # The same texts give the CI's tested-build commands; a file past a
+        # bound is recorded as one that could not be read.
+        from sag.tools.internal.ci_test_commands import read_ci_test_commands
+
+        return dataclasses.replace(result, test_commands=read_ci_test_commands(files, skipped))
     except Exception as exc:  # the survey never fails on the CI read
         logger.warning(f"CI configuration could not be read for the JDK facts: {exc}")
         return CiJavaVersions(
@@ -987,6 +992,9 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
 def _record_ci_java_facts(config: Dict[str, Any], ci) -> None:
     config["ci_java_versions"] = [str(major) for major in ci.majors]
     config["ci_java_version_files"] = list(ci.files)
+    test_commands = getattr(ci, "test_commands", None)
+    if test_commands is not None:
+        config["ci_test_commands"] = test_commands
 
 
 def analyze_maven_configuration(orch, project_path: str, config: Dict[str, Any]) -> None:
@@ -2684,6 +2692,41 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
         return f"{container} L{layout_digest}"
     except Exception as exc:
         logger.debug(f"config fingerprint unavailable: {exc}")
+        return None
+
+
+def maven_inputs_fingerprint(orch, project_path: str) -> Optional[str]:
+    """Digest of what the Maven Java-requirement reading reads, or None.
+
+    The ``pom.xml`` files ``config_fingerprint`` covers (at any depth, pruning
+    build output, and one level outside the root) and the configuration files
+    directly in a ``.mvn/`` directory (``maven.config``, ``jvm.config``,
+    ``extensions.xml`` and the like). Not its subdirectories: a wrapper
+    downloads its jar into ``.mvn/wrapper/`` on its first run, and a build
+    extension can keep its own state in a directory there. A build's own
+    output elsewhere (a generated ``pyproject.toml``) changes
+    ``config_fingerprint`` and leaves this equal.
+    None when the probe is unavailable: callers treat it as CANNOT COMPARE.
+    """
+    if not orch:
+        return None
+    prunes = " -o ".join(f"-name {d}" for d in FINGERPRINT_PRUNE_DIRS)
+    command = (
+        f"cd {project_path} && {{ "
+        f"{{ find . \\( {prunes} \\) -prune -o -type f -name pom.xml -print ; "
+        f"find .. -maxdepth 2 -type f -name pom.xml -print ; "
+        f"find . \\( {prunes} \\) -prune -o -type f -path '*/.mvn/*' "
+        f"! -path '*/.mvn/*/*' -print ; }} "
+        f"| sort -u | xargs -r cksum ; }} 2>/dev/null | cksum"
+    )
+    try:
+        result = orch.execute_command(command)
+        if not result.get("success"):
+            return None
+        digest = (result.get("output") or "").strip()
+        return digest or None
+    except Exception as exc:
+        logger.debug(f"Maven inputs fingerprint unavailable: {exc}")
         return None
 
 

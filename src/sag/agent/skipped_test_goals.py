@@ -1236,9 +1236,9 @@ def gate_reason_clause(decision: Optional[Mapping[str, Any]]) -> str:
         + _total(decision, "by_pinned_task")
     )
     if count:
-        verb = "was" if count == 1 else "were"
+        # The subject is "the tests", plural whatever the module count.
         noun = "module that declares" if count == 1 else "modules that declare"
-        return f"the tests of {count:,} {noun} tests {verb} switched off"
+        return f"the tests of {count:,} {noun} tests were switched off"
     if decision.get("state") == "unknown":
         return "whether the command switched off any module's tests is not known"
     return ""

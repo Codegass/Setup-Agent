@@ -28,7 +28,8 @@ The rules it follows, all Maven's own:
 What SAG does not hold stays not known: the JDK when no build named it, a
 property no source SAG reads sets or could set, the operating system, a file
 whose existence SAG cannot read, a ``<file>`` condition of a POM whose build
-has modules (Maven tests it in each module's own directory), a path written
+has modules (Maven tests a relative path in each module's own directory, and
+whether a path outside it existed for the build's user is not read), a path written
 with ``${project.basedir}`` (Maven lines before 3.9 do not replace it), and a
 build whose command SAG cannot read in full. The caller says when the command
 is not known in full, and why (``MavenActivationFacts.command_gap``): a
@@ -304,6 +305,14 @@ def os_activation_matches(
 # --- file ----------------------------------------------------------------------
 
 
+def _under_module_directory(raw: str) -> bool:
+    """Whether a `<file>` path is read from the module's directory: relative,
+    or starting with `${basedir}` / `${project.basedir}`."""
+    if raw.startswith(("${basedir}", "${project.basedir}")):
+        return True
+    return not raw.startswith("/") and "${" not in raw
+
+
 def file_activation_matches(
     element: ET.Element,
     facts: MavenActivationFacts,
@@ -317,6 +326,13 @@ def file_activation_matches(
     raw, wants_existence = (exists, True) if exists else (missing, False)
     if not raw:
         return None, "its file condition names no file"
+    if has_modules and not _under_module_directory(raw):
+        # An absolute path or one under `${user.home}` names one file for
+        # every module: whether it existed for the user the build ran as,
+        # when it started, is what decides, and SAG does not read that.
+        return None, (
+            f"whether '{raw}' existed for the build's user when the build started is not known"
+        )
     if has_modules:
         # The modules inherit the profile, and Maven tests the condition in
         # each module's own directory, not only in this POM's.

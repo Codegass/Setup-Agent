@@ -811,7 +811,7 @@ def test_the_pinned_tasks_own_modules_count_in_the_gates_reason_and_are_never_re
     gate = _gate(PINNED)
 
     assert gate.accepted
-    assert gate.reason.endswith("the tests of 1 module that declares tests was switched off")
+    assert gate.reason.endswith("the tests of 1 module that declares tests were switched off")
     assert _done(phase_tool(PINNED)).error_code is None
 
 

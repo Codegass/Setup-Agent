@@ -158,6 +158,9 @@ class CiJavaVersions:
     files_read: Tuple[str, ...] = ()
     version_file_major: Optional[int] = None
     version_file: Optional[str] = None
+    # The CI's tested-build commands (``ci_test_commands.read_ci_test_commands``),
+    # read from the same files by the survey; None when not read.
+    test_commands: Optional[Dict[str, Any]] = None
 
     @property
     def files(self) -> Tuple[str, ...]:

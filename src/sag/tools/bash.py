@@ -30,6 +30,49 @@ SUDO_HINT = (
 )
 
 
+# With any of these the command's quoting is not read here (code inside a
+# command substitution quotes again; a here-document or an ANSI-C string has
+# rules of its own): every `<(` or `>(` is then refused, as before.
+_UNREAD_QUOTING = ("$(", "`", "<<", "$'")
+
+
+def _has_process_substitution(command: str) -> bool:
+    """Whether the command may use process substitution: an unquoted `<(` or `>(`.
+
+    Process substitution exists only outside quotes, so a quoted pattern
+    (`grep -E '<(a|b)' pom.xml`) is not one. A mark after an escaped quote, or
+    between quoted parts, is unquoted and counts.
+    """
+    if "<(" not in command and ">(" not in command:
+        return False
+    if any(mark in command for mark in _UNREAD_QUOTING):
+        return True
+    quote = None
+    escaped = False
+    for index, char in enumerate(command):
+        if escaped:
+            escaped = False
+            continue
+        if quote == "'":
+            if char == "'":
+                quote = None
+            continue
+        if quote == '"':
+            if char == "\\":
+                escaped = True
+            elif char == '"':
+                quote = None
+            continue
+        if char == "\\":
+            escaped = True
+        elif char in "'\"":
+            quote = char
+        elif char in "<>" and command[index + 1 : index + 2] == "(":
+            return True
+    # Unbalanced quoting: what bash would do is not read here.
+    return quote is not None
+
+
 @dataclass
 class BashToolConfig:
     """Configuration for the BashTool."""
@@ -322,7 +365,7 @@ class BashTool(BaseTool):
                     return False, f"Command '{base_cmd}' is not in the allowlist"
 
         # Check for dangerous patterns (process substitution)
-        if "<(" in command or ">(" in command:
+        if _has_process_substitution(command):
             return False, "Process substitution is not allowed for security reasons"
 
         return True, ""

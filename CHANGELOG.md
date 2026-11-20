@@ -8,6 +8,61 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The CI's test commands as surveyed facts, and "unchanged since the survey" for Maven (2026-11-20)
+
+- **The survey records the commands the CI runs its tests with.** For every
+  GitHub Actions workflow it already reads for the CI's JDKs, the survey now
+  records how it is triggered and, for each job that runs a tested build, the
+  commands of each step that launches Maven or Gradle with a goal that
+  reaches the tests (as written, cut at 200 characters with a mark), the
+  step's own `if:`, and, when that `if:` or the job's names a matrix axis,
+  the axis and its values (the list, plus `include`, minus `exclude`, or why
+  they could not be read). A step whose command carries an option that
+  switches tests off is listed as written beside the others: a POM can read
+  such an option its own way. Each workflow is in one of three states —
+  commands recorded, read with none found, could not be read (not parsed,
+  too large, or a command that is a `${{ }}` expression) — and "could not be
+  read" never reads as "none". Reusable workflows and local actions SAG does
+  not follow are named. The record is the fact sheet's `ci_test_commands`
+  (survey facts version 19, so an older record is surveyed again). It makes
+  no claim about which command is "the" CI command.
+- **The test entry lists them.** The worker's test-entry message and the
+  advisor's "RECORDED FACTS AT TEST ENTRY" carry the same lines: the
+  commands on record with their job and guard, workflows run on a push or a
+  pull request first, at most two jobs and four steps, how many more there
+  are, and which workflows could not be read. When a job's steps are
+  selected by values of one matrix axis, one sentence says that in CI every
+  value of the axis runs, so that job's test run is all of those steps
+  together, not any one of them. In one attempt the worker had read such a
+  job, ran one of its two steps as "the" test command, and no longer had the
+  guards in view when it did. The analyze brief has one line about them,
+  with its own 300 characters beside the other survey lines. With a pinned
+  task none of these show the CI's commands: the task stays the only
+  authority.
+- **A build's own output no longer counts as a changed build configuration
+  for the Java requirement.** The reading of the Java requirement's open
+  Maven profiles from the last build compared the whole-project survey
+  fingerprint first, so a git-ignored `pyproject.toml` a build generated
+  kept the profiles open, and the outcome depended on whether a re-survey
+  happened to run before the last build. The survey now records a digest of
+  what that reading depends on — the POMs and the configuration files
+  directly in `.mvn/` (not `.mvn/wrapper/` or a build extension's state
+  there) — and the reading compares that. A changed POM or `.mvn/` file
+  still keeps the profiles open with the same reason; an older record
+  without the digest behaves as before.
+- **Four small repairs.** A `<file>` activation whose path is not under the
+  module's directory (an absolute path, `${user.home}/…`) in a build with
+  modules now says "whether '…' existed for the build's user when the build
+  started is not known" instead of naming each module's own directory. The
+  command check no longer refuses a quoted pattern that begins with `<(`
+  (`grep -n -E '<(a|b)' pom.xml`); an unquoted `<(` or `>(`, one after an
+  escaped quote or between quoted parts, and any with a command
+  substitution, a here-document or an ANSI-C string in the command are
+  refused as before. The engine logs one INFO line with the run start it
+  uses, where it came from, the wall-clock cap and the hold deadline. The
+  test gate's clause reads "the tests of 1 module that declares tests were
+  switched off".
+
 ### A test command that switches off a module's tests, in a pinned run (2026-11-20)
 
 - **The pinned task's own option is the task's scope, not a shortfall.** In

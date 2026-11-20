@@ -323,6 +323,24 @@ def _command_line(facts: Mapping[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def _ci_command_line(facts: Mapping[str, Any]) -> str:
+    """The CI's tested-build commands in one line: counts, and a job whose steps
+    a matrix axis selects (see `ci_test_commands`)."""
+    from sag.tools.internal.ci_test_commands import render_ci_test_commands_survey_line
+
+    line = render_ci_test_commands_survey_line(facts.get("ci_test_commands"))
+    return line[len(SURVEY_LINE_PREFIX) :] if line.startswith(SURVEY_LINE_PREFIX) else line
+
+
+def render_ci_test_command_entry_lines(facts: Any) -> List[str]:
+    """The CI's tested-build commands as the test entry lists them, or []."""
+    from sag.tools.internal.ci_test_commands import render_ci_test_commands_entry
+
+    if not isinstance(facts, Mapping):
+        return []
+    return render_ci_test_commands_entry(facts.get("ci_test_commands"))
+
+
 def render_test_command_survey_line(facts: Any) -> str:
     """The survey's documented test commands as one ``Survey:`` line, or ""."""
     if not isinstance(facts, Mapping):
@@ -341,7 +359,11 @@ def _cut(line: str, limit: int) -> str:
 
 
 def render_survey_brief(
-    environment_summary: Any, *, released: Any = False, task_major: Any = None
+    environment_summary: Any,
+    *,
+    released: Any = False,
+    task_major: Any = None,
+    ci_commands: bool = True,
 ) -> List[str]:
     """The survey facts as ``Survey: `` lines, at most 900 characters in all.
 
@@ -349,7 +371,10 @@ def render_survey_brief(
     facts are missing is left out; lines that do not fit are cut at the end
     (with ``…``) or dropped, so the closing line always survives. The java
     line says what builds run on (see `render_java_choice`); the closing line
-    then excepts it.
+    then excepts it. The CI's test commands line comes after the fact lines,
+    with 300 characters of its own beside the 900, so it never crowds them out;
+    ``ci_commands`` False leaves it out (a pinned task is then the only
+    authority on the command).
     """
     if not isinstance(environment_summary, Mapping):
         return []
@@ -388,4 +413,6 @@ def render_survey_brief(
                 line = _cut(line, room)
         kept[position] = line
         used += len(line) + 1
-    return [*(kept[position] for position in sorted(kept)), closing]
+    ci_line = _ci_command_line(facts) if ci_commands else ""
+    ci = [_cut(SURVEY_LINE_PREFIX + ci_line, _LINE_CAP)] if ci_line else []
+    return [*(kept[position] for position in sorted(kept)), *ci, closing]

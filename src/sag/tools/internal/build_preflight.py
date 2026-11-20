@@ -343,6 +343,8 @@ def _validate_survey(value: Any) -> Dict[str, Any]:
             "document_map_fingerprint",
             "survey_fingerprint",
         },
+        # The POMs' and `.mvn/` files' digest (survey v19); an older stamp has none.
+        optional={"maven_inputs_fingerprint"},
         field="survey",
     )
     root = _workspace_path(survey["project_path"], "survey.project_path")
@@ -367,6 +369,12 @@ def _validate_survey(value: Any) -> Dict[str, Any]:
         nullable=True,
         max_bytes=256,
     )
+    if "maven_inputs_fingerprint" in survey:
+        _text(
+            survey["maven_inputs_fingerprint"],
+            "survey.maven_inputs_fingerprint",
+            max_bytes=256,
+        )
     _text(
         survey["target_sha"],
         "survey.target_sha",
