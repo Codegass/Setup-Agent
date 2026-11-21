@@ -950,12 +950,15 @@ class DockerOrchestrator:
             )
             # A command that drops to the project user cannot be trusted to
             # see the overlay file as root does, so it never reuses a reading.
+            # Nor does any command once the in-container check has been found
+            # unable to run in this container.
+            reuse = project_user is None and not getattr(self, "_overlay_guard_unusable", False)
             runtime_environment = (
                 None
                 if _clean_control_path
                 else self._with_project_user_identity(
                     self._exec_environment_with_reading(
-                        environment, overlay_reading if project_user is None else None
+                        environment, overlay_reading if reuse else None
                     ),
                     project_user,
                 )
@@ -1007,19 +1010,28 @@ class DockerOrchestrator:
                 stderr_str = ""
                 exit_code = result.exit_code
 
+            # The stop is told by its status and stdout alone: the check is
+            # silent, and whatever else reached stderr (a shell's start-up
+            # warning) came before the stop, without the command running.
+            stopped_stdout = (
+                stdout_str
+                if capture_stderr and isinstance(result.output, tuple)
+                else output.rsplit("\n", 1)[-1]
+            )
             if (
                 overlay_guard
                 and exit_code == OVERLAY_CHANGED_EXIT
-                and output == OVERLAY_CHANGED_MARKER
+                and stopped_stdout == OVERLAY_CHANGED_MARKER
             ):
                 # The file changed since the stretch read it, or could not be
                 # checked; nothing of the command ran. Read it again and run
                 # the command exactly as it would have run without a stretch.
                 from sag.runtime.env_overlay import end_overlay_stretches
+                from sag.runtime.overlay_stretch import held_reading
 
                 logger.debug("env overlay changed inside a stretch; reading it again")
                 end_overlay_stretches()
-                return self.execute_command(
+                rerun = self.execute_command(
                     command,
                     workdir=workdir,
                     capture_stderr=capture_stderr,
@@ -1028,6 +1040,15 @@ class DockerOrchestrator:
                     truncate_output=truncate_output,
                     as_project_user=as_project_user,
                 )
+                fresh, _generation = held_reading(self, overlay_reading["path"])
+                if fresh is not None and fresh.raw == overlay_reading["raw"]:
+                    # The file holds the very bytes the check was given, so
+                    # the check itself cannot run here: stop reusing readings
+                    # on this container rather than stop every command.
+                    logger.debug("env overlay check cannot run in this container; not reusing")
+                    self._overlay_guard_unusable = True
+                    end_overlay_stretches()
+                return rerun
 
             logger.debug(f"Command finished with exit code: {exit_code}")
 

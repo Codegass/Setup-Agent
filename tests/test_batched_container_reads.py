@@ -376,3 +376,285 @@ def test_one_resolution_asks_each_executable_its_version_once(monkeypatch):
     assert len(versions) == 1 and len(executables) == 1
     # A second resolution asks again: nothing is kept between two of them.
     assert len([c for c in maven.commands if c.endswith("-version")]) == 2
+
+
+# --- after review: budgets, frames, sizes, nesting, the other probes -----------
+
+
+def _project_commands(container):
+    """The commands other than the overlay read that precedes each one."""
+    return [c for c in container.commands if "env_overlay.json; then printf" not in c]
+
+
+@pytest.mark.parametrize("total", [32, 40, 56, 80])
+def test_the_document_map_is_the_same_when_the_total_budget_runs_out_mid_list(
+    tmp_path, small_files, monkeypatch, total
+):
+    """A file that fits the per-file bound but not the remaining total is read
+    under the remaining total, batched or not, and nothing past it is opened."""
+    monkeypatch.setattr(document_map, "MAX_FILE_BYTES", 16)
+    monkeypatch.setattr(document_map, "MAX_TOTAL_BYTES", total)
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    root = workspace / "proj"
+    root.mkdir(parents=True)
+    for name, size in (("a.md", 16), ("b.md", 12), ("c.md", 12), ("d.md", 16), ("e.md", 4)):
+        (root / name).write_text("x" * size)
+    execute = orchestrator.execute_control_command
+
+    container.rewrite = _fail_batches("off")
+    one_by_one = discover_document_map(execute, PROJECT, target_sha="a" * 40)
+    container.rewrite = None
+    container.commands.clear()
+    batched = discover_document_map(execute, PROJECT, target_sha="a" * 40)
+
+    assert _map_payload(batched) == _map_payload(one_by_one)
+    if total >= 32:
+        assert any(BATCH_MARK in c for c in container.commands)
+
+
+def _swap_one_frame(index):
+    """Change the content of frame ``index`` of a batched reply, markers intact."""
+
+    def rewrite(command, stdout, stderr, code):
+        if BATCH_MARK not in command and "SAG_PROBES_END_V1" not in command:
+            return stdout, stderr, code
+        lines = stdout.split(b"\n")
+        fields = lines[index].split(b"\t")
+        # Same length, same framing, other bytes: only the digest tells.
+        fields[-1] = (b"AAAA" if fields[-1][:4] != b"AAAA" else b"BBBB") + fields[-1][4:]
+        lines[index] = b"\t".join(fields)
+        return b"\n".join(lines), stderr, code
+
+    return rewrite
+
+
+def test_one_altered_frame_falls_back_for_that_file_alone(tmp_path):
+    from sag.runtime.container_io import read_container_prefix, read_container_prefixes
+
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    root = workspace / "proj"
+    root.mkdir(parents=True)
+    paths = []
+    for index in range(5):
+        (root / f"f{index}.txt").write_text(f"file {index}\n" * 20)
+        paths.append(f"{PROJECT}/f{index}.txt")
+    execute = orchestrator.execute_control_command
+    container.rewrite = _swap_one_frame(2)
+    answers = read_container_prefixes(execute, [(p, 64) for p in paths], batch_bytes=4096)
+    container.rewrite = None
+
+    assert answers[2] is None
+    for index in (0, 1, 3, 4):
+        assert answers[index] == read_container_prefix(execute, paths[index], max_bytes=64)
+
+
+def test_more_than_one_batch_of_files_identities_and_probes_is_the_same(tmp_path):
+    from sag.runtime.container_io import (
+        PREFIX_BATCH_ARGV_BYTES,
+        container_file_identities,
+        read_container_prefix,
+        read_container_prefixes,
+    )
+    import hashlib
+
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    root = workspace / "proj"
+    root.mkdir(parents=True)
+    paths = []
+    (root / ("d" * 200)).mkdir()
+    for index in range(401):
+        # Long names, so the names alone pass the command-line bound too.
+        name = "d" * 200 + f"/{index:03d}-" + "n" * 200 + ".txt"
+        (root / name).write_text(f"{index}\n")
+        paths.append(f"{PROJECT}/{name}")
+    assert sum(len(p) for p in paths[:200]) > PREFIX_BATCH_ARGV_BYTES
+    execute = orchestrator.execute_control_command
+
+    container.commands.clear()
+    batched = read_container_prefixes(execute, [(p, 16) for p in paths], batch_bytes=1 << 20)
+    batches = list(container.commands)
+    assert batched == [read_container_prefix(execute, p, max_bytes=16) for p in paths]
+    assert 3 <= len(batches) <= 10
+    # No command's names pass the command-line bound (the script aside).
+    assert all(len(c) < PREFIX_BATCH_ARGV_BYTES + 4096 for c in batches)
+
+    container.commands.clear()
+    identities = container_file_identities(execute, paths)
+    assert 3 <= len(container.commands) <= 10
+    assert all(len(c) < PREFIX_BATCH_ARGV_BYTES + 4096 for c in container.commands)
+    assert identities == [
+        (len(f"{i}\n"), hashlib.sha256(f"{i}\n".encode()).hexdigest()) for i in range(401)
+    ]
+
+    validator = PhysicalValidator(docker_orchestrator=orchestrator)
+    commands = [f"test -f '{p}' && echo EXISTS" for p in paths[:210]] + [
+        f"test -f '{PROJECT}/missing-{i}' && echo EXISTS" for i in range(5)
+    ]
+    alone = [validator._execute_command_with_logging(c) for c in commands]
+    container.commands.clear()
+    with validator._probes_answered_together(commands):
+        together = [validator._execute_command_with_logging(c) for c in commands]
+    assert together == alone
+    # Two batches, and no probe asked on its own.
+    assert sum("SAG_PROBES_END_V1" in c for c in container.commands) == 2
+    assert len(_project_commands(container)) == 2
+
+
+@pytest.mark.parametrize("fault", ["exit", "cut", "lost", "swapped"])
+def test_an_identity_answer_that_does_not_verify_reads_every_file_again(
+    tmp_path, monkeypatch, fault
+):
+    monkeypatch.setattr(physical_validator, "REPORT_READ_MAX_BYTES", 1 << 20)
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    directory, _paths = _reports(workspace)
+    validator = PhysicalValidator(docker_orchestrator=orchestrator)
+    plain = [f"{REPORTS}/{n}" for n in ("TEST-a.xml", "TEST-latin.xml", "TEST-over.xml")]
+    validator._report_file_outputs(plain)
+    (directory / "TEST-over.xml").write_text(_report("over", 31))
+
+    def rewrite(command, stdout, stderr, code):
+        if "SAG_FILE_IDENTITY_V1" not in command:
+            return stdout, stderr, code
+        lines = stdout.split(b"\n")
+        if fault == "exit":
+            return stdout, stderr, 1
+        if fault == "cut":
+            return stdout[: len(stdout) // 2], stderr, code
+        if fault == "lost":
+            return b"\n".join(lines[1:]), stderr, code
+        lines[0], lines[1] = lines[1], lines[0]
+        return b"\n".join(lines), stderr, code
+
+    container.rewrite = rewrite
+    container.commands.clear()
+    second = validator._report_file_outputs(plain)
+    container.rewrite = None
+
+    assert second == _cat_outputs(validator, plain)
+    reads = [c for c in container.commands if BATCH_MARK in c]
+    assert reads and all(name in reads[0] for name in ("TEST-a.xml", "TEST-latin.xml"))
+
+
+def test_a_probe_answer_is_taken_once_and_never_outlives_its_block(tmp_path):
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    root = _modules(workspace)
+    validator = PhysicalValidator(docker_orchestrator=orchestrator)
+    core = f"test -d {PROJECT}/core/src/main && echo EXISTS"
+    bare = f"test -d {PROJECT}/bare/src/main && echo EXISTS"
+    other = f"test -d {PROJECT}/my\\ mod/src/main && echo EXISTS"
+
+    with validator._probes_answered_together([core, bare]):
+        assert validator._execute_command_with_logging(core)["exit_code"] == 1
+        (root / "core" / "src" / "main").mkdir(parents=True)
+        # Asked twice: the second runs on its own, and sees the change.
+        assert validator._execute_command_with_logging(core)["exit_code"] == 0
+        # Nested: an answer taken inside is gone from the outer block too.
+        with validator._probes_answered_together([bare, other]):
+            assert validator._execute_command_with_logging(bare)["exit_code"] == 1
+        (root / "bare" / "src" / "main").mkdir(parents=True)
+        assert validator._execute_command_with_logging(bare)["exit_code"] == 0
+    (root / "my mod" / "src" / "main").mkdir(parents=True)
+    # Asked inside, never taken: not answered after the block.
+    assert validator._execute_command_with_logging(other)["exit_code"] == 0
+
+
+def _leaves(workspace):
+    root = _modules(workspace)
+    from sag.agent.physical_validator import _MavenReactorRecord, _MavenReactorSnapshot
+
+    pom = (
+        "<project><groupId>g</groupId><artifactId>{}</artifactId>"
+        "<packaging>jar</packaging></project>"
+    )
+    records = []
+    for name in ("core", "my mod", "dollar$x", "quote'd", "bare"):
+        (root / name / "pom.xml").write_text(pom.format(name.replace("$", "").replace("'", "")))
+        records.append(_MavenReactorRecord(f"{PROJECT}/{name}", pom.format(name), False))
+    (root / "core" / "src" / "main" / "java" / "p").mkdir(parents=True)
+    (root / "core" / "src" / "main" / "java" / "p" / "A.java").write_text("class A {}")
+    (root / "core" / "target" / "maven-archiver").mkdir()
+    (root / "core" / "target" / "maven-archiver" / "pom.properties").write_text("version=1.2\n")
+    return _MavenReactorSnapshot(records=tuple(records), complete=True)
+
+
+def test_the_expected_artifact_walk_is_the_same_with_probes_asked_together(tmp_path):
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    snapshot = _leaves(workspace)
+    validator = PhysicalValidator(docker_orchestrator=orchestrator, project_path="/workspace")
+
+    validator._probe_many = lambda commands: {}
+    one_by_one = validator._parse_maven_expected_artifacts(PROJECT, snapshot=snapshot)
+    singles = _project_commands(container)
+    container.commands.clear()
+    verified_alone = validator._verify_expected_artifacts(PROJECT, list(one_by_one))
+    singles_verify = _project_commands(container)
+    del validator._probe_many
+
+    container.commands.clear()
+    together = validator._parse_maven_expected_artifacts(PROJECT, snapshot=snapshot)
+    walk = _project_commands(container)
+    container.commands.clear()
+    verified = validator._verify_expected_artifacts(PROJECT, list(together))
+
+    assert list(together) == list(one_by_one) and list(together)
+    assert verified == verified_alone
+    # The three per-leaf kinds are each one batch; no leaf asks them alone
+    # (the drift a template change would cause shows up here).
+    kinds = ("maven-archiver/pom.properties", "/src/main/java && echo", "-name '*.java'")
+    assert sum("SAG_PROBES_END_V1" in c for c in walk) == 3
+    alone = [c for c in walk if "SAG_PROBES_END_V1" not in c and any(k in c for k in kinds)]
+    # Only the unquoted names the shell itself rejects (a space, an unpaired
+    # quote: an error on stderr) are asked on their own, as before.
+    assert alone and all("my mod" in c or "quote'd" in c for c in alone)
+    assert any(any(k in c for k in kinds) for c in singles) and len(walk) < len(singles)
+    assert len(_project_commands(container)) == 1 < len(singles_verify)
+
+
+def test_modules_without_reports_are_the_same_with_probes_asked_together(tmp_path):
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    root = _modules(workspace)
+    (root / "pom.xml").write_text(
+        "<project>\n<modules>\n<module>core</module>\n<module>my mod</module>\n"
+        "<module>bare</module>\n<module>gone</module>\n</modules>\n</project>\n"
+    )
+    (root / "core" / "target" / "surefire-reports" / "TEST-x.xml").write_text("<testsuite/>")
+    validator = PhysicalValidator(docker_orchestrator=orchestrator)
+
+    validator._probe_many = lambda commands: {}
+    one_by_one = validator._check_modules_without_tests(PROJECT, [])
+    singles = len(_project_commands(container))
+    del validator._probe_many
+    container.commands.clear()
+    together = validator._check_modules_without_tests(PROJECT, [])
+
+    assert together == one_by_one and "bare" in together and "core" not in together
+    assert len(_project_commands(container)) == singles - 3
+
+
+def test_the_reactor_walk_is_the_same_with_each_level_asked_together(tmp_path):
+    orchestrator, container, workspace = local_orchestrator(tmp_path)
+    root = workspace / "proj"
+    children = ["core", "my mod", "api", "linked", "gone"]
+    root.mkdir(parents=True)
+    (root / "pom.xml").write_text(
+        "<project><packaging>pom</packaging><modules>"
+        + "".join(f"<module>{c}</module>" for c in children)
+        + "</modules></project>"
+    )
+    for name in ("core", "my mod", "api"):
+        (root / name).mkdir()
+        (root / name / "pom.xml").write_text("<project><artifactId>x</artifactId></project>")
+    (root / "linked").symlink_to(root / "core")
+    validator = PhysicalValidator(docker_orchestrator=orchestrator, project_path="/workspace")
+
+    validator._probe_many = lambda commands: {}
+    one_by_one = validator._bounded_maven_reactor(PROJECT)
+    singles = sum("realpath -e" in c for c in container.commands)
+    del validator._probe_many
+    container.commands.clear()
+    together = validator._bounded_maven_reactor(PROJECT)
+    batched = sum("realpath -e" in c for c in container.commands)
+
+    assert together == one_by_one
+    assert len(one_by_one.records) == 4 and "maven_module_unresolved" in one_by_one.conflicts
+    assert batched < singles

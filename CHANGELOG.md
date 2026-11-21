@@ -8,6 +8,38 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### Fewer container commands, after review (2026-11-21)
+
+- **The survey's batched reads stop where the byte budget stops.** The
+  document map fetched a prefix of every file it might index before it
+  looked at the 8,000,000-byte total budget, so a checkout of large text
+  files could pull about 205 MB, in more commands than before, for the same
+  map. It now asks one batch at a time and only while two files' worth of
+  budget is left; every file a batch opens is one the one-by-one read would
+  have read, under the same bound, and the last stretch of the budget is
+  read file by file as before.
+- **A container where the overlay check cannot run stops trying.** The
+  check that a reused overlay reading is still current uses
+  `/usr/bin/sha256sum`. Where it is missing, every reused command stopped,
+  read the file again and ran: three commands where there had been two. Now
+  the first such stop that finds the file unchanged ends reuse on that
+  container for the rest of the run: one command more per run, not per
+  command.
+- **The overlay check is silent, and its stop is told from its own output.**
+  If the file vanished between the check's two steps, the shell's complaint
+  reached stderr and the command, which had not run, was returned as failed
+  with the stop's text as its output. The check's stderr now goes nowhere,
+  and the stop is recognised by its status and stdout alone.
+- **The other per-module probes are asked together too.** The reactor walk's
+  `realpath -e` (369 in struts-examples, 381 in the large iotdb attempt) is
+  now asked one level at a time, each child's directory and `pom.xml` in one
+  command; the expected-artifact checks (class counts, `test -f`, jar
+  listings) and the "does this module have any test report" `find` are one
+  command each. A probe the shell answers with an error, such as an unquoted
+  module name with a space, still runs on its own, as it did.
+- **A probe answer is taken once, even across nested batches**, and an answer
+  asked for but never taken is not served after its batch ends.
+
 ### SAG's own time per run, second round: the same facts from far fewer container commands (2026-11-20)
 
 - **The environment overlay is read once per stretch.** Every project command
@@ -44,11 +76,11 @@ three cannot describe the same run differently.
 - **A phase close's per-module probes are asked once per kind.** The class
   and jar counts, the report-directory and test-source checks of the module
   scan, and the `pom.properties`, `src/main/java` and source-count probes of
-  the expected-artifact walk were one command each per module (about 1,400 at
-  one 44-module test close). Each kind is now one command that runs every
-  module's probe with its own shell and keeps its output and exit status
-  apart; each answer is the one its own command gave. A probe that wrote to
-  stderr or exited other than 0 or 1 runs on its own.
+  the expected-artifact walk were one command each per module (768 in the
+  recorded struts-examples attempt). Each kind is now one command that runs
+  every module's probe with its own shell and keeps its output and exit
+  status apart; each answer is the one its own command gave. A probe that
+  wrote to stderr or exited other than 0 or 1 runs on its own.
 - **One toolchain resolution asks each executable once.** Finding Maven
   under `/opt` and again on `PATH` ran `mvn -version` (about 0.9 s) and
   `test -x` twice for the same file. Within one resolution each is asked

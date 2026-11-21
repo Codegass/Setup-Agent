@@ -301,48 +301,66 @@ def read_container_prefixes(
     """
 
     answers: list[tuple[bytes, bool] | None] = [None] * len(requests)
+    position = 0
+    while position < len(requests):
+        frames, consumed = read_container_prefix_batch(
+            source, requests[position:], batch_bytes=batch_bytes
+        )
+        answers[position : position + consumed] = frames
+        position += consumed
+    return answers
+
+
+def read_container_prefix_batch(
+    source: Any,
+    requests: list[tuple[str, int]],
+    *,
+    batch_bytes: int,
+) -> tuple[list[tuple[bytes, bool] | None], int]:
+    """One batched command over the head of ``requests``.
+
+    Returns the answers for the first ``consumed`` requests (each exactly as in
+    ``read_container_prefixes``, None where that file must be read alone) and
+    ``consumed``, which is at least 1 when ``requests`` is not empty. A caller
+    that must not fetch past a byte budget asks one command at a time with a
+    ``batch_bytes`` the budget still allows.
+    """
+
     for path, max_bytes in requests:
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("max_bytes must be a nonnegative integer")
     if type(batch_bytes) is not int or batch_bytes < 0:
         raise ValueError("batch_bytes must be a nonnegative integer")
-    position = 0
-    while position < len(requests):
-        indices: list[int] = []
-        argv_bytes = 0
-        while (
-            position + len(indices) < len(requests)
-            and len(indices) < PREFIX_BATCH_FILES
-        ):
-            path, limit = requests[position + len(indices)]
-            size = len(shlex.quote(path).encode("utf-8")) + len(str(limit)) + 2
-            if indices and argv_bytes + size > PREFIX_BATCH_ARGV_BYTES:
-                break
-            argv_bytes += size
-            indices.append(position + len(indices))
-        arguments = " ".join(
-            f"{requests[index][1]} {shlex.quote(requests[index][0])}" for index in indices
-        )
-        command = f"python3 -c {shlex.quote(_PREFIX_BATCH_SCRIPT)} {batch_bytes} {arguments}"
-        try:
-            result = _execute_untruncated(source, command)
-        except Exception:
-            result = None
-        verified = (
-            _batch_frames(result, [requests[index][1] for index in indices], batch_bytes)
-            if result is not None
-            else None
-        )
-        if verified is None:
-            # Nothing of a failed batch is trusted; every file in it is read
-            # one by one.
-            position += len(indices)
-            continue
-        frames, consumed = verified
-        for offset, frame in frames.items():
-            answers[indices[offset]] = frame
-        position += consumed
-    return answers
+    if not requests:
+        return [], 0
+    count = 0
+    argv_bytes = 0
+    while count < len(requests) and count < PREFIX_BATCH_FILES:
+        path, limit = requests[count]
+        size = len(shlex.quote(path).encode("utf-8")) + len(str(limit)) + 2
+        if count and argv_bytes + size > PREFIX_BATCH_ARGV_BYTES:
+            break
+        argv_bytes += size
+        count += 1
+    arguments = " ".join(
+        f"{limit} {shlex.quote(path)}" for path, limit in requests[:count]
+    )
+    command = f"python3 -c {shlex.quote(_PREFIX_BATCH_SCRIPT)} {batch_bytes} {arguments}"
+    try:
+        result = _execute_untruncated(source, command)
+    except Exception:
+        result = None
+    verified = (
+        _batch_frames(result, [limit for _, limit in requests[:count]], batch_bytes)
+        if result is not None
+        else None
+    )
+    if verified is None:
+        # Nothing of a failed batch is trusted; every file in it is read
+        # one by one.
+        return [None] * count, count
+    frames, consumed = verified
+    return [frames.get(offset) for offset in range(consumed)], consumed
 
 
 def _batch_frames(

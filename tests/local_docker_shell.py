@@ -4,8 +4,9 @@ The orchestrator is the real one: its command wrapping, environment, overlay
 read, output presentation and result shapes all run. Only ``exec_run`` is
 replaced: it runs the exact argv the orchestrator built with a host shell,
 with ``/workspace`` mapped to a directory under the test's ``tmp_path``.
-GNU ``base64`` and ``sha256sum`` are answered by small shims, since macOS
-spells them differently; they are put first on every PATH the argv carries,
+GNU ``base64``, ``sha256sum`` and ``realpath -e`` are answered by small
+shims, since macOS spells them differently (the realpath shim answers with
+container paths); they are put first on every PATH the argv carries,
 and the absolute ``/usr/bin/sha256sum`` is mapped to the shim.
 """
 
@@ -43,6 +44,26 @@ def _shims(directory: Path) -> Path:
             "for name in files:\n"
             "    print(hashlib.sha256(open(name, 'rb').read()).hexdigest() + '  ' + name)\n"
         ),
+        # GNU `realpath -e`: every path must exist; each missing one is said
+        # on stderr and makes the status 1. It prints container paths itself,
+        # since an answer a batch base64-encodes is never mapped back.
+        "realpath": (
+            "import os, sys\n"
+            "host = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))),"
+            " 'container', 'workspace')\n"
+            "args = [a for a in sys.argv[1:] if a not in ('-e', '--')]\n"
+            "status = 0\n"
+            "for name in args:\n"
+            "    if os.path.exists(name):\n"
+            "        real = os.path.realpath(name)\n"
+            "        if real == host or real.startswith(host + '/'):\n"
+            "            real = '/workspace' + real[len(host):]\n"
+            "        print(real)\n"
+            "    else:\n"
+            "        print(f'realpath: {name}: No such file or directory', file=sys.stderr)\n"
+            "        status = 1\n"
+            "sys.exit(status)\n"
+        ),
     }
     for name, body in scripts.items():
         path = directory / name
@@ -69,10 +90,13 @@ class LocalShellContainer:
         self.commands: list[str] = []
         # A hook a test may set: (command, stdout, stderr, code) -> same shape.
         self.rewrite = None
+        # What the absolute /usr/bin/sha256sum is in this container; a test
+        # may point it at nothing to stand for a container without it there.
+        self.checker = f"{shims}/sha256sum"
 
     def map(self, text: str) -> str:
         text = text.replace(WORKSPACE, f"{self.root}{WORKSPACE}")
-        return text.replace("/usr/bin/sha256sum", f"{self.shims}/sha256sum")
+        return text.replace("/usr/bin/sha256sum", self.checker)
 
     def exec_run(self, exec_command, **kwargs):
         command = exec_command[-1]

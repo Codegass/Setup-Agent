@@ -1413,6 +1413,12 @@ PROBE_BATCH_SIZE = 200
 _PROBE_MARK = "SAG_PROBE_V1"
 _PROBE_END = "SAG_PROBES_END_V1"
 
+#: The per-leaf probes of the Maven expected-artifact walk, by the text each
+#: leaf's own command has; the batch and the leaf build them from the same text.
+_POM_PROPERTIES_PROBE = "cat {}/target/maven-archiver/pom.properties 2>/dev/null"
+_MAIN_SOURCES_PROBE = "test -d {}/src/main/java && echo EXISTS"
+_MAIN_SOURCE_COUNT_PROBE = "find {}/src/main/java -name '*.java' -type f 2>/dev/null | wc -l"
+
 #: The largest report file read in a batch; a larger one is read on its own.
 REPORT_READ_MAX_BYTES = 512_000
 
@@ -1591,18 +1597,27 @@ class PhysicalValidator:
         once, exactly as its own command would have answered: the same text
         run by the same shell in the same environment. A command the batch
         could not answer exactly, or one asked again, runs on its own.
+
+        Fewer than two distinct commands are not batched (one batch would cost
+        what the command costs). Blocks nest: an inner block sees the outer
+        answers, and an answer taken inside is gone from the outer block too.
+        Nothing is answered after the outermost block ends.
         """
         previous = getattr(self, "_probe_answers", None)
         answers = dict(previous or {})
-        try:
-            answers.update(self._probe_many(commands))
-        except Exception as exc:
-            logger.debug(f"batched probes unavailable: {exc}")
+        if len(set(command for command in commands if command)) > 1:
+            try:
+                answers.update(self._probe_many(commands))
+            except Exception as exc:
+                logger.debug(f"batched probes unavailable: {exc}")
         self._probe_answers = answers
         try:
             yield
         finally:
             self._probe_answers = previous
+            if previous:
+                for command in [command for command in previous if command not in answers]:
+                    del previous[command]
 
     def _probe_many(self, commands: Sequence[str]) -> Dict[str, Dict[str, Any]]:
         """Run several probe commands in one container command, each answer exact.
@@ -3973,19 +3988,17 @@ class PhysicalValidator:
                 # A production-only reactor member is not a missing test pool.
                 # Every declared pool still needs reports, including failsafe.
                 observed = {posixpath.normpath(p) for p in report_dirs}
-                for module, directories in scope.items():
-                    for directory in sorted(directories):
-                        path = posixpath.join(project_dir, directory)
-                        if path in observed:
-                            continue
-                        probe = self._execute_command_with_logging(
-                            f"find {shlex.quote(path)} -maxdepth 1 -type f -name '*.xml' -print -quit 2>/dev/null",
-                            f"checking declared test pool {directory}",
-                        )
-                        if not probe.get("success") or not probe.get("output", "").strip():
-                            modules_without_tests.append(module)
-                            break
-                return modules_without_tests
+                with self._probes_answered_together(
+                    [
+                        self._declared_pool_probe(posixpath.join(project_dir, directory))
+                        for directories in scope.values()
+                        for directory in sorted(directories)
+                        if posixpath.join(project_dir, directory) not in observed
+                    ]
+                ):
+                    return self._declared_pools_without_reports(
+                        scope, project_dir, observed, modules_without_tests
+                    )
             # Check if root pom.xml has <modules> section
             pom_check_cmd = f"test -f {project_dir}/pom.xml && echo 'EXISTS' || echo 'MISSING'"
             pom_result = self._execute_command_with_logging(
@@ -4014,6 +4027,72 @@ class PhysicalValidator:
             # Convert report_dirs to set for faster lookup
             report_dir_set = set(report_dirs)
 
+            # The modules with no known report directory are each asked one
+            # `find`; all of them in one container command.
+            with self._probes_answered_together(
+                [
+                    self._module_reports_probe(f"{project_dir}/{module}")
+                    for module in modules
+                    if not any(
+                        f"{project_dir}/{module}/{sub}" in report_dir_set
+                        for sub in (
+                            "target/surefire-reports",
+                            "target/failsafe-reports",
+                            "build/test-results",
+                        )
+                    )
+                ]
+            ):
+                return self._modules_without_reports(
+                    project_dir, modules, report_dir_set, modules_without_tests
+                )
+
+        except Exception as e:
+            logger.warning(f"Failed to check modules without tests: {e}")
+            return []
+
+    @staticmethod
+    def _declared_pool_probe(path: str) -> str:
+        return (
+            f"find {shlex.quote(path)} -maxdepth 1 -type f -name '*.xml' -print -quit 2>/dev/null"
+        )
+
+    @staticmethod
+    def _module_reports_probe(module_dir: str) -> str:
+        return (
+            f"find {module_dir} -path '*/target/surefire-reports/*.xml' -o -path "
+            "'*/target/failsafe-reports/*.xml' 2>/dev/null | head -1"
+        )
+
+    def _declared_pools_without_reports(
+        self,
+        scope: Mapping[str, Any],
+        project_dir: str,
+        observed: set,
+        modules_without_tests: List[str],
+    ) -> List[str]:
+        for module, directories in scope.items():
+            for directory in sorted(directories):
+                path = posixpath.join(project_dir, directory)
+                if path in observed:
+                    continue
+                probe = self._execute_command_with_logging(
+                    self._declared_pool_probe(path),
+                    f"checking declared test pool {directory}",
+                )
+                if not probe.get("success") or not probe.get("output", "").strip():
+                    modules_without_tests.append(module)
+                    break
+        return modules_without_tests
+
+    def _modules_without_reports(
+        self,
+        project_dir: str,
+        modules: List[str],
+        report_dir_set: set,
+        modules_without_tests: List[str],
+    ) -> List[str]:
+        try:
             # Check each module for test reports
             for module in modules:
                 module_dir = f"{project_dir}/{module}"
@@ -4031,7 +4110,7 @@ class PhysicalValidator:
 
                 if not has_reports:
                     # Double-check by looking for any XML test reports
-                    check_cmd = f"find {module_dir} -path '*/target/surefire-reports/*.xml' -o -path '*/target/failsafe-reports/*.xml' 2>/dev/null | head -1"
+                    check_cmd = self._module_reports_probe(module_dir)
                     check_result = self._execute_command_with_logging(
                         check_cmd, f"checking for test reports in {module}"
                     )
@@ -8147,13 +8226,21 @@ class PhysicalValidator:
     def _path_is_within(path: str, root: str) -> bool:
         return path == root or path.startswith(root.rstrip("/") + "/")
 
-    def _existing_container_realpath(self, path: str) -> Optional[str]:
-        """Return one normalized absolute realpath, or ``None`` when unproved."""
+    @staticmethod
+    def _realpath_probe(path: str) -> Optional[str]:
+        """The command ``_existing_container_realpath`` asks about ``path``, if any."""
         normalized = posixpath.normpath(str(path or "").strip())
         if not normalized.startswith("/") or any(char in normalized for char in "\x00\r\n"):
             return None
+        return f"realpath -e -- {shlex.quote(normalized)}"
+
+    def _existing_container_realpath(self, path: str) -> Optional[str]:
+        """Return one normalized absolute realpath, or ``None`` when unproved."""
+        command = self._realpath_probe(path)
+        if command is None:
+            return None
         result = self._execute_command_with_logging(
-            f"realpath -e -- {shlex.quote(normalized)}",
+            command,
             "resolving Maven reactor path",
         )
         if not result.get("success"):
@@ -8805,19 +8892,41 @@ class PhysicalValidator:
                     graph_conflicts.add("maven_module_pom_invalid")
                     declarations = _MavenModuleDeclarations(())
                 graph_conflicts.update(declarations.conflicts)
-                for raw_module in declarations.modules:
-                    child_lexical = self._maven_module_lexical_path(module_real, raw_module)
-                    if child_lexical is None:
-                        logger.warning(f"Ignoring unresolved Maven module: {raw_module!r}")
-                        graph_conflicts.add("maven_module_unresolved")
-                        continue
-                    try:
-                        children.extend(walk(child_lexical, depth + 1))
-                    except _MavenReactorCycle as exc:
-                        graph_conflicts.add("maven_module_cycle")
-                        if module_real in exc.members:
-                            raise
-                        logger.warning("Ignoring cyclic Maven module branch")
+                # One level at a time: every child's real-path probe, and the
+                # one its pom.xml will be asked when the child is its own real
+                # path, in one container command. Each child takes the answer
+                # its own command would have given; a probe a child does not
+                # ask (it resolved elsewhere) is never read.
+                level = [
+                    self._maven_module_lexical_path(module_real, raw_module)
+                    for raw_module in declarations.modules
+                ]
+                with self._probes_answered_together(
+                    [
+                        command
+                        for lexical in level
+                        if lexical is not None and self._path_is_within(lexical, project_real)
+                        for command in (
+                            self._realpath_probe(lexical),
+                            self._realpath_probe(
+                                posixpath.join(posixpath.normpath(lexical), "pom.xml")
+                            ),
+                        )
+                        if command is not None
+                    ]
+                ):
+                    for raw_module, child_lexical in zip(declarations.modules, level):
+                        if child_lexical is None:
+                            logger.warning(f"Ignoring unresolved Maven module: {raw_module!r}")
+                            graph_conflicts.add("maven_module_unresolved")
+                            continue
+                        try:
+                            children.extend(walk(child_lexical, depth + 1))
+                        except _MavenReactorCycle as exc:
+                            graph_conflicts.add("maven_module_cycle")
+                            if module_real in exc.members:
+                                raise
+                            logger.warning("Ignoring cyclic Maven module branch")
             finally:
                 stack.pop()
 
@@ -8898,9 +9007,9 @@ class PhysicalValidator:
             # on its own.
             with ExitStack() as answered:
                 for kind in (
-                    "cat {}/target/maven-archiver/pom.properties 2>/dev/null",
-                    "test -d {}/src/main/java && echo EXISTS",
-                    "find {}/src/main/java -name '*.java' -type f 2>/dev/null | wc -l",
+                    _POM_PROPERTIES_PROBE,
+                    _MAIN_SOURCES_PROBE,
+                    _MAIN_SOURCE_COUNT_PROBE,
                 ):
                     answered.enter_context(
                         self._probes_answered_together(
@@ -9063,7 +9172,7 @@ class PhysicalValidator:
 
         # Strategy 3: Read version from pom.properties if still missing
         if artifact_id and not version:
-            pom_props_cmd = f"cat {project_dir}/target/maven-archiver/pom.properties 2>/dev/null"
+            pom_props_cmd = _POM_PROPERTIES_PROBE.format(project_dir)
             pom_props_result = self._execute_command_with_logging(
                 pom_props_cmd, "reading pom.properties for version"
             )
@@ -9103,16 +9212,14 @@ class PhysicalValidator:
             return expected
 
         # Expected .class files
-        src_main_check = f"test -d {project_dir}/src/main/java && echo EXISTS"
+        src_main_check = _MAIN_SOURCES_PROBE.format(project_dir)
         src_main_result = self._execute_command_with_logging(
             src_main_check, "checking src/main/java"
         )
 
         if src_main_result["success"] and "EXISTS" in src_main_result.get("output", ""):
             # Count Java source files to expect corresponding class files.
-            java_count_cmd = (
-                f"find {project_dir}/src/main/java -name '*.java' " "-type f 2>/dev/null | wc -l"
-            )
+            java_count_cmd = _MAIN_SOURCE_COUNT_PROBE.format(project_dir)
             java_count_result = self._execute_command_with_logging(
                 java_count_cmd, "counting Java sources"
             )
@@ -9285,7 +9392,25 @@ class PhysicalValidator:
             "missing": [],
             "classes_expected": 0,
         }
+        # Every artifact's probe is known before the loop: they are asked in
+        # one container command, and each is taken as its own command's answer.
+        with self._probes_answered_together(
+            [self._expected_artifact_probe(expected) for expected in expected_artifacts]
+        ):
+            return self._verify_expected_artifacts_answered(expected_artifacts, result)
 
+    @staticmethod
+    def _expected_artifact_probe(expected: Dict[str, str]) -> str:
+        """The one command ``_verify_expected_artifacts`` asks about ``expected``."""
+        if expected["type"] == "classes":
+            return f"find {expected['path']} -name '*.class' -type f 2>/dev/null | wc -l"
+        if expected["path"].endswith("/build/libs") or expected["path"].endswith("/target"):
+            return f"find {expected['path']} -name '*.{expected['type']}' -type f 2>/dev/null"
+        return f"test -f {expected['path']} && echo EXISTS"
+
+    def _verify_expected_artifacts_answered(
+        self, expected_artifacts: List[Dict[str, str]], result: Dict[str, any]
+    ) -> Dict[str, any]:
         for expected in expected_artifacts:
             if expected["type"] == "classes":
                 min_expected = expected.get("min_count", 1)
@@ -9293,9 +9418,7 @@ class PhysicalValidator:
                 # A source-bearing output path is present when it contains real
                 # compiled output. Requiring one class per source is invalid for
                 # generated, package-only, inner-class, and mixed-language builds.
-                class_count_cmd = (
-                    f"find {expected['path']} -name '*.class' -type f 2>/dev/null | wc -l"
-                )
+                class_count_cmd = self._expected_artifact_probe(expected)
                 class_count_result = self._execute_command_with_logging(
                     class_count_cmd, f"counting classes in {expected['path']}"
                 )
@@ -9317,9 +9440,7 @@ class PhysicalValidator:
 
             elif expected["path"].endswith("/build/libs") or expected["path"].endswith("/target"):
                 # Directory-based check for JARs (removed head limit to check all)
-                check_cmd = (
-                    f"find {expected['path']} -name '*.{expected['type']}' -type f 2>/dev/null"
-                )
+                check_cmd = self._expected_artifact_probe(expected)
                 check_result = self._execute_command_with_logging(
                     check_cmd, f"checking {expected['artifact']}"
                 )
@@ -9332,7 +9453,7 @@ class PhysicalValidator:
 
             else:
                 # Specific file check (Maven style)
-                check_cmd = f"test -f {expected['path']} && echo EXISTS"
+                check_cmd = self._expected_artifact_probe(expected)
                 check_result = self._execute_command_with_logging(
                     check_cmd, f"checking {expected['artifact']}"
                 )

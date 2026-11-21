@@ -166,9 +166,12 @@ def overlay_unchanged_guard(path: str, raw: Optional[str], marker: str) -> str:
     quoted = shlex.quote(path)
     stop = f"{{ printf '%s' {shlex.quote(marker)}; exit 86; }}"
     if raw is None:
-        return f"if test -f {quoted}; then {stop}; fi; "
+        return f"if {{ test -f {quoted}; }} 2>/dev/null; then {stop}; fi; "
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+    # The whole check is silent: a file gone between `test -f` and the
+    # redirect makes the shell itself complain, and that must not reach the
+    # command's stderr (the stop is recognised from stdout and the status).
     return (
-        f'test -f {quoted} && [ "$(/usr/bin/sha256sum < {quoted} 2>/dev/null)" '
-        f"= {shlex.quote(digest + '  -')} ] || {stop}; "
+        f'{{ test -f {quoted} && [ "$(/usr/bin/sha256sum < {quoted})" '
+        f"= {shlex.quote(digest + '  -')} ]; }} 2>/dev/null || {stop}; "
     )
