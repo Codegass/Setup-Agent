@@ -8,6 +8,36 @@ This iteration rebuilds every surface a run has — the terminal, the written
 report, and the Workbench — on two shared derivations of one record, so the
 three cannot describe the same run differently.
 
+### The README is rewritten from the code, and the test suite runs clean on CI again (2026-12-02)
+
+- **The README describes the system as it is now.** The old one still
+  described a separate thinking model, options that no longer exist and a
+  report the model wrote. The new one was written from the code and then
+  checked against it sentence by sentence; 49 statements were corrected in
+  that check. Where the program itself behaves poorly, the README says so:
+  `sag result CONTAINER` cannot print a card on its own, `sag run` exits 0
+  after two kinds of error, and an unreadable setting ends in a Python error
+  rather than a message.
+- **Three figures, drawn in the website's language.** A banner, "One run,
+  five phases" and "One record, three views", each in a light and a dark
+  variant. Their sources and the script that builds them are in
+  `assets/readme/src/`. GitHub shows a README image without loading web
+  fonts, so the diagrams are built with every glyph as an outline.
+- **`.env.example` lists the settings that exist.** The thinking-model
+  section and the settings with no effect are gone.
+- **Python 3.11 is the oldest supported version.** `pyproject.toml` said
+  3.10, but a turn's timestamps end in `Z` and are read back with
+  `datetime.fromisoformat`, which accepts that only from 3.11: on 3.10 no
+  turn record would have been sealed.
+- **Three kinds of test no longer depend on the machine they run on.** CI
+  had failed on every push since late October, 28 tests at the last count.
+  The trajectory command's tests passed `mix_stderr` to click's test
+  runner, which click 8.2 removed; they now read `stdout` and `stderr` by
+  name on every release. One report test asserted an hour without naming a
+  time zone. Two tests ran `rg` through a real shell, which the CI machine
+  did not have; CI now installs it, and a machine without it skips that
+  reading.
+
 ### Fewer container commands, after review (2026-11-21)
 
 - **The survey's batched reads stop where the byte budget stops.** The

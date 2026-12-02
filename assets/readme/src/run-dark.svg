@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 827" width="960" height="827" role="img" aria-labelledby="t d">
+<title id="t">How a run works: one run, five phases.</title>
+<desc id="d">How a run works. The loop runs on the host: one executing model chooses tool calls inside a phase and ends it with a claim, the harness owns the phase order and grades every claim against evidence, and an optional advisor gives advice only. The run goes through five phases, provision, analyze, build, test and report; a claim that is accepted moves the run to the next phase, a rejected claim keeps it in the same phase, and evidence is sealed in verdict.json before report. Tool calls reach the Docker container through docker exec, where the checkout, the toolchain and the project commands live and evidence is written; receipts, artifacts and test reports come back to the host. The record is control_events.jsonl, written on the host, and verdict.json.</desc>
+<style>
+text{font-kerning:normal}
+.kick{font-family:'Space Mono', monospace;font-size:10px;font-weight:400;letter-spacing:0.12em;fill:#94a3b8}
+.kickink{font-family:'Space Mono', monospace;font-size:10px;font-weight:700;letter-spacing:0.12em;fill:#f8fafc}
+.hl{font-family:'Playfair Display',serif;font-size:44px;font-weight:900;letter-spacing:0.01em;fill:#f8fafc}
+.num{font-family:'Space Mono', monospace;font-size:12px;font-weight:400;letter-spacing:0.12em;fill:#60a5fa}
+.name{font-family:'Space Mono', monospace;font-size:12.5px;font-weight:700;letter-spacing:0.12em;fill:#f8fafc}
+.body{font-family:'Inter', sans-serif;font-size:13px;font-weight:400;fill:#cbd5e1}
+.file{font-family:'Space Mono', monospace;font-size:12px;font-weight:400;fill:#f8fafc}
+.bnum{font-family:'Space Mono', monospace;font-size:12px;font-weight:400;letter-spacing:0.12em;fill:#dbeafe}
+.bname{font-family:'Space Mono', monospace;font-size:12.5px;font-weight:700;letter-spacing:0.12em;fill:#ffffff}
+.bcap{font-family:'Space Mono', monospace;font-size:10px;font-weight:400;letter-spacing:0.12em;fill:rgba(255,255,255,0.72)}
+.bbody{font-family:'Inter', sans-serif;font-size:13px;font-weight:400;fill:#ffffff}
+.ccap{font-family:'Space Mono', monospace;font-size:10px;font-weight:400;letter-spacing:0.12em;fill:#94a3b8}
+.cname{font-family:'Space Mono', monospace;font-size:12.5px;font-weight:700;letter-spacing:0.12em;fill:#f8fafc}
+.cbody{font-family:'Inter', sans-serif;font-size:13px;font-weight:400;fill:#cbd5e1}
+.cpath{font-family:'Space Mono', monospace;font-size:12px;font-weight:400;fill:#f8fafc}
+</style>
+<rect x="0.5" y="0.5" width="959" height="826" fill="#0f172a" stroke="rgba(255,255,255,0.14)"/>
+<g fill="none" stroke-width="1">
+<text x="32" y="41" class="kick" style="font-weight:700;font-size:10.5px;fill:#60a5fa">HOW A RUN WORKS</text>
+<text x="30" y="88" class="hl">One run, five phases.</text>
+<text x="32" y="130" class="kick">HOST · SAG PROJECT</text>
+<text x="52" y="176"><tspan class="num">01</tspan><tspan class="name" dx="9">MODEL</tspan></text>
+<text x="52" y="201" class="body">One executing model.</text>
+<text x="52" y="221" class="body">Chooses tool calls inside a phase.</text>
+<text x="52" y="241" class="body">Ends a phase with a claim:</text>
+<text x="52" y="261" class="body">done or blocked.</text>
+<text x="351" y="176"><tspan class="num">02</tspan><tspan class="name" dx="9">HARNESS</tspan></text>
+<text x="351" y="201" class="body">Owns the phase order.</text>
+<text x="351" y="221" class="body">Surveys the repository itself.</text>
+<text x="351" y="241" class="body">Grades every claim against evidence.</text>
+<text x="351" y="261" class="body">Waits on long-running jobs.</text>
+<text x="649" y="176"><tspan class="num">03</tspan><tspan class="name" dx="9">ADVISOR</tspan></text>
+<text x="649" y="201" class="body">Optional. Advice only.</text>
+<text x="649" y="221" class="body">Consulted on entering build and test.</text>
+<text x="649" y="241" class="body">Cannot run commands</text>
+<text x="649" y="261" class="body">or decide a result.</text>
+<path d="M32 144.5H629" stroke="rgba(255,255,255,0.14)"/>
+<path d="M32 280.5H629" stroke="rgba(255,255,255,0.14)"/>
+<path d="M32.5 144V281" stroke="rgba(255,255,255,0.14)"/>
+<path d="M331.5 144V281" stroke="rgba(255,255,255,0.14)"/>
+<path d="M629.5 144V281" stroke="rgba(255,255,255,0.14)"/>
+<path d="M629 144.5H928" stroke="#94a3b8" stroke-dasharray="4 4"/>
+<path d="M629 280.5H928" stroke="#94a3b8" stroke-dasharray="4 4"/>
+<path d="M927.5 144V281" stroke="#94a3b8" stroke-dasharray="4 4"/>
+<rect x="32" y="346" width="896" height="142" fill="#2563eb"/>
+<text x="50" y="378"><tspan class="bnum">01</tspan><tspan class="bname" dx="9">PROVISION</tspan></text>
+<text x="50" y="401" class="bcap">GATE CHECKS</text>
+<text x="50" y="426" class="bbody">the checkout exists</text>
+<text x="50" y="446" class="bbody">and its commit is</text>
+<text x="50" y="466" class="bbody">on record</text>
+<text x="229.2" y="378"><tspan class="bnum">02</tspan><tspan class="bname" dx="9">ANALYZE</tspan></text>
+<text x="229.2" y="401" class="bcap">GATE CHECKS</text>
+<text x="229.2" y="426" class="bbody">the repository</text>
+<text x="229.2" y="446" class="bbody">survey is on record</text>
+<text x="408.4" y="378"><tspan class="bnum">03</tspan><tspan class="bname" dx="9">BUILD</tspan></text>
+<text x="408.4" y="401" class="bcap">GATE CHECKS</text>
+<text x="408.4" y="426" class="bbody">artifacts, modules</text>
+<text x="408.4" y="446" class="bbody">and build receipts</text>
+<text x="587.6" y="378"><tspan class="bnum">04</tspan><tspan class="bname" dx="9">TEST</tspan></text>
+<text x="587.6" y="401" class="bcap">GATE CHECKS</text>
+<text x="587.6" y="426" class="bbody">the runner completed</text>
+<text x="587.6" y="446" class="bbody">and its reports are</text>
+<text x="587.6" y="466" class="bbody">tied to its receipt</text>
+<text x="766.8" y="378"><tspan class="bnum">05</tspan><tspan class="bname" dx="9">REPORT</tspan></text>
+<text x="766.8" y="401" class="bcap">GATE CHECKS</text>
+<text x="766.8" y="426" class="bbody">the report matches</text>
+<text x="766.8" y="446" class="bbody">the sealed verdict</text>
+<path d="M211.5 346V488" stroke="rgba(255,255,255,0.28)"/>
+<path d="M208 368.5L215 373.5L208 378.5Z" fill="#2563eb"/>
+<path d="M209 369.3L215 373.5L209 377.7Z" fill="#ffffff" fill-opacity="0.72"/>
+<path d="M390.5 346V488" stroke="rgba(255,255,255,0.28)"/>
+<path d="M387 368.5L394 373.5L387 378.5Z" fill="#2563eb"/>
+<path d="M388 369.3L394 373.5L388 377.7Z" fill="#ffffff" fill-opacity="0.72"/>
+<path d="M570.5 346V488" stroke="rgba(255,255,255,0.28)"/>
+<path d="M567 368.5L574 373.5L567 378.5Z" fill="#2563eb"/>
+<path d="M568 369.3L574 373.5L568 377.7Z" fill="#ffffff" fill-opacity="0.72"/>
+<path d="M749.5 346V488" stroke="rgba(255,255,255,0.28)"/>
+<path d="M746 368.5L753 373.5L746 378.5Z" fill="#2563eb"/>
+<path d="M747 369.3L753 373.5L747 377.7Z" fill="#ffffff" fill-opacity="0.72"/>
+<text x="32" y="330" class="kickink">THE RUN ONLY MOVES FORWARD</text>
+<text x="408" y="314" class="kick">CLAIM ACCEPTED → NEXT PHASE</text>
+<text x="408" y="330" class="kick">CLAIM REJECTED → SAME PHASE</text>
+<text x="767" y="314" class="kickink">EVIDENCE SEALED</text>
+<text x="767" y="330" class="file">verdict.json</text>
+<path d="M749.5 305V341" stroke="#f8fafc"/>
+<rect x="744.5" y="341" width="10" height="10" fill="#f8fafc"/>
+<rect x="32.5" y="512.5" width="505" height="95" fill="none" stroke="rgba(255,255,255,0.14)"/>
+<text x="52" y="542" class="name">THE RECORD</text>
+<text x="52" y="567"><tspan class="file">control_events.jsonl</tspan><tspan class="body"> — the ledger, written on the host</tspan></text>
+<text x="52" y="587"><tspan class="file">verdict.json</tspan><tspan class="body"> — sealed once, when evidence closes</tspan></text>
+<path d="M582.5 496V617" stroke="#94a3b8"/>
+<path d="M579 617L582.5 624L586 617Z" fill="#94a3b8"/>
+<path d="M761.5 624V503" stroke="#94a3b8"/>
+<path d="M758 503L761.5 496L765 503Z" fill="#94a3b8"/>
+<text x="596" y="567" class="kick">TOOL CALLS</text>
+<text x="596" y="587" class="kick">DOCKER EXEC</text>
+<text x="775" y="567" class="kick">RECEIPTS · ARTIFACTS</text>
+<text x="775" y="587" class="kick">TEST REPORTS</text>
+<rect x="32.5" y="632.5" width="895" height="162" fill="#1e293b" stroke="rgba(255,255,255,0.14)"/>
+<text x="52" y="661" class="ccap">DOCKER CONTAINER · SAG-&lt;PROJECT&gt;</text>
+<path d="M33 677.5H927" stroke="rgba(255,255,255,0.14)"/>
+<path d="M256.5 678V794" stroke="rgba(255,255,255,0.14)"/>
+<path d="M480.5 678V794" stroke="rgba(255,255,255,0.14)"/>
+<path d="M704.5 678V794" stroke="rgba(255,255,255,0.14)"/>
+<text x="52" y="708" class="cname">CHECKOUT</text>
+<text x="52" y="733" class="cpath">/workspace/&lt;project&gt;</text>
+<text x="52" y="753" class="cbody">No directory is mounted</text>
+<text x="52" y="773" class="cbody">from the host.</text>
+<text x="276" y="708" class="cname">TOOLCHAIN</text>
+<text x="276" y="733" class="cbody">JDK, Maven, Gradle</text>
+<text x="276" y="753" class="cbody">or Python</text>
+<text x="276" y="773" class="cbody">installed by the run</text>
+<text x="500" y="708" class="cname">PROJECT COMMANDS</text>
+<text x="500" y="733" class="cpath">mvn · gradle</text>
+<text x="500" y="753" class="cpath">pytest · bash</text>
+<text x="724" y="708" class="cname">EVIDENCE</text>
+<text x="724" y="733" class="cpath">/workspace/.setup_agent/</text>
+<text x="724" y="753" class="cbody">one receipt per runner call</text>
+<text x="724" y="773" class="cpath">verdict.json</text>
+</g>
+</svg>

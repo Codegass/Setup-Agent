@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" role="img" aria-labelledby="t d">
+<title id="t">One record, three views.</title>
+<desc id="d">Reading a run. The record, made of control_events.jsonl, verdict.json, and receipts and container files that count as evidence only when the ledger recorded their exact bytes, feeds two read-only derivations: the trajectory (sag trajectory) and the result card (sag result). Those feed three surfaces: the terminal, the report setup-report-&lt;timestamp&gt;.md, and the Workbench web UI (sag ui). Console logs are never a source.</desc>
+<style>.m{font-family:'Space Mono'}.lab{font-family:'Space Mono';font-weight:700;font-size:10.5px;letter-spacing:0.12em}.nm{font-family:'Space Mono';font-weight:700;font-size:12.5px;letter-spacing:0.12em}.fn{font-family:'Space Mono';font-weight:700;font-size:12.5px}.cmd{font-family:'Space Mono';font-weight:400;font-size:12px}.b{font-family:Inter;font-weight:400;font-size:13px}.b5{font-family:Inter;font-weight:500;font-size:13px}.hl{font-family:'Playfair Display';font-weight:900;font-size:44px;letter-spacing:0.01em}</style>
+<defs><marker id="ah" viewBox="0 0 8 8" refX="7.5" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0.5 L8,4 L0,7.5 z" fill="#8a8aa8"/></marker></defs>
+<rect x="0.5" y="0.5" width="959" height="519" fill="#ffffff" stroke="#e3e3ea"/>
+<text x="32" y="44" class="lab" fill="#2563eb">READING A RUN</text>
+<text x="32" y="92" class="hl" fill="#1a1a2e">One record, three views.</text>
+<text x="32" y="124" class="lab" fill="#8a8aa8">THE RECORD</text>
+<text x="372" y="124" class="lab" fill="#8a8aa8">TWO READ-ONLY DERIVATIONS</text>
+<text x="680" y="124" class="lab" fill="#8a8aa8">THREE SURFACES</text>
+<rect x="32.5" y="138.5" width="299" height="301" fill="#1e293b" stroke="#1e293b"/>
+<text x="52" y="165" class="fn" fill="#f8fafc">control_events.jsonl</text>
+<text x="52" y="187" class="b" fill="#cbd5e1">The ledger. Written on the host,</text>
+<text x="52" y="206" class="b" fill="#cbd5e1">append-only.</text>
+<text x="52" y="225" class="b" fill="#cbd5e1">Every call, result and grading,</text>
+<text x="52" y="244" class="b" fill="#cbd5e1">with each turn’s time and tokens.</text>
+<line x1="33" y1="264.5" x2="331" y2="264.5" stroke="rgba(255,255,255,0.14)"/>
+<text x="52" y="291" class="fn" fill="#f8fafc">verdict.json</text>
+<text x="52" y="313" class="b" fill="#cbd5e1">The result, sealed once</text>
+<text x="52" y="332" class="b" fill="#cbd5e1">when evidence closes.</text>
+<line x1="33" y1="352.5" x2="331" y2="352.5" stroke="rgba(255,255,255,0.28)" stroke-dasharray="4 4"/>
+<text x="52" y="379" class="nm" fill="#f8fafc">RECEIPTS AND CONTAINER FILES</text>
+<text x="52" y="401" class="b" fill="#cbd5e1">Count as evidence only when the ledger</text>
+<text x="52" y="420" class="b" fill="#cbd5e1">recorded their exact bytes.</text>
+<rect x="372.5" y="138.5" width="267" height="301" fill="#ffffff" stroke="#e3e3ea"/>
+<line x1="372" y1="264.5" x2="640" y2="264.5" stroke="#e3e3ea"/>
+<text x="392" y="165" class="nm" fill="#2563eb">01</text>
+<text x="426" y="165" class="nm" fill="#1a1a2e">TRAJECTORY</text>
+<text x="392" y="187" class="b" fill="#4a4a6a">The run as turns: the call, its result,</text>
+<text x="392" y="206" class="b" fill="#4a4a6a">the grading, the time and the tokens.</text>
+<text x="392" y="244" class="cmd" fill="#8a8aa8">sag trajectory</text>
+<text x="392" y="291" class="nm" fill="#2563eb">02</text>
+<text x="426" y="291" class="nm" fill="#1a1a2e">RESULT CARD</text>
+<text x="392" y="313" class="b" fill="#4a4a6a">Seven rows in a fixed order:</text>
+<text x="392" y="340" class="b5" fill="#1a1a2e">CI command<tspan fill="#8a8aa8"> · </tspan>Official CI</text>
+<text x="392" y="359" class="b5" fill="#1a1a2e">Not confirmed by SAG<tspan fill="#8a8aa8"> · </tspan>Run</text>
+<text x="392" y="378" class="b5" fill="#1a1a2e">Summary<tspan fill="#8a8aa8"> · </tspan>Coverage<tspan fill="#8a8aa8"> · </tspan>Report</text>
+<text x="392" y="420" class="cmd" fill="#8a8aa8">sag result</text>
+<rect x="680" y="138" width="248" height="122" fill="#2563eb"/>
+<text x="700" y="165" class="nm" fill="rgba(255,255,255,0.72)">01</text>
+<text x="734" y="165" class="nm" fill="#ffffff">TERMINAL</text>
+<text x="700" y="187" class="b" fill="#ffffff">Turn stream while the run goes,</text>
+<text x="700" y="206" class="b" fill="#ffffff">result block when it ends.</text>
+<rect x="680" y="268" width="248" height="80" fill="#2563eb"/>
+<text x="700" y="291" class="nm" fill="rgba(255,255,255,0.72)">02</text>
+<text x="734" y="291" class="nm" fill="#ffffff">REPORT</text>
+<text x="700" y="313" class="cmd" fill="#ffffff">setup-report-&lt;timestamp&gt;.md</text>
+<text x="700" y="332" class="b" fill="#dbeafe">rendered on the host at run end</text>
+<rect x="680" y="356" width="248" height="84" fill="#2563eb"/>
+<text x="700" y="379" class="nm" fill="rgba(255,255,255,0.72)">03</text>
+<text x="734" y="379" class="nm" fill="#ffffff">WORKBENCH</text>
+<text x="700" y="401" class="b" fill="#ffffff">The local web UI.</text>
+<text x="700" y="420" class="cmd" fill="rgba(255,255,255,0.72)">sag ui</text>
+<line x1="342" y1="289.5" x2="362" y2="289.5" stroke="#8a8aa8" marker-end="url(#ah)"/>
+<line x1="650" y1="289.5" x2="670" y2="289.5" stroke="#8a8aa8" marker-end="url(#ah)"/>
+<line x1="32" y1="464.5" x2="928" y2="464.5" stroke="#e3e3ea"/>
+<text x="32" y="490" class="lab" fill="#8a8aa8">CONSOLE LOGS ARE NEVER A SOURCE.</text>
+</svg>
