@@ -96,6 +96,30 @@ def test_bigtop_repair_is_dependency_valid_and_append_only():
     assert result.repair_routes[0].accepted is True
 
 
+def test_a_session_whose_commit_came_from_a_clone_answer_still_replays(tmp_path):
+    """A guard only, not coverage of the start read: replay reads neither
+    `resolved_commit` nor `clone_path` and replays recorded validator
+    observations instead of grading provision again, so it passed before the
+    2026-11-16 change and must keep passing after it. It keeps a tool answer
+    carrying those keys from ever disturbing a replay."""
+    rows = [
+        json.loads(line)
+        for line in (FIXTURES / "paramiko.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    answer = next(row for row in rows if row.get("kind") == "tool_result")
+    answer["payload"]["result"]["metadata"].update(
+        resolved_commit="a" * 40, clone_path="/workspace/paramiko"
+    )
+    transcript = tmp_path / "clone-answer-commit.jsonl"
+    _write_replay_rows(transcript, rows)
+
+    replayed = ControlReplayRunner.offline(verify_expected=False).run(transcript)
+    original = ControlReplayRunner.offline(verify_expected=False).run(FIXTURES / "paramiko.jsonl")
+
+    assert replayed.unconsumed_events == ()
+    assert replayed.snapshot == original.snapshot
+
+
 def test_paramiko_replay_pairs_six_envelopes_and_counts_historical_rows():
     """Plan 2: the six envelopes and their six results are the contract; the
     two `planner_response` rows are historical bookkeeping, not verification."""

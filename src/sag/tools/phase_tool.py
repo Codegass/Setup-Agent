@@ -24,6 +24,7 @@ from sag.agent.phase_gates import (
     ANALYSIS_FACTS_RECOVERY_CODES,
     ANALYSIS_RECOVERY_FACT,
     JOB_INTEGRITY_FACT,
+    SCOPE_REFUSAL_CODE,
     ClaimDisposition,
     GateControlDisposition,
     GateResult,
@@ -50,7 +51,12 @@ from sag.agent.project_execution_plan import (
 from .base import BaseTool, ToolResult
 
 
+
 class PhaseTool(BaseTool):
+    #: The engine's module-graph proof records for this run, installed by the
+    #: engine that owns this tool. ``None`` asks the survey in full each time.
+    build_graph_proofs = None
+
     def __init__(
         self,
         machine,
@@ -83,9 +89,60 @@ class PhaseTool(BaseTool):
         self._analysis_facts_recovery: Optional[Callable[[], Optional[str]]] = None
         self._analysis_facts_recovery_attempted = False
         self._report_delivery_provider = None
+        self._scope_refusal_allowed: Optional[Callable[[], bool]] = None
+        self._scope_refusal_given = False
 
     def bind_report_delivery(self, provider: Callable[[], Any]) -> None:
         self._report_delivery_provider = provider
+
+    def bind_scope_refusal_allowed(self, provider: Callable[[], bool]) -> None:
+        """Bind the engine's answer to "may a test close still be refused?".
+
+        It is False when the close is driven by the budget or the deadline:
+        the model could not act on what the refusal tells it.
+        """
+
+        self._scope_refusal_allowed = provider
+
+    def _switched_off_refusal(self, claim: PhaseClaim, phase: str, verb: str, gate):
+        """The one refusal of a test close whose own command switched tests off.
+
+        Only an option of the command counts (a skip whose cause is not known
+        never refuses), only a ``done`` claim the gate accepted, and only once
+        per run: the next claim is graded as usual. Like TEST_ATTEMPT_REQUIRED
+        it is a control rejection, but the model owns what comes next, so it
+        opens no repair context, changes no tool schema and forces no action.
+        """
+
+        from sag.agent.skipped_test_goals import by_option_total, refusal_guidance
+
+        if phase != "test" or verb != "done" or self._scope_refusal_given:
+            return None
+        rollup = dict(gate.validated_facts).get("test.stats")
+        decision = rollup.get("switched_off") if isinstance(rollup, dict) else None
+        if not by_option_total(decision):
+            return None
+        allowed = self._scope_refusal_allowed
+        try:
+            if callable(allowed) and not allowed():
+                return None
+        except Exception:
+            return None
+        self._scope_refusal_given = True
+        guidance = refusal_guidance(decision)
+        result = self._rejected_claim_result(
+            claim,
+            code=SCOPE_REFUSAL_CODE,
+            reason=guidance,
+            control_disposition=GateControlDisposition.TERMINAL_CLAIMABLE,
+            blocker_owner="none",
+            validated_facts={"test.switched_off": dict(decision)},
+            # The sentence already names the option and the modules. The gate
+            # record keeps the decision; the model's observation carries the
+            # sentence once and none of the decision's fields.
+            sentence_only=True,
+        )
+        return result
 
     def bind_analysis_facts_recovery(
         self,
@@ -329,8 +386,13 @@ class PhaseTool(BaseTool):
         blocker_owner: str,
         validated_facts: Optional[Dict[str, Any]] = None,
         evidence_refs: Optional[List[str]] = None,
+        sentence_only: bool = False,
     ) -> ToolResult:
-        """One non-prescriptive control rejection for the engine to route."""
+        """One non-prescriptive control rejection for the engine to route.
+
+        With ``sentence_only`` the model's observation is the reason alone:
+        the facts stay in the gate record and are not shown to it.
+        """
 
         gate = GateResult(
             accepted=False,
@@ -347,11 +409,15 @@ class PhaseTool(BaseTool):
             blocker_owner=blocker_owner,
         )
         facts = dict(validated_facts or {})
+        shown: Dict[str, Any] = (
+            {"output": "", "facts": {}, "error_tail_preview": code}
+            if sentence_only
+            else {"output": PhaseTool._rejection_output(reason, facts), "facts": facts}
+        )
         return ToolResult.completed_failure(
-            output=PhaseTool._rejection_output(reason, facts),
+            **shown,
             error=reason,
             error_code=code,
-            facts=facts,
             metadata={
                 "phase": claim.phase,
                 "control_disposition": control_disposition.value,
@@ -588,7 +654,12 @@ class PhaseTool(BaseTool):
         # One question, one computation: the survey is read here at most once
         # (never for a phase that does not ask the test-closure question) and
         # the same resolution grades the requirement and the facts beside it.
-        survey = test_closure_survey(self.run_evidence_state, self.orchestrator, phase=phase)
+        survey = test_closure_survey(
+            self.run_evidence_state,
+            self.orchestrator,
+            phase=phase,
+            proofs=self.build_graph_proofs,
+        )
         required_attempt = required_test_attempt(
             self.run_evidence_state,
             self.orchestrator,
@@ -727,6 +798,10 @@ class PhaseTool(BaseTool):
                     "gate_result": gate.to_metadata(),
                 },
             )
+
+        refusal = self._switched_off_refusal(claim, phase, verb, gate)
+        if refusal is not None:
+            return refusal
 
         if plan_candidate is not None:
             gate = replace(

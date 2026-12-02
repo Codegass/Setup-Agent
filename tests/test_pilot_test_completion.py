@@ -183,3 +183,20 @@ def test_unknown_completion_keeps_its_reason(monkeypatch, archived):
         status["test_execution_reason"]
         == validator._test_execution_receipt_summary(archived["contract"]["expected_cwd"])["reason"]
     )
+
+
+def test_a_log_read_in_part_proves_no_completed_test_scope(archived):
+    # The same receipt and output prove the scope; the same output marked as
+    # read in part (its hash rebound, so only the truncation differs) does not.
+    from sag.runtime.job_log import omission_line
+
+    c = archived
+    observer = c["observer"]
+    assert observer.completed_test_scope(c["contract"], c["receipt"], c["output"]) is not None
+
+    truncated = c["output"] + "\n" + omission_line(533_011_304) + "\n"
+    receipt = {
+        **c["receipt"],
+        "output_content_hash": hashlib.sha256(truncated.encode()).hexdigest(),
+    }
+    assert observer.completed_test_scope(c["contract"], receipt, truncated) is None

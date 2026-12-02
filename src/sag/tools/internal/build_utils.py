@@ -29,7 +29,9 @@ def preserved_build_log(
     """Keep the primary output ref complete, with durable job provenance.
 
     Only model-facing previews may be shortened. A job path is an additional
-    locator, not permission to replace the ref's bytes with an excerpt.
+    locator, not permission to replace the ref's bytes with an excerpt. A log
+    read in part (``result["log_truncated"]``) is stored as read and marked
+    truncated, with the full log's real size.
     """
 
     text = str(output or "")
@@ -45,11 +47,23 @@ def preserved_build_log(
     if not (poll_ref or log_path):
         return text, {}
 
-    metadata: Dict[str, Any] = {
-        "full_log_bytes": len(encoded),
-        "full_log_sha256": hashlib.sha256(encoded).hexdigest(),
-        "output_storage_truncated": False,
-    }
+    log_size = result.get("log_size_bytes")
+    if result.get("log_truncated") and type(log_size) is int and log_size >= 0:
+        # The text is the log's head and tail around a line stating what was
+        # not read (`sag.runtime.job_log`): its size and hash are the stored
+        # copy's, never the full log's, whose hash was never read.
+        metadata: Dict[str, Any] = {
+            "full_log_bytes": log_size,
+            "output_storage_truncated": True,
+            "stored_bytes": len(encoded),
+            "stored_sha256": hashlib.sha256(encoded).hexdigest(),
+        }
+    else:
+        metadata = {
+            "full_log_bytes": len(encoded),
+            "full_log_sha256": hashlib.sha256(encoded).hexdigest(),
+            "output_storage_truncated": False,
+        }
     if poll_ref:
         metadata["full_log_ref"] = poll_ref
     if log_path:

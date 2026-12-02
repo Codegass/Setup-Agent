@@ -61,7 +61,13 @@ from sag.agent.evidence_records import (
     decode_named_json_record_stream,
     execute_named_json_file_stream,
 )
-from sag.runtime.container_io import read_container_prefix, read_container_text
+from sag.runtime.container_io import (
+    read_container_prefix,
+    PREFIX_BATCH_FILES,
+    read_container_prefix_batch,
+    read_container_prefixes,
+    read_container_text,
+)
 from sag.utils.container_io import (
     WRITE_COMPARE_CONFLICT,
     compare_publish_container_text_atomic,
@@ -321,13 +327,29 @@ def discover_document_map(
         sha = _probe_target_sha(execute, root)
     entries: List[DocumentMapEntry] = []
     total_bytes = 0
+    # Files are fetched several per command, one command at a time, and only
+    # as far as the total budget would have read them one by one. A batch
+    # holds at most MAX_FILE_BYTES of content before any file it opens, so
+    # when it is asked with at least two files' worth of budget left, every
+    # file it opens still has a whole MAX_FILE_BYTES of budget: it is a file
+    # the one-by-one loop reads, under the same bound. A file a batch could
+    # not answer, and every file once less than two files' worth of budget is
+    # left, is read on its own as before.
+    batched: Dict[int, Optional[Tuple[bytes, bool]]] = {}
     for position, (path, realpath) in enumerate(contained):
         remaining_bytes = MAX_TOTAL_BYTES - total_bytes
         if remaining_bytes <= 0:
             for remaining, _ in contained[position:]:
                 conflicts[remaining] = "over_budget"
             break
-        source = _read_head(execute, path, max_bytes=min(MAX_FILE_BYTES, remaining_bytes))
+        if position not in batched and remaining_bytes >= 2 * MAX_FILE_BYTES:
+            batched.update(_prefetch_batch(execute, contained, position))
+        source = _read_head(
+            execute,
+            path,
+            max_bytes=min(MAX_FILE_BYTES, remaining_bytes),
+            prefetched=batched.pop(position, None) if remaining_bytes >= MAX_FILE_BYTES else None,
+        )
         if source is None:
             conflicts[path] = "unreadable"
             continue
@@ -534,11 +556,20 @@ def _read_head(
     path: str,
     *,
     max_bytes: Optional[int] = None,
+    prefetched: Optional[Tuple[bytes, bool]] = None,
 ) -> Optional[Tuple[str, bytes, bool]]:
-    """Read and index a bounded UTF-8 prefix, retaining its exact byte extent."""
+    """Read and index a bounded UTF-8 prefix, retaining its exact byte extent.
+
+    ``prefetched`` is a batched read's answer for this path under the same
+    bound; without one the file is read on its own.
+    """
     try:
-        raw, truncated = read_container_prefix(
-            execute, path, max_bytes=MAX_FILE_BYTES if max_bytes is None else max_bytes
+        raw, truncated = (
+            prefetched
+            if prefetched is not None
+            else read_container_prefix(
+                execute, path, max_bytes=MAX_FILE_BYTES if max_bytes is None else max_bytes
+            )
         )
         try:
             text = raw.decode("utf-8")
@@ -555,11 +586,95 @@ def _read_head(
         return None
 
 
+def _prefetch_heads(
+    execute: Callable[..., Optional[Mapping[str, Any]]],
+    paths: Sequence[str],
+    max_bytes: Optional[Sequence[int]] = None,
+) -> List[Optional[Tuple[bytes, bool]]]:
+    """Batched prefix reads of ``paths`` (None where a file must be read alone)."""
+    if not paths:
+        return []
+    limits = list(max_bytes) if max_bytes is not None else [MAX_FILE_BYTES] * len(paths)
+    try:
+        return read_container_prefixes(
+            execute, list(zip(paths, limits)), batch_bytes=MAX_FILE_BYTES
+        )
+    except Exception as exc:
+        logger.debug(f"batched document reads unavailable: {exc}")
+        return [None] * len(paths)
+
+
+def _prefetch_batch(
+    execute: Callable[..., Optional[Mapping[str, Any]]],
+    contained: Sequence[Tuple[str, str]],
+    position: int,
+) -> Dict[int, Optional[Tuple[bytes, bool]]]:
+    """One batched command from ``contained[position]`` on, at the per-file bound.
+
+    The answers by position: None where a file must be read alone. The batch
+    holds at most MAX_FILE_BYTES of content, or one file.
+    """
+    requests = [(path, MAX_FILE_BYTES) for path, _ in contained[position:]]
+    try:
+        frames, consumed = read_container_prefix_batch(
+            execute, requests[:PREFIX_BATCH_FILES], batch_bytes=MAX_FILE_BYTES
+        )
+    except Exception as exc:
+        logger.debug(f"batched document reads unavailable: {exc}")
+        return {position: None}
+    return {position + offset: frame for offset, frame in enumerate(frames[:consumed])}
+
+
+def entry_read_bound(entry: Any) -> Optional[int]:
+    """The byte bound ``read_entry_text`` reads ``entry`` under, or None when it reads nothing."""
+    path = _field(entry, "path")
+    if not path:
+        return None
+    indexed_bytes = (
+        entry.get("indexed_bytes")
+        if isinstance(entry, Mapping)
+        else getattr(entry, "indexed_bytes", None)
+    )
+    content_truncated = (
+        entry.get("content_truncated")
+        if isinstance(entry, Mapping)
+        else getattr(entry, "content_truncated", None)
+    )
+    if indexed_bytes is not None and (
+        type(indexed_bytes) is not int
+        or not 0 <= indexed_bytes <= MAX_FILE_BYTES
+        or type(content_truncated) is not bool
+    ):
+        return None
+    if indexed_bytes is None and content_truncated is not None:
+        return None
+    return MAX_FILE_BYTES if indexed_bytes is None else indexed_bytes
+
+
+def prefetch_entry_texts(
+    execute: Callable[..., Optional[Mapping[str, Any]]],
+    entries: Sequence[Any],
+) -> List[Optional[Tuple[bytes, bool]]]:
+    """Batched reads for ``read_entry_text(..., prefetched=...)``, one per entry."""
+    wanted = [(position, entry_read_bound(entry)) for position, entry in enumerate(entries)]
+    asked = [(position, bound) for position, bound in wanted if bound is not None]
+    answers: List[Optional[Tuple[bytes, bool]]] = [None] * len(entries)
+    fetched = _prefetch_heads(
+        execute,
+        [_field(entries[position], "path") for position, _ in asked],
+        [bound for _, bound in asked],
+    )
+    for (position, _), answer in zip(asked, fetched):
+        answers[position] = answer
+    return answers
+
+
 def read_entry_text(
     execute: Callable[..., Optional[Mapping[str, Any]]],
     entry: Any,
     *,
     complete_lines_only: bool = False,
+    prefetched: Optional[Tuple[bytes, bool]] = None,
 ) -> Optional[str]:
     """The indexed text of one map entry, under the SAME budget discovery used.
 
@@ -603,7 +718,7 @@ def read_entry_text(
         return None
     if indexed_bytes is None and content_truncated is not None:
         return None
-    source = _read_head(execute, path, max_bytes=indexed_bytes)
+    source = _read_head(execute, path, max_bytes=indexed_bytes, prefetched=prefetched)
     if source is None:
         return None
     text, raw, truncated = source

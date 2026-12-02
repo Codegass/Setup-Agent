@@ -42,6 +42,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, 
 from loguru import logger
 
 from sag.runtime.container_io import resolve_control_execute
+from sag.runtime.job_log import JobLog, read_job_log, truncated_scope_omission
 from sag.utils.container_io import (
     WRITE_COMPARE_CONFLICT,
     compare_publish_container_text_atomic,
@@ -1254,6 +1255,39 @@ def settle_open_obligations(
     return list(reconcile_job_obligations(orchestrator, obligations=obligations).settlements)
 
 
+def note_terminal_exit(orchestrator: Any, obligation: Mapping[str, Any], exit_code: int) -> None:
+    """A detached build that exited non-zero ends the hold on its JDK.
+
+    The JDK it ran on is the one its dispatch recorded. The hold belongs to
+    the container, so a build an earlier command in it left running counts
+    too. A build whose log shows Maven's own version contract ended it is
+    not recorded, by the same reading the Maven tool and the build facade
+    use (`maven_version_contract_ended_build`); a log that cannot be read
+    is no such showing. Never raises.
+    """
+    try:
+        from sag.tools.internal.java_hold import record_build_without_success
+        from sag.tools.internal.maven_version_refusal import (
+            maven_version_contract_ended_build,
+        )
+
+        if exit_code == 0:
+            return
+        major = (obligation.get("effective_jdk") or {}).get("major")
+        if not major:
+            return
+        try:
+            log = _read_complete_log(orchestrator, obligation.get("log_path")) or ""
+        except Exception as exc:
+            logger.debug(f"detached build log unreadable for the JDK hold: {exc}")
+            log = ""
+        if maven_version_contract_ended_build(log):
+            return
+        record_build_without_success(orchestrator, major)
+    except Exception as exc:  # the hold never breaks reconciliation
+        logger.debug(f"JDK hold not updated from a detached exit: {exc}")
+
+
 def reconcile_job_obligations(
     orchestrator: Any,
     obligations: Optional[Sequence[Mapping[str, Any]]] = None,
@@ -1352,6 +1386,7 @@ def reconcile_job_obligations(
                 if not write_obligation(execute, obligation):
                     integrity.append(f"{job_id}:terminal_observation_unpersisted")
                     continue
+                note_terminal_exit(orchestrator, obligation, int(exit_observation.exit_code))
                 terminal_observations.append(
                     TerminalObservation(
                         job_id=job_id,
@@ -1640,8 +1675,15 @@ def _settle_one(
     tool = _text(obligation.get("tool"))
     before = dict(obligation.get("before") or {})
     after = snapshot_reports(execute, [working_directory])
-    log = _read_complete_log(orchestrator, obligation.get("log_path"))
-    module_outcomes, cached_roots = _parse_outcomes(tool, log or "", working_directory)
+    job_log = _read_job_log(orchestrator, obligation.get("log_path"), with_scope=True)
+    log = job_log.text if job_log is not None else None
+    # What the module-list parsers read: the whole log, or for a truncated
+    # one its scope lines and tail (`job_log.JobLog.scope_text`). When that
+    # could not be read, no list is recorded and the receipt says why; the
+    # cached report roots are then none, which can only under-claim.
+    scope = job_log.scope_text if job_log is not None else None
+    scope_lost = bool(job_log is not None and job_log.truncated and scope is None)
+    module_outcomes, cached_roots = _parse_outcomes(tool, scope or "", working_directory)
 
     # Attribution (spec §3.2). The window is this job's own `before` against
     # its own `after`, and the one real caveat is INTERVENING work: another
@@ -1681,12 +1723,27 @@ def _settle_one(
         test_disposition=sealed_test_disposition_status(orchestrator),
     )
 
-    if tool == "maven":
+    if tool == "maven" and not scope_lost:
         from sag.tools.internal.maven_tool import _reactor_receipt_fields
 
-        reactor_fields = _reactor_receipt_fields(log)
+        # The scope check needs every project header and the summary; the
+        # scope text of a truncated log holds both.
+        reactor_fields = _reactor_receipt_fields(scope)
         module_outcomes = reactor_fields.pop("module_outcomes")
         harvested.update(reactor_fields)
+    elif scope_lost:
+        # Task rows and project headers are spread over the whole log: a list
+        # read from its head and tail would name only some modules, so none is
+        # recorded and the receipt says why, whether or not any row was read.
+        module_outcomes = []
+        harvested["declared_omissions"] = [
+            *(
+                entry
+                for entry in harvested.get("declared_omissions") or ()
+                if entry.get("field") != "module_outcomes"
+            ),
+            truncated_scope_omission(),
+        ]
 
     metadata = record_invocation(
         execute,
@@ -1713,6 +1770,7 @@ def _settle_one(
         **harvested,
         cached_report_roots=cached_roots,
         excluded_claimed_paths=len(excluded),
+        job_log_path=_text(obligation.get("log_path")) or None,
     )
     persisted_id = _text((metadata or {}).get("receipt_id"))
     if persisted_id:
@@ -2070,12 +2128,27 @@ def _requirements_view(obligation: Mapping[str, Any]) -> Dict[str, Any]:
 
 
 def _read_complete_log(orchestrator: Any, log_path: Any) -> Optional[str]:
-    """The job's COMPLETE log, untruncated.
+    """The job's log, untruncated up to `job_log.LIMIT_BYTES`.
 
     Same reason `collect_detached_result` reads it untruncated: the analysis
     is parsed by regex and never reaches the model's context, and the
     orchestrator's emergency truncation would gut the middle of it — which is
-    where a reactor summary lives.
+    where a reactor summary lives. A larger log is read as its head and tail
+    around a line stating what was not read; see `_read_job_log`.
+    """
+    job_log = _read_job_log(orchestrator, log_path)
+    return job_log.text if job_log is not None else None
+
+
+def _read_job_log(
+    orchestrator: Any, log_path: Any, *, with_scope: bool = False
+) -> Optional[JobLog]:
+    """The job's log as `read_job_log` reads it; None when it cannot be read.
+
+    The same bytes every time for the same file, so a receipt's output hash
+    and a later `read_settled_job_output` agree. ``with_scope`` is for the one
+    reader here that parses module lists (settlement); the scope pass reads
+    the whole log again, so no other reader pays for it.
     """
     path = _text(log_path)
     if not path:
@@ -2083,16 +2156,10 @@ def _read_complete_log(orchestrator: Any, log_path: Any) -> Optional[str]:
     execute = resolve_control_execute(orchestrator)
     if not callable(execute):
         return None
-    command = f"cat {shlex.quote(path)}"
-    try:
-        try:
-            result = execute(command, workdir=None, timeout=120, truncate_output=False) or {}
-        except TypeError:
-            result = execute(command) or {}
-    except Exception as exc:
-        logger.debug(f"job log {path} unreadable: {exc}")
-        return None
-    return str(result.get("output") or "") if _succeeded(result) else None
+    job_log = read_job_log(execute, path, succeeded=_succeeded, with_scope=with_scope)
+    if job_log is None:
+        logger.debug(f"job log {path} unreadable")
+    return job_log
 
 
 def read_settled_job_output(orchestrator: Any, receipt: Mapping[str, Any]) -> Optional[str]:

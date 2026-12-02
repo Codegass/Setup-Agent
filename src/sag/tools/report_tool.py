@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Tuple, ca
 from loguru import logger
 
 from sag import __version__
+from sag.runtime.overlay_stretch import in_overlay_stretch
 from sag.agent.context_manager import TaskStatus
 from sag.case_census import census_from_catalog_summary
 from sag.evidence import (
@@ -282,6 +283,7 @@ class ReportTool(BaseTool):
             raise ValueError(f"Unsupported report workflow mode: {workflow_mode}")
         self.workflow_mode = "legacy" if workflow_mode == "run_task" else workflow_mode
 
+    @in_overlay_stretch()
     def execute(
         self,
         action: str = "generate",
@@ -4783,17 +4785,19 @@ with open(lock_path,"a+b") as lock:
             return None
 
         tests: dict = {}
-        for m in modules:
-            try:
-                parsed = validator.parse_module_test_reports(
-                    f"{project_dir}/{m['path']}" if m["path"] != "." else project_dir,
-                    m.get("report_dirs") or [],
-                )
-            except Exception as exc:
-                logger.debug(f"parse_module_test_reports failed for {m.get('path')}: {exc}")
-                parsed = {}
+        from sag.agent.module_coverage import _parse_reports
+
+        wanted = [
+            (
+                m["path"],
+                f"{project_dir}/{m['path']}" if m["path"] != "." else project_dir,
+                m.get("report_dirs") or [],
+            )
+            for m in modules
+        ]
+        for (path, _dir, _dirs), parsed in zip(wanted, _parse_reports(validator, wanted)):
             if parsed:
-                tests[m["path"]] = parsed
+                tests[path] = parsed
 
         reactor_status = self._reactor_status_from_history(test_history)
 

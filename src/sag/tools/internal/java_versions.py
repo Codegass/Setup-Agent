@@ -270,7 +270,6 @@ LTS_JAVA_MAJORS = (8, 11, 17, 21, 25)
 _JAVAC_NEWEST_JDK_FOR_LEVEL = ((5, 8), (6, 11), (7, 19))
 
 JAVA_CHOICE_BASIS_TEXT = {
-    "active-jdk": "the active JDK lies inside the declared range",
     "ci-workflow": "the newest LTS the project's CI builds and tests on",
     "version-file": "the version the repository's Java version file names",
     "newest-lts-in-range": "newest LTS in the declared range",
@@ -374,12 +373,12 @@ def choose_java_major(
     *,
     ci_majors: Optional[Any] = None,
     version_file_major: Optional[Any] = None,
-    active_version: Optional[str] = None,
     observed_major: Optional[str] = None,
 ) -> JavaChoice:
     """The JDK to use for a build: the CI's newest LTS, not the lowest allowed.
 
-    In order: an active JDK inside the declared range is kept; else the
+    The choice never depends on the JDK that happens to be active: it is the
+    one the build is held on (`java_hold`). In order: the
     newest LTS among the majors the project's CI builds and tests on that lie
     inside the range (the newest of them when none is an LTS; every CI major
     when the range is unknown or a declaration is unresolved); else the
@@ -399,9 +398,6 @@ def choose_java_major(
     bound = java_requirements_range(requirements, observed_major=observed_major)
     if bound is not None and bound.empty:
         return JavaChoice(None, None)
-    active = _java_version_tuple(active_version)
-    if bound is not None and active is not None and bound.contains(active):
-        return JavaChoice(str(active[0]), "active-jdk")
     unresolved = bool(requirements.get("unresolved"))
     ci = _majors(ci_majors)
     if bound is not None and not unresolved:
@@ -512,13 +508,31 @@ def maven_java_requirements(
     disabled_profiles: frozenset[str] = frozenset(),
     enabled_profiles: frozenset[str] = frozenset(),
     runtime_version: str | None = None,
+    activation: Any = None,
 ) -> Dict[str, Any]:
     """Preserve declared runtime bounds and compiler requirements with their source.
 
-    Explicit selections and simple JDK-only activation can be resolved.
-    Other activation, remote parents, toolchain selection and arbitrary
-    interpolation remain explicit unresolved facts.
+    Each profile's activation is evaluated as Maven evaluates it
+    (`maven_profile_activation`), from what is known about the build:
+    ``activation`` (a `MavenActivationFacts`) when the caller holds the build
+    command, else only the explicit selections and the JDK given here. A
+    profile whose activation cannot be evaluated, remote parents, toolchain
+    selection and arbitrary interpolation remain explicit unresolved facts;
+    with ``activation`` given, ``unresolved_reasons`` says for each open
+    profile which fact was missing.
     """
+    from .maven_profile_activation import (
+        ACTIVE,
+        INACTIVE,
+        MavenActivationFacts,
+        decide_pom_profiles,
+    )
+
+    facts = activation or MavenActivationFacts(
+        java_version=runtime_version,
+        enabled_profiles=frozenset(enabled_profiles),
+        disabled_profiles=frozenset(disabled_profiles),
+    )
     result: Dict[str, Any] = {
         "runtime": [],
         "compiler_release": None,
@@ -526,6 +540,7 @@ def maven_java_requirements(
         "compiler_toolchain": False,
         "unresolved": [],
     }
+    reasons: Dict[str, str] = {}
     for content, location in poms:
         try:
             root = ET.fromstring(content)
@@ -536,31 +551,23 @@ def maven_java_requirements(
             element.tag = element.tag.rsplit("}", 1)[-1]
         profiles = root.find("./profiles")
         active_profiles = []
+        open_reasons: Dict[int, str] = {}
         if profiles is not None:
-            for profile in list(profiles):
-                name = (profile.findtext("id") or "").strip()
-                activation = profile.find("activation")
-                applies = None
-                if name in enabled_profiles:
-                    applies = True
-                elif (
-                    runtime_version
-                    and activation is not None
-                    and [e.tag for e in activation] == ["jdk"]
-                ):
-                    raw = (activation.findtext("jdk") or "").strip()
-                    # Maven's bare JDK activation is a prefix, unlike an
-                    # Enforcer lower bound. Qualified/compound values stay unknown.
-                    if raw.startswith(("[", "(")):
-                        applies = java_constraint_matches(raw, runtime_version)
-                    elif re.fullmatch(r"!?\d+(?:\.\d+)*", raw):
-                        applies = runtime_version.startswith(raw.lstrip("!"))
-                        if raw.startswith("!"):
-                            applies = not applies
-                if name in disabled_profiles or applies is False:
+            members = [profile for profile in list(profiles) if profile.tag == "profile"]
+            decisions = decide_pom_profiles(
+                members,
+                facts,
+                basedir=location.rsplit("/", 1)[0] if "/" in location else None,
+                has_modules=_pom_builds_modules(root),
+            )
+            for profile in members:
+                decision = decisions[id(profile)]
+                if decision.state == INACTIVE:
                     profiles.remove(profile)
-                elif applies is True:
+                elif decision.state == ACTIVE:
                     active_profiles.append(profile)
+                else:
+                    open_reasons[id(profile)] = decision.reason
         # Resolve only one local, unconditional literal property. This covers
         # <release>${javaVersion}</release> without implementing Maven's model
         # interpolation or guessing which profile/parent supplies a value.
@@ -593,9 +600,10 @@ def maven_java_requirements(
                 )
         for profile in root.findall("./profiles/profile"):
             if profile not in active_profiles and _profile_declares_java_requirement(profile):
-                result["unresolved"].append(
-                    f"{location}:profile_activation:{profile.findtext('id') or 'unknown'}"
-                )
+                entry = f"{location}:profile_activation:{profile.findtext('id') or 'unknown'}"
+                result["unresolved"].append(entry)
+                if open_reasons.get(id(profile)):
+                    reasons[entry] = open_reasons[id(profile)]
             elif profile in active_profiles and any(
                 element.tag in {"compilerArgs", "compilerArgument", "compilerArguments"}
                 and _compiler_args_may_select_java(element)
@@ -662,7 +670,368 @@ def maven_java_requirements(
             for plugin in root.iter("plugin")
         ):
             result["compiler_toolchain"] = True
+    if activation is not None:
+        result["unresolved_reasons"] = reasons
     return result
+
+
+def _pom_builds_modules(root: ET.Element) -> bool:
+    """Whether a POM's build may have modules, which inherit its profiles."""
+    if (root.findtext("packaging") or "jar").strip() == "pom":
+        return True
+    return any(element.tag == "module" for element in root.iter())
+
+
+def requirements_kept_open(requirements: Any, reason: str) -> Any:
+    """The survey's own reading, with ``reason`` given for each profile it left
+    open: the run's reader stopped before it could evaluate any of them."""
+    if not isinstance(requirements, dict) or not requirements.get("unresolved"):
+        return requirements
+    entries = [
+        str(item) for item in requirements["unresolved"] if ":profile_activation:" in str(item)
+    ]
+    if entries:
+        from loguru import logger
+
+        logger.info(
+            f"The Java requirement's open profiles were not evaluated from the last Maven "
+            f"build: {reason}"
+        )
+    kept = dict(requirements)
+    kept["unresolved_reasons"] = {entry: reason for entry in entries}
+    return kept
+
+
+_MAVEN_CONFIG_NAMES = ("maven.config", "jvm.config")
+_MAVEN_CONFIG_MARKER = "__SAG_MAVEN_CONFIG_STATE__"
+_MAVEN_CONTEXT_MARKER = "__SAG_MAVEN_CONTEXT__"
+_MAVEN_CONTEXT_END = "__SAG_MAVEN_CONTEXT_END__"
+# Variables the Maven launcher or the JVM reads, which can add -P, -D or a
+# settings file to every build without the command naming them.
+_MAVEN_ENVIRONMENT = ("MAVEN_ARGS", "MAVEN_OPTS", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")
+
+
+def _inside(path: str, root: str) -> bool:
+    import posixpath
+
+    path, root = posixpath.normpath(path), posixpath.normpath(root)
+    return path == root or path.startswith(root.rstrip("/") + "/")
+
+
+def _maven_launcher_directory(orchestrator, start: str) -> tuple[bool, Optional[str]]:
+    """(whether it could be read, the directory whose `.mvn` Maven reads or None).
+
+    Maven looks for `.mvn` from the build's launcher directory upward and
+    uses the first directory that has one.
+    """
+    import posixpath
+    import shlex
+
+    current = posixpath.normpath(start)
+    while True:
+        try:
+            result = orchestrator.execute_command(
+                f"test -d {shlex.quote(posixpath.join(current, '.mvn'))}"
+            )
+        except Exception:
+            return False, None
+        if not isinstance(result, dict):
+            return False, None
+        if result.get("success"):
+            return True, current
+        if result.get("exit_code") != 1:
+            return False, None
+        parent = posixpath.dirname(current)
+        if parent == current:
+            return True, None
+        current = parent
+
+
+def _maven_config_states(orchestrator, root: str, launcher: str, target_sha: str):
+    """For each `.mvn` config file: (present now, tracked at the pinned commit,
+    the same bytes as there), or None when that could not be read."""
+    import posixpath
+    import shlex
+
+    lines = []
+    for name in _MAVEN_CONFIG_NAMES:
+        relative = posixpath.relpath(posixpath.join(launcher, ".mvn", name), root)
+        quoted = shlex.quote(relative)
+        object_name = shlex.quote(f"{target_sha}:./{relative}")
+        lines.append(
+            f"if git cat-file -e {object_name} 2>/dev/null; then t=tracked; else t=untracked; fi; "
+            f"if test -e {quoted}; then p=present; else p=absent; fi; "
+            f"if [ $t = tracked ] && [ $p = present ] && "
+            f"git diff --quiet {shlex.quote(target_sha)} -- {quoted} 2>/dev/null; "
+            f"then s=same; else s=differs; fi; "
+            f"printf '{_MAVEN_CONFIG_MARKER} %s %s %s %s\\n' {shlex.quote(name)} $t $p $s"
+        )
+    command = f"cd {shlex.quote(root)} && {{ " + "; ".join(lines) + "; }"
+    try:
+        result = orchestrator.execute_command(command)
+    except Exception:
+        return None
+    if not isinstance(result, dict) or not result.get("success"):
+        return None
+    states = {}
+    for line in str(result.get("output") or "").splitlines():
+        words = line.split()
+        if len(words) == 5 and words[0] == _MAVEN_CONFIG_MARKER and words[1] in _MAVEN_CONFIG_NAMES:
+            states[words[1]] = (
+                words[3] == "present",
+                words[2] == "tracked",
+                words[4] == "same",
+            )
+    return states if set(states) == set(_MAVEN_CONFIG_NAMES) else None
+
+
+def _maven_context_gap(orchestrator, executable: Optional[str]) -> str:
+    """Why settings files or environment variables may add to the build's
+    profile selection or properties, in plain words, or "" when none does.
+
+    Read: the user settings files of the container's homes, the global
+    settings of the Maven the build ran (and of `MAVEN_HOME`, `M2_HOME` and
+    the wrapper's downloads), and the variables in `_MAVEN_ENVIRONMENT` from
+    the container and from the run's environment overlay. A settings file
+    matters only when it selects or defines profiles.
+    """
+    import base64
+    import posixpath
+    import shlex
+
+    from sag.runtime.container_io import read_container_text
+
+    globals_ = []
+    if executable and executable.startswith("/") and posixpath.basename(executable) == "mvn":
+        globals_.append(
+            posixpath.join(posixpath.dirname(posixpath.dirname(executable)), "conf", "settings.xml")
+        )
+    candidates = " ".join(
+        [
+            '"$HOME/.m2/settings.xml"',
+            "/root/.m2/settings.xml",
+            "/home/*/.m2/settings.xml",
+            '"${MAVEN_HOME:-/nonexistent}/conf/settings.xml"',
+            '"${M2_HOME:-/nonexistent}/conf/settings.xml"',
+            *(shlex.quote(path) for path in globals_),
+        ]
+    )
+    command = (
+        f"printf '{_MAVEN_CONTEXT_MARKER}\\n'; "
+        f"for f in {candidates}; do [ -f \"$f\" ] && printf 'settings %s\\n' \"$f\"; done; "
+        "for h in \"$HOME\" /root /home/*; do [ -d \"$h/.m2/wrapper/dists\" ] && "
+        "find \"$h/.m2/wrapper/dists\" -maxdepth 6 -path '*/conf/settings.xml' -type f "
+        "-exec printf 'settings %s\\n' {} \\; ; done 2>/dev/null; "
+        f"for v in {' '.join(_MAVEN_ENVIRONMENT)}; do eval \"x=\\${{$v-}}\"; "
+        "[ -n \"$x\" ] && printf 'env %s %s\\n' \"$v\" \"$(printf %s \"$x\" | base64 | tr -d '\\n')\"; done; "
+        f"printf '{_MAVEN_CONTEXT_END}\\n'"
+    )
+    unread = "what the build's settings files and environment add could not be read"
+    try:
+        result = orchestrator.execute_command(command)
+    except Exception:
+        return unread
+    output = str((result or {}).get("output") or "") if isinstance(result, dict) else ""
+    lines = output.splitlines()
+    if (
+        not isinstance(result, dict)
+        or not result.get("success")
+        or _MAVEN_CONTEXT_MARKER not in lines
+        or _MAVEN_CONTEXT_END not in lines
+    ):
+        return unread
+    environment: Dict[str, str] = {}
+    settings: list = []
+    for line in lines:
+        kind, _, rest = line.partition(" ")
+        if kind == "settings" and rest:
+            settings.append(rest)
+        elif kind == "env" and rest:
+            name, _, encoded = rest.partition(" ")
+            try:
+                environment[name] = base64.b64decode(encoded).decode("utf-8")
+            except Exception:
+                return unread
+    try:
+        from sag.runtime.env_overlay import EnvOverlayStore
+
+        overlay = EnvOverlayStore(orchestrator).inspect()
+    except Exception:
+        return unread
+    # `inspect` answers an overlay it could not load with an empty one and
+    # warnings; that is not an overlay that sets nothing.
+    if not isinstance(overlay, dict) or overlay.get("warnings"):
+        return unread
+    for tool in (overlay.get("tools") or {}).values():
+        active = (tool or {}).get("active")
+        candidate = ((tool or {}).get("candidates") or {}).get(active) or {}
+        for name, value in (candidate.get("env") or {}).items():
+            if name in _MAVEN_ENVIRONMENT and str(value).strip():
+                environment.setdefault(name, str(value))
+    for name in _MAVEN_ENVIRONMENT:
+        value = environment.get(name, "").strip()
+        if not value:
+            continue
+        if name == "MAVEN_ARGS":
+            return "the environment variable MAVEN_ARGS adds arguments to the build, which SAG does not read"
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            words = value.split()
+        if any(word.startswith(("-D", "@")) for word in words):
+            return f"the environment variable {name} sets system properties, which SAG does not read"
+    for path in dict.fromkeys(settings):
+        try:
+            text = read_container_text(orchestrator, path, exact_bytes=True)
+            parsed = ET.fromstring(text) if text else None
+        except Exception:
+            return f"the settings file '{path}' could not be read"
+        if parsed is None:
+            continue
+        for element in parsed.iter():
+            element.tag = element.tag.rsplit("}", 1)[-1]
+        if parsed.findall("./activeProfiles/activeProfile") or parsed.findall(
+            "./profiles/profile"
+        ):
+            return f"the settings file '{path}' selects or defines profiles, which SAG does not read"
+    return ""
+
+
+def _maven_activation_facts(
+    orchestrator,
+    root: str,
+    target_sha: str,
+    *,
+    runtime_version,
+    disabled_profiles,
+    enabled_profiles,
+    command_properties,
+    launcher_dir: Optional[str] = None,
+    executable: Optional[str] = None,
+):
+    """(What the build knew when Maven decided the root POM's profiles, "")
+    or (None, why that is not known in full).
+
+    The command's own ``-P`` and ``-D``, what `.mvn/maven.config` adds to
+    them, the system properties `.mvn/jvm.config` sets, and the JDK the
+    build's dispatch probe named. The two config files count only when they
+    hold the pinned commit's bytes (a file changed or removed since may not
+    be the one the build read), and only when nothing SAG does not read can
+    add to the selection: a settings file with profiles, or an environment
+    variable (`_maven_context_gap`).
+    """
+    import posixpath
+    import shlex
+
+    from sag.runtime.container_io import read_container_text
+
+    from .maven_profile_activation import (
+        MavenActivationFacts,
+        maven_command_properties,
+        maven_config_arguments,
+        maven_config_profiles,
+        maven_settings_option,
+    )
+
+    normalized_root = posixpath.normpath(root)
+    start = posixpath.normpath(launcher_dir or root)
+    if not _inside(start, normalized_root):
+        return None, "the last Maven build was launched from outside the project root"
+    readable, launcher = _maven_launcher_directory(orchestrator, start)
+    if not readable:
+        return None, "whether the build has a .mvn directory could not be read"
+    if launcher is not None and not _inside(launcher, normalized_root):
+        return None, "the .mvn directory Maven reads lies above the project root"
+    user = dict(command_properties)
+    system: Dict[str, str] = {}
+    enabled, disabled = set(enabled_profiles), set(disabled_profiles)
+    if launcher is not None:
+        states = _maven_config_states(orchestrator, normalized_root, launcher, target_sha)
+        if states is None:
+            return None, "whether the .mvn config files are the pinned commit's could not be read"
+        for name in _MAVEN_CONFIG_NAMES:
+            present, tracked, same = states[name]
+            label = f"'.mvn/{name}'"
+            if not present:
+                if tracked:
+                    return None, f"{label} was removed after the pinned commit"
+                continue
+            if not (tracked and same):
+                return None, f"{label} differs from the pinned commit"
+            try:
+                text = read_container_text(
+                    orchestrator, posixpath.join(launcher, ".mvn", name), exact_bytes=True
+                )
+            except Exception:
+                return None, f"{label} could not be read"
+            if not text:
+                continue
+            arguments = maven_config_arguments(text)
+            if arguments is None:
+                return None, f"{label} could not be read"
+            defined = maven_command_properties(
+                arguments, bare_value="" if name == "jvm.config" else "true"
+            )
+            if defined is None:
+                return None, f"the properties {label} sets could not be read"
+            if name == "jvm.config":
+                system.update(defined)
+                continue
+            if maven_settings_option(arguments):
+                return None, f"{label} names a settings file, which SAG does not read"
+            selection = maven_config_profiles(arguments)
+            if selection is None:
+                return None, f"the profiles {label} selects could not be read"
+            # The command line comes after the config file, so its -D wins.
+            user = {**defined, **user}
+            enabled |= selection[0]
+            disabled |= selection[1]
+    contested = enabled & disabled
+    if contested:
+        # Which of the two Maven applies differs between its lines, so those
+        # profiles are decided by neither selection.
+        return (
+            MavenActivationFacts(
+                java_version=runtime_version,
+                enabled_profiles=frozenset(enabled - contested),
+                disabled_profiles=frozenset(disabled - contested),
+                command_gap="the build both selects and deselects one profile",
+            ),
+            "",
+        )
+    gap = _maven_context_gap(orchestrator, executable)
+    if gap:
+        return None, gap
+
+    def file_exists(path: str) -> Optional[bool]:
+        # Only a file the pinned commit tracks and the checkout still has is
+        # known to have existed when the build started; anything else (a
+        # build output, a file outside the checkout) is not known. So this
+        # answers True or None, never False.
+        if not path.startswith(normalized_root.rstrip("/") + "/") or not target_sha:
+            return None
+        relative = posixpath.relpath(path, normalized_root)
+        try:
+            result = orchestrator.execute_command(
+                f"git -C {shlex.quote(normalized_root)} cat-file -e "
+                f"{shlex.quote(target_sha + ':./' + relative)} && test -e {shlex.quote(path)}"
+            )
+        except Exception:
+            return None
+        return True if isinstance(result, dict) and result.get("exit_code") == 0 else None
+
+    return (
+        MavenActivationFacts(
+            java_version=runtime_version,
+            enabled_profiles=frozenset(enabled),
+            disabled_profiles=frozenset(disabled),
+            command_known=True,
+            user_properties=user,
+            system_properties=system,
+            file_exists=file_exists,
+        ),
+        "",
+    )
 
 
 def resolve_maven_java_requirements(
@@ -672,43 +1041,97 @@ def resolve_maven_java_requirements(
     runtime_version=None,
     disabled_profiles=frozenset(),
     enabled_profiles=frozenset(),
+    command_properties=None,
+    command_gap="",
+    launcher_dir=None,
+    executable=None,
 ):
     """Re-evaluate the pinned root POM only if it reproduces the entire survey.
 
     Used by the invocation reader; a different POM or additional
     inherited requirements cannot be erased by a convenient local parse.
+    ``command_properties`` are the build command's ``-D`` properties: given,
+    the command is known in full and each profile's activation is evaluated
+    from it (`_maven_activation_facts`, from the build's ``launcher_dir`` and
+    the Maven ``executable`` it ran); None keeps the older reading, which
+    knows only the explicit selections and the JDK, and ``command_gap`` says
+    why. Every open profile carries its reason in ``unresolved_reasons``,
+    also when the reading stops before evaluating any.
     """
     import posixpath
-    from sag.agent.physical_survey import config_fingerprint
+    from sag.agent import physical_survey
     from sag.runtime.container_io import read_container_text
 
     requirements = manifest.get("java_requirements")
     if not isinstance(requirements, dict) or not requirements.get("unresolved"):
         return requirements
     survey = manifest.get("survey") or {}
-    root, fingerprint = survey.get("project_path"), survey.get("config_fingerprint")
+    root = survey.get("project_path")
+    # "Unchanged since the survey" for what this reading depends on: the POMs
+    # and the `.mvn/` files (survey v19). A record without that digest is
+    # compared on the whole-project fingerprint, as before.
+    if survey.get("maven_inputs_fingerprint"):
+        fingerprint = survey.get("maven_inputs_fingerprint")
+        probe = physical_survey.maven_inputs_fingerprint
+    else:
+        fingerprint = survey.get("config_fingerprint")
+        probe = physical_survey.config_fingerprint
     if not root or not fingerprint or not survey.get("target_sha"):
-        return requirements
-    if config_fingerprint(orchestrator, root) != fingerprint:
-        return requirements
+        return requirements_kept_open(
+            requirements, "the survey recorded no configuration fingerprint or pinned commit"
+        )
+    changed = "the project's build configuration has changed since the survey"
+    if probe(orchestrator, root) != fingerprint:
+        return requirements_kept_open(requirements, changed)
     path = posixpath.join(root, "pom.xml")
-    content = read_container_text(orchestrator, path, exact_bytes=True)
+    try:
+        content = read_container_text(orchestrator, path, exact_bytes=True)
+    except Exception:
+        content = None
     if content is None or len(content.encode("utf-8")) > 1024 * 1024:
-        return requirements
+        return requirements_kept_open(requirements, "the root pom.xml could not be read in full")
     poms = [(content, path)]
     # The CI facts ride along in the persisted dict; the POM reproduces the rest.
     ci_facts = {key: requirements[key] for key in _CI_REQUIREMENT_KEYS if key in requirements}
     declared = {key: value for key, value in requirements.items() if key not in ci_facts}
-    if (
-        maven_java_requirements(poms) != declared
-        or config_fingerprint(orchestrator, root) != fingerprint
-    ):
-        return requirements
+    if maven_java_requirements(poms) != declared:
+        return requirements_kept_open(
+            requirements, "the root pom.xml no longer gives the survey's reading"
+        )
+    if probe(orchestrator, root) != fingerprint:
+        return requirements_kept_open(requirements, changed)
+    from .maven_profile_activation import MavenActivationFacts
+
+    activation, gap = (
+        _maven_activation_facts(
+            orchestrator,
+            root,
+            str(survey.get("target_sha") or ""),
+            runtime_version=runtime_version,
+            disabled_profiles=disabled_profiles,
+            enabled_profiles=enabled_profiles,
+            command_properties=command_properties,
+            launcher_dir=launcher_dir,
+            executable=executable,
+        )
+        if command_properties is not None
+        else (None, command_gap or "the last Maven build's command could not be read in full")
+    )
+    if activation is None:
+        # The older reading: only the explicit selections and the JDK, with
+        # the reason the command is not known in full.
+        activation = MavenActivationFacts(
+            java_version=runtime_version,
+            enabled_profiles=frozenset(enabled_profiles),
+            disabled_profiles=frozenset(disabled_profiles),
+            command_gap=gap,
+        )
     resolved = maven_java_requirements(
         poms,
         runtime_version=runtime_version,
         disabled_profiles=disabled_profiles,
         enabled_profiles=enabled_profiles,
+        activation=activation,
     )
     resolved.update(ci_facts)
     return resolved

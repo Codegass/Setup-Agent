@@ -19,11 +19,14 @@ from sag.runtime.container_io import ContainerFileReadError, read_container_text
 from sag.utils.container_io import compare_publish_container_text_atomic
 from sag.verdict import (
     COUNT_DERIVED_CONFLICTS,
+    TEST_SWITCHED_OFF_CONFLICT,
     rescue_blocked_build,
     run_verdict,
     split_conflicts,
 )
 from sag.verdict_rates import (
+    BAND_FULLY,
+    BAND_PARTLY,
     UNATTRIBUTED_CONFLICT,
     UNREADABLE_REPORT_CONFLICT,
     GrainRate,
@@ -160,6 +163,18 @@ class SnapshotTestStats(BaseModel):
     # fold routes console-derived counts through the same destination and must
     # not describe them as files anyone can go look at, so it says so.
     unattributed_source: Literal["tool_observations"] | None = None
+    # Which modules that declare tests the run's test commands switched off,
+    # and by what; or that this could not be read (`skipped_test_goals`). Absent when
+    # no test receipt of a JVM runner was graded.
+    switched_off: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _switched_off_shape(self):
+        if self.switched_off is not None:
+            from .skipped_test_goals import validate_switched_off
+
+            validate_switched_off(self.switched_off)
+        return self
 
     @model_serializer(mode="wrap")
     def _omit_unobserved_collection_fields(self, handler):
@@ -181,6 +196,7 @@ class SnapshotTestStats(BaseModel):
             "unmeasured_test_reports",
             "unmeasured_test_stats",
             "unattributed_source",
+            "switched_off",
         ):
             if data.get(key) is None:
                 data.pop(key, None)
@@ -579,6 +595,12 @@ def _sealed_domain_states(state: RunEvidenceState) -> dict[str, dict[str, str]] 
     return sealed or None
 
 
+# A root Maven receipt that proves every reactor module succeeded outranks the
+# filesystem scans: the terminal reactor receipt, and a run whose own goal list
+# cleaned after building (the scans then find nothing it did not remove).
+_RECEIPT_BUILD_AUTHORITIES = frozenset({"terminal_reactor_receipt", "self_cleaned_build_receipt"})
+
+
 def _physical_build_status(validator, project_name) -> dict[str, Any] | None:
     """One authoritative physical scan at evidence-close; never raises."""
     if validator is None:
@@ -757,7 +779,7 @@ def _fold_build_evidence(
         )
         terminal_reactor_authority = bool(
             isinstance(evidence, dict)
-            and evidence.get("authority") == "terminal_reactor_receipt"
+            and evidence.get("authority") in _RECEIPT_BUILD_AUTHORITIES
             and reactor_modules_total is not None
             and reactor_modules_total > 0
             and reactor_modules_succeeded == reactor_modules_total
@@ -939,6 +961,23 @@ def _sum_excluded_counts(left: dict[str, int] | None, right: dict[str, int]) -> 
 _COUNT_DERIVED_CONFLICTS = COUNT_DERIVED_CONFLICTS
 
 
+def _switched_off_decision(value: Any) -> dict[str, Any] | None:
+    from .skipped_test_goals import validate_switched_off
+
+    if value is None:
+        return None
+    try:
+        return validate_switched_off(value)
+    except ValueError:
+        return None
+
+
+def _switched_off_by_option(decision: Mapping[str, Any] | None) -> bool:
+    from .skipped_test_goals import by_option_total
+
+    return by_option_total(decision) > 0
+
+
 def _fold_test_stats(
     state: RunEvidenceState,
 ) -> tuple[SnapshotTestStats, tuple[str, ...]]:
@@ -1018,6 +1057,11 @@ def _fold_test_stats(
             # A complete report fraction can be only a prefix of an
             # unfinished run. Absent legacy completion is unknown too.
             validated_judgment = "unknown"
+        switched_off = _switched_off_decision(validated_rollup.get("switched_off"))
+        if _switched_off_by_option(switched_off):
+            # The run's own test command switched off tests that the modules
+            # declare and nothing of the run ran them: still so at the seal.
+            conflicts = _dedupe([*conflicts, TEST_SWITCHED_OFF_CONFLICT])
         return (
             SnapshotTestStats(
                 discovered=_nonnegative_int(validated_rollup.get("discovered")),
@@ -1061,6 +1105,7 @@ def _fold_test_stats(
                 unmeasured_test_stats=_excluded_counts(
                     validated_rollup.get("unmeasured_test_stats")
                 ),
+                switched_off=switched_off,
             ),
             conflicts,
         )
@@ -1367,6 +1412,23 @@ def test_grain_rates(
             0,
             None,
             reason=f"{absent}; {reason}" if reason else absent,
+        )
+    if _switched_off_by_option(stats.switched_off) and cases.band == BAND_FULLY:
+        # Every execution that ran is accounted for, and the fraction says so.
+        # It is not every test the project declares: an option of the run's
+        # own test command switched off a module's tests, so the word beside
+        # the fraction is not "fully" (the conflict says why).
+        from .skipped_test_goals import switch_off_sentence
+
+        clause = (
+            switch_off_sentence(stats.switched_off)
+            + "; these cases are the tests that ran, not all the project declares"
+        )
+        cases = GrainRate(
+            cases.numerator,
+            cases.denominator,
+            reason=f"{cases.reason}; {clause}" if cases.reason else clause,
+            band_override=BAND_PARTLY,
         )
     if unattributed or unattributed_unparseable:
         # Visibility without authority: the volume is named, never counted.
@@ -1708,6 +1770,7 @@ def _validated_rate_grain(
     *,
     label: str,
     allow_heavy_red_demotion: bool = False,
+    allow_switched_off: bool = False,
 ) -> GrainRate:
     if not isinstance(payload, Mapping):
         raise ValueError(f"verdict {label} rate must be an object")
@@ -1762,6 +1825,8 @@ def _validated_rate_grain(
         raise ValueError(f"verdict {label} percentage does not reconcile")
     expected_band = band_for(numerator, denominator)
     if band != expected_band:
+        if allow_switched_off and expected_band == BAND_FULLY and band == BAND_PARTLY:
+            return GrainRate(numerator, denominator, reason=reason, band_override=BAND_PARTLY)
         if not (allow_heavy_red_demotion and expected_band == "fully" and band == "most"):
             raise ValueError(f"verdict {label} band does not reconcile")
         return GrainRate(numerator, denominator, reason=reason, band_override="most")
@@ -1788,6 +1853,7 @@ def _validated_rates_block(
         tests["cases"],
         label="test cases",
         allow_heavy_red_demotion="test_failures_heavy" in conflicts,
+        allow_switched_off=TEST_SWITCHED_OFF_CONFLICT in conflicts,
     )
     _validated_rate_grain(tests["modules"], label="test modules")
 
@@ -2059,9 +2125,12 @@ def _receipts_by_id(validator, project_root: str | None) -> dict[str, Mapping[st
     }
 
 
-def _java_requirement_gaps(orchestrator, validator) -> tuple[str, ...] | None:
+def _java_requirement_gaps(orchestrator, validator) -> tuple[Any, ...] | None:
     """The Java requirements the survey left open, after the run's own profile
-    selection is applied. None when the record itself could not be read."""
+    selection is applied. None when the record itself could not be read.
+
+    An entry the run's reader explained is ``(entry, the fact that was
+    missing)``; the others are the entry alone."""
 
     try:
         from sag.tools.internal.build_preflight import read_live_build_requirements
@@ -2077,11 +2146,23 @@ def _java_requirement_gaps(orchestrator, validator) -> tuple[str, ...] | None:
     if isinstance(requirements, Mapping) and callable(narrow):
         try:
             requirements = narrow(manifest)
-        except Exception:
-            pass
+        except Exception as exc:
+            # The survey's reading stands, and the report says the run's
+            # reader failed instead of giving no reason at all.
+            from sag.tools.internal.java_versions import requirements_kept_open
+
+            requirements = requirements_kept_open(
+                dict(requirements),
+                f"the run's reader of the last Maven build failed: {type(exc).__name__}",
+            )
     if not isinstance(requirements, Mapping):
         return ()
-    return tuple(str(item) for item in requirements.get("unresolved") or ())
+    reasons = requirements.get("unresolved_reasons")
+    reasons = reasons if isinstance(reasons, Mapping) else {}
+    return tuple(
+        (str(item), str(reasons[item])) if reasons.get(item) else str(item)
+        for item in requirements.get("unresolved") or ()
+    )
 
 
 def _live_obligations(orchestrator) -> dict[str, Mapping[str, Any]]:
@@ -2148,6 +2229,7 @@ def _measured_dimensions(
                 if "build_requirements_unavailable" in conflicts
                 else ()
             ),
+            switched_off=tests.switched_off,
         ),
         "run_control": run_control(
             conflicts=conflicts,

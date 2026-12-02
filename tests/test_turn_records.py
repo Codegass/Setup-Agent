@@ -851,6 +851,11 @@ def _forcing_engine(tmp_path):
         workspace_root="/workspace",
         primary=requirement,
     )
+    # A forced build proves its candidate fresh right before it runs; on this
+    # unchanged tree the fresh proof answers as the deciding one did.
+    engine._resolve_test_candidates = (
+        lambda fresh=False, resolution=engine._last_test_candidate_resolution: resolution
+    )
     engine._get_timestamp = lambda: "2026-08-15T00:00:00Z"
 
     result = ToolResult.completed_success(

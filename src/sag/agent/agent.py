@@ -3,9 +3,12 @@
 import json
 import os
 import platform
+import posixpath
 import re
+import shlex
 import subprocess
 import threading
+import time
 import uuid
 from copy import deepcopy
 from datetime import datetime
@@ -113,6 +116,7 @@ class SetupAgent:
         self._run_pin_host_path = None
         self._run_pin_mirror = None
         self._observed_target_repo_sha = None
+        self._run_pin_commit_written = False
         self._setup_evaluation_protocol = None
         if getattr(self, "orchestrator", None) is not None:
             self.orchestrator.worktree_evidence_recorder = None
@@ -145,12 +149,20 @@ class SetupAgent:
         command_logger_id: object,
         *,
         pre_finalize_evidence_callback: Callable[[], Mapping[str, Any] | None] | None = None,
+        run_started_at: Optional[float] = None,
     ) -> str:
-        """Start one evidence epoch before any Docker or project operation."""
+        """Start one evidence epoch before any Docker or project operation.
+
+        ``run_started_at`` is when this command started (the CLI's own entry,
+        when there is one). The run's wall-clock cap counts from it, so the
+        survey and everything else before the engine loop is inside the cap.
+        A command that was given no start counts from here.
+        """
         from sag.agent.invocation_receipts import set_active_receipt_run_id
 
         self.run_id = _active_setup_run_id(command_logger_id)
         self._clear_command_state()
+        self._command_started_at = time.time() if run_started_at is None else float(run_started_at)
         self.workflow_mode = workflow_mode
         self.project_name = project_name
         self.pre_finalize_evidence_callback = pre_finalize_evidence_callback
@@ -182,6 +194,7 @@ class SetupAgent:
         self.react_engine = None
         self._run_pin_template = None
         self._observed_target_repo_sha = None
+        self._run_pin_commit_written = False
         if workflow_mode != "setup":
             self._setup_ci_target = None
             self._setup_acceptance_task = None
@@ -190,6 +203,7 @@ class SetupAgent:
                 self.orchestrator.acceptance_task = None
                 self.orchestrator.acceptance_task_root = None
                 self.orchestrator.acceptance_task_repository = None
+                self.orchestrator.checkout_ref = None
                 self.orchestrator.worktree_evidence_recorder = None
                 self.orchestrator.benchmark_requirements = None
                 self.orchestrator.benchmark_evaluation_protocol = None
@@ -248,6 +262,7 @@ class SetupAgent:
             orchestrator=self.orchestrator,
             pre_finalize_evidence_callback=getattr(self, "pre_finalize_evidence_callback", None),
         )
+        self._hand_run_start_to_engine(self.react_engine)
         # The advisor tool is a client stub until the engine that owns the
         # consult exists; bind it before the first iteration can call it.
         self._bind_advisor_consult()
@@ -258,6 +273,10 @@ class SetupAgent:
         self._initialize_run_pin_template()
 
         self.agent_logger.info("Context manager, tools, and ReAct engine initialized")
+
+    def _hand_run_start_to_engine(self, engine: Any) -> None:
+        """The engine's wall clock starts when this command started."""
+        engine._command_started_at = getattr(self, "_command_started_at", None)
 
     def _bootstrap_continuation_overlay(self, workflow_mode: str) -> None:
         """Establish this command's overlay authority before project-lane I/O."""
@@ -565,27 +584,124 @@ class SetupAgent:
             self.agent_logger.warning(f"Could not persist run pin: {exc}")
             return False
 
-    def _record_target_repo_sha(self, target_repo_sha: str) -> None:
-        # Rewrite the pin with the observed SHA (the startup write left it
-        # None); the collector's current-run validation requires the real SHA.
-        if getattr(self.orchestrator, "adopted", False) and getattr(
-            self, "_observed_target_repo_sha", None
-        ):
-            # In a container this run was given, the first clone answer is
-            # the framework's checkout; a later clone of the same directory
-            # reports wherever the model has since moved HEAD, which is not
-            # the commit the run was set to work on.
+    def _record_target_repo_sha(
+        self, target_repo_sha: str, *, checkout_path: str | None = None
+    ) -> None:
+        """Record the commit this run works on in the run pin, once.
+
+        The harness's own read of the project checkout passes no
+        ``checkout_path``. A clone answer passes the directory it reports on,
+        and only an answer for ``/workspace/<project_name>`` can pin: a clone
+        into another directory is not the checkout this run is graded on.
+        When the run was given a ref, a clone answer pins only a commit that
+        ref names, so a clone at another commit never fixes the pin there.
+        """
+        expected = f"/workspace/{getattr(self, 'project_name', '')}"
+        if checkout_path is not None:
+            reported = posixpath.normpath(str(checkout_path)) if checkout_path else ""
+            if reported != expected:
+                self.agent_logger.info(
+                    f"Run pin not set from a clone answer for {checkout_path or 'no directory'}; "
+                    f"only the checkout at {expected} is this run's"
+                )
+                return
+        if getattr(self, "_observed_target_repo_sha", None):
+            # The first recorded commit stays, in every configuration: a later
+            # clone answer reports wherever HEAD has since been moved, which
+            # is not the commit the run was set to work on. This comes before
+            # the run-ref rule, so a disagreement is logged with or without a
+            # ref, and a retried write is of a commit that was already checked.
             if target_repo_sha != self._observed_target_repo_sha:
                 self.agent_logger.warning(
                     f"Run pin keeps target commit {self._observed_target_repo_sha}; "
                     f"a later clone answer reported {target_repo_sha}"
                 )
+            elif not getattr(self, "_run_pin_commit_written", False):
+                # The first write of this commit failed: the same commit
+                # reported again writes it again.
+                self._run_pin_commit_written = bool(
+                    self._write_run_pin(target_repo_sha=target_repo_sha)
+                )
             return
+        if checkout_path is not None:
+            run_ref = getattr(self.orchestrator, "checkout_ref", None)
+            if run_ref and not self._ref_names_commit(expected, run_ref, target_repo_sha):
+                self.agent_logger.info(
+                    f"Run pin not set from a clone answer at {target_repo_sha}: "
+                    f"that is not the commit {run_ref} names"
+                )
+                return
+        # Rewrite the pin with the observed SHA (the startup write left it
+        # None); the collector's current-run validation requires the real SHA.
         self._observed_target_repo_sha = target_repo_sha
-        self._write_run_pin(target_repo_sha=target_repo_sha)
+        self._run_pin_commit_written = bool(self._write_run_pin(target_repo_sha=target_repo_sha))
         from sag.agent.worktree_evidence import record_worktree_boundary
 
         record_worktree_boundary(self.orchestrator, "task_start")
+
+    def _ref_names_commit(self, checkout: str, ref: str, commit: str) -> bool:
+        """Whether ``ref`` names ``commit`` in ``checkout``; a failed read is a no."""
+        from sag.tools.internal.project_setup_tool import ref_names_commit
+
+        try:
+            return ref_names_commit(
+                getattr(self.orchestrator, "execute_control_command", None), checkout, ref, commit
+            )
+        except Exception as exc:
+            self.agent_logger.debug(f"Could not resolve {ref} in {checkout}: {exc}")
+            return False
+
+    def _record_checkout_commit_at_start(
+        self, project_name: str, project_ref: Optional[str]
+    ) -> None:
+        """Pin the commit of a checkout that is already there when the run starts.
+
+        A container can hold the project's checkout before the model's first
+        turn (one the run was given, or one left from earlier work). Its commit
+        is read here with the harness's own HEAD reader, so the pin no longer
+        waits for the model to call ``project clone``. With a ref, the commit
+        is recorded only when HEAD is the commit that ref names; otherwise the
+        clone answer reports the difference, as before. No checkout: nothing
+        is read, nothing is recorded, nothing is said. A read that cannot run
+        is never an error: the pin then waits for the clone answer.
+        """
+        from sag.agent.invocation_receipts import target_sha
+
+        checkout = f"/workspace/{project_name}"
+        execute = getattr(self.orchestrator, "execute_control_command", None)
+        if not callable(execute):
+            return
+        try:
+            probe = execute(f"test -e {shlex.quote(checkout + '/.git')}") or {}
+            if probe.get("exit_code") != 0:
+                return  # No checkout yet: the clone answer records the commit.
+            head = str(target_sha(execute, checkout) or "").lower()
+        except Exception as exc:
+            self.agent_logger.debug(f"Checkout read at start unavailable: {exc}")
+            return
+        # The run pin takes only a full 40-hex commit id.
+        if not re.fullmatch(r"[0-9a-f]{40}", head):
+            self.agent_logger.info(
+                f"The checkout at {checkout} has no readable commit at start; "
+                "the run pin waits for the clone answer"
+            )
+            return
+        if project_ref:
+            if not self._ref_names_commit(checkout, project_ref, head):
+                self.agent_logger.info(
+                    f"The checkout at {checkout} is at {head}, not at the commit "
+                    f"{project_ref} names; the run pin waits for the clone answer"
+                )
+                return
+            self.agent_logger.info(
+                f"The checkout at {checkout} is at {head}, the commit {project_ref} names; "
+                "recorded in the run pin at start"
+            )
+        else:
+            self.agent_logger.info(
+                f"The checkout at {checkout} is at {head}; recorded in the run pin at start"
+            )
+        self._record_target_repo_sha(head)
 
     def _finalize_run_pin(self) -> None:
         """Rewrite the pin once the loop is done.
@@ -853,6 +969,7 @@ class SetupAgent:
         evaluation_protocol: dict | None = None,
         requirements_definition: dict | None = None,
         requirements_source_root: str | Path | None = None,
+        run_started_at: Optional[float] = None,
     ) -> RunTermination:
         """Setup a project from scratch.
 
@@ -867,7 +984,10 @@ class SetupAgent:
             pre_finalize_evidence_callback: Optional harness callback returning
                 the already-aggregated coverage summary immediately before a
                 normal test evidence-close.
+            run_started_at: When the run command started; the wall-clock cap
+                counts from it. Defaults to now.
         """
+        run_started_at = time.time() if run_started_at is None else run_started_at
         # Default docker_label to project_name if not provided
         if docker_label is None:
             docker_label = project_name
@@ -877,6 +997,7 @@ class SetupAgent:
             project_name,
             cmd_logger_id,
             pre_finalize_evidence_callback=pre_finalize_evidence_callback,
+            run_started_at=run_started_at,
         )
         cmd_logger.info(f"Starting project setup: {project_name} (docker_label={docker_label})")
 
@@ -913,6 +1034,7 @@ class SetupAgent:
             self.orchestrator.acceptance_task = acceptance_task
             self.orchestrator.acceptance_task_root = f"/workspace/{project_name}"
             self.orchestrator.acceptance_task_repository = project_url
+            self.orchestrator.checkout_ref = project_ref
             self.orchestrator.benchmark_requirements = deepcopy(requirements_definition)
             self.orchestrator.benchmark_evaluation_protocol = deepcopy(evaluation_protocol)
             self.orchestrator.benchmark_source_root = None
@@ -977,6 +1099,12 @@ class SetupAgent:
                         requirements=requirements_definition,
                         execute=self.orchestrator.execute_control_command,
                     )
+
+            # Step 1.55: A checkout already in the container is pinned now, by
+            # the harness's own read, before the model's first turn. The
+            # recorder above must exist first: the pin takes the task_start
+            # worktree snapshot.
+            self._record_checkout_commit_at_start(project_name, project_ref)
 
             # Step 1.6: Set repository URL for ReAct engine
             self.react_engine.set_repository_url(project_url, repository_ref=project_ref)
@@ -1087,9 +1215,21 @@ class SetupAgent:
                 except Exception as e:
                     logger.warning(f"cleanup_command_logger failed: {e}")
 
-    def continue_project(self, project_name: str, additional_request: Optional[str] = None) -> bool:
-        """Continue working on an existing project."""
-        self._begin_command("continue", project_name, f"continue-{id(self)}")
+    def continue_project(
+        self,
+        project_name: str,
+        additional_request: Optional[str] = None,
+        run_started_at: Optional[float] = None,
+    ) -> bool:
+        """Continue working on an existing project.
+
+        A continuation counts its wall clock from its own start, never from
+        the run it continues.
+        """
+        run_started_at = time.time() if run_started_at is None else run_started_at
+        self._begin_command(
+            "continue", project_name, f"continue-{id(self)}", run_started_at=run_started_at
+        )
 
         self.console.print(
             Panel.fit(
@@ -1153,10 +1293,18 @@ class SetupAgent:
             self.console.print(f"[bold red]❌ Continue project failed: {e}[/bold red]")
             return False
 
-    def run_task(self, project_name: str, task_description: str) -> bool:
+    def run_task(
+        self,
+        project_name: str,
+        task_description: str,
+        run_started_at: Optional[float] = None,
+    ) -> bool:
         """Run a specific task on an existing project."""
+        run_started_at = time.time() if run_started_at is None else run_started_at
         cmd_logger, cmd_logger_id = create_command_logger("run", project_name)
-        self._begin_command("run_task", project_name, cmd_logger_id)
+        self._begin_command(
+            "run_task", project_name, cmd_logger_id, run_started_at=run_started_at
+        )
         cmd_logger.info(f"Starting task execution: {task_description}")
 
         try:

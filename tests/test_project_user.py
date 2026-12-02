@@ -475,11 +475,52 @@ def test_gradle_build_and_its_runner_probe_run_as_the_user():
     assert len(flagged) == 2
 
 
+class _UserMavenInstallOrchestrator:
+    """A project-user container with no Maven, whose commands answer the
+    provision route's Maven install as a container would, recording whether
+    each ran as the project user."""
+
+    config = _user()
+    execute_control_command = None
+
+    def __init__(self):
+        from test_maven_version_provision import FakeMavenContainer
+
+        self.maven = FakeMavenContainer(system_version=None)
+        self.files = self.maven.files
+        self.flags = []
+
+    def write_file(self, path, content):
+        return self.maven.write_file(path, content)
+
+    def execute_command(self, command, workdir=None, as_project_user=False, **kwargs):
+        self.flags.append((command, as_project_user))
+        return self.maven.execute_command(command)
+
+
+def test_the_maven_install_runs_every_command_of_the_provision_route_as_root():
+    orchestrator = _UserMavenInstallOrchestrator()
+
+    result = MavenTool(orchestrator)._install_maven()
+
+    assert result.succeeded is True, result.error
+    assert orchestrator.maven.downloads == ["3.9.9"]
+    commands = [command for command, _ in orchestrator.flags]
+    # The whole route ran: the probe, the download, the probe by path, the
+    # activation's verification through PATH.
+    assert any("tar -xzf" in command and "apache-maven-3.9.9" in command for command in commands)
+    assert any("/opt/apache-maven-3.9.9/bin/mvn -version" in command for command in commands)
+    assert sum("mvn -version" in command for command in commands) >= 3
+    assert orchestrator.maven.resolved_mvn() == "/opt/apache-maven-3.9.9/bin/mvn"
+    # None of it as the project user: installing a Maven is root's work.
+    assert _flagged(orchestrator) == []
+    assert not any("apt-get" in command for command in commands)
+
+
 def test_maven_and_gradle_installs_stay_root():
     orchestrator = _UserPythonOrchestrator()
-    MavenTool(orchestrator)._install_maven()
     GradleTool(orchestrator)._install_gradle("/workspace/project")
-    assert len([c for c, _ in orchestrator.flags if "apt-get" in c]) == 3
+    assert len([c for c, _ in orchestrator.flags if "apt-get" in c]) == 1
     assert _flagged(orchestrator) == []
 
 

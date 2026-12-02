@@ -15,9 +15,11 @@ pinned set unseen.
 import base64
 import hashlib
 import io
+import json
 import re
 import shlex
 import tarfile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +30,7 @@ from rich.console import Console
 import sag.config as config_module
 import sag.config.logger as logger_module
 import sag.main as main_module
+from sag.config import get_session_logger
 from sag.agent.agent import SetupAgent
 from sag.agent.task_provisioning import ProvisionAction, assess_provision_result
 from sag.agent.verdict_finalizer import ReportDeliveryStatus, RunTermination, RunTerminationStatus
@@ -686,24 +689,49 @@ def test_an_existing_checkout_at_another_commit_is_reported_and_left_as_it_is():
 # --- review follow-ups -----------------------------------------------------
 
 
-def test_a_default_run_cloning_into_an_existing_checkout_answers_as_before():
-    """Without adoption the existing-checkout answer is main's, byte for byte."""
+def test_a_default_run_cloning_into_an_existing_checkout_says_which_commit_it_is_at():
+    """This used to pin main's answer byte for byte, with no commit in it. The
+    run pin takes its commit from a clone answer, and the provision gate names
+    that call while the pin has none, so the answer for a checkout already
+    there carries its commit in every configuration."""
 
     orchestrator = ExistingCheckoutOrchestrator(adopted=False)
 
     result = _clone_existing(orchestrator)
 
     assert result.succeeded, result.error
-    assert result.output == "Repository cloned successfully to commons-cli"
-    assert set(result.metadata) == {
-        "repository_url",
-        "target_directory",
-        "verification_details",
-        "clone_warning",
-    }
-    assert "resolved_commit" not in result.metadata
+    assert result.metadata["resolved_commit"] == COMMIT
+    assert result.metadata["clone_path"] == "/workspace/commons-cli"
+    assert result.metadata["ref_matches"] is True
     for command in orchestrator.commands:
-        assert "rev-parse" not in command, command
+        for verb in ("fetch", "reset", "clean", "checkout", "chown", "submodule"):
+            assert verb not in command, command
+
+
+TAG_OBJECT = "b" * 40  # the id of an annotated tag object, not of a commit
+
+
+@pytest.mark.parametrize("ref", ["rel/commons-cli-1.9.0", TAG_OBJECT])
+def test_an_existing_checkout_at_the_commit_a_tag_names_matches_it(ref):
+    orchestrator = ExistingCheckoutOrchestrator(ref_commit=COMMIT)
+
+    result = _clone_existing(orchestrator, ref=ref)
+
+    assert result.metadata["ref_matches"] is True
+    assert "is at" not in result.output
+    verifies = [c for c in orchestrator.commands if "--verify" in c]
+    assert len(verifies) == 1, orchestrator.commands
+
+
+@pytest.mark.parametrize("ref", ["rel/commons-cli-1.9.0", TAG_OBJECT])
+def test_an_existing_checkout_at_another_commit_than_a_tag_names_says_so(ref):
+    orchestrator = ExistingCheckoutOrchestrator(ref_commit="f" * 40)
+
+    result = _clone_existing(orchestrator, ref=ref)
+
+    assert result.metadata["ref_matches"] is False
+    assert f"is at {COMMIT}" in result.output
+    assert len([c for c in orchestrator.commands if "--verify" in c]) == 1
 
 
 def _pin_agent(adopted):
@@ -712,7 +740,7 @@ def _pin_agent(adopted):
     agent.agent_logger = SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None)
     agent._observed_target_repo_sha = None
     agent.pins = []
-    agent._write_run_pin = lambda target_repo_sha=None: agent.pins.append(target_repo_sha)
+    agent._write_run_pin = lambda target_repo_sha=None: agent.pins.append(target_repo_sha) or True
     return agent
 
 
@@ -733,16 +761,24 @@ def test_an_adopted_run_pin_keeps_the_first_commit_it_recorded(monkeypatch):
     assert boundaries == ["task_start"]
 
 
-def test_a_default_run_pin_follows_each_recorded_commit_as_before(monkeypatch):
+def test_a_default_run_pin_also_keeps_the_first_commit_it_recorded(monkeypatch):
+    """This used to pin the opposite: a default run's pin followed every later
+    clone answer. The pin is first-write-wins in every configuration now, so a
+    model can never move it to another commit by cloning again."""
     import sag.agent.worktree_evidence as worktree_evidence
 
-    monkeypatch.setattr(worktree_evidence, "record_worktree_boundary", lambda o, name: None)
+    boundaries = []
+    monkeypatch.setattr(
+        worktree_evidence, "record_worktree_boundary", lambda o, name: boundaries.append(name)
+    )
     agent = _pin_agent(adopted=False)
 
     agent._record_target_repo_sha(COMMIT)
     agent._record_target_repo_sha("f" * 40)
 
-    assert agent.pins == [COMMIT, "f" * 40]
+    assert agent.pins == [COMMIT]
+    assert agent._observed_target_repo_sha == COMMIT
+    assert boundaries == ["task_start"]
 
 
 def test_adopted_execs_carry_the_environment_container_creation_sets(docker_world, monkeypatch):
@@ -982,6 +1018,11 @@ class FilesystemResponder:
             return 0, b"", b""
         if "test -d /workspace/.setup_agent" in command:
             return 0, b"EXISTS\n", b""
+        # The framework's checkout is already in the adopted container.
+        if command == "test -e /workspace/commons-cli/.git":
+            return 0, b"", b""
+        if command == "git -C /workspace/commons-cli rev-parse HEAD":
+            return 0, (COMMIT + "\n").encode("ascii"), b""
         if "setup-report-*.md" in command:
             return 0, b"/workspace/setup-report-commons-cli.md\n", b""
         try:
@@ -991,8 +1032,16 @@ class FilesystemResponder:
         return answer["exit_code"], str(answer.get("output") or "").encode("utf-8"), b""
 
 
+@pytest.mark.parametrize(
+    "ref_args, pinned",
+    [
+        ([], True),
+        (["--ref", COMMIT], True),  # the checkout is at the run's ref
+        (["--ref", "f" * 40], False),  # it is not: the pin waits for the clone answer
+    ],
+)
 def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
-    monkeypatch, tmp_path, docker_world
+    monkeypatch, tmp_path, docker_world, ref_args, pinned
 ):
     """`SetupAgent` and `project --record` as they are; only the model loop is stubbed."""
 
@@ -1000,10 +1049,23 @@ def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
     container = docker_world.place("running", FilesystemResponder())
     loops = []
     jobs = []
+    starts = []
 
     def model_loop(self, *args, **kwargs):
         loops.append(args)
         orchestrator = self.orchestrator
+        # Before any model turn the run pin already names the checkout's
+        # commit, and the task_start worktree snapshot exists.
+        pin = json.loads(self._run_pin_host_path.read_text(encoding="utf-8"))
+        starts.append(pin["target_repo_sha"])
+        evidence = Path(get_session_logger().session_log_dir) / "worktree-evidence"
+        starts.append(
+            sorted(
+                json.loads(path.read_text(encoding="utf-8"))["boundary"]
+                for path in evidence.glob("wt-*.json")
+            )
+        )
+        starts.append(getattr(orchestrator, "checkout_ref", None))
         # What the loop's tools reach: a plain exec, a detached job with its
         # poll and inspect, an archive read, and the container info.
         assert orchestrator.execute_command("echo plain")["exit_code"] == 0
@@ -1035,12 +1097,16 @@ def test_the_real_adopted_setup_path_with_record_stays_inside_the_allowed_calls(
 
     monkeypatch.setattr(main_module.subprocess, "run", no_docker_cli)
 
-    result = CliRunner().invoke(main_module.cli, ["project", REPO_URL, "--record"])
+    result = CliRunner().invoke(main_module.cli, ["project", REPO_URL, "--record", *ref_args])
 
     assert loops, result.output
     assert result.exception is None or isinstance(result.exception, SystemExit), result.output
     assert "Setup failed" not in result.output, result.output
     assert jobs and jobs[0].get("docker_exec_id"), jobs
+    # The harness read the framework's checkout itself: no clone call needed.
+    run_ref = ref_args[1] if ref_args else None
+    expected = [COMMIT, ["task_start"], run_ref] if pinned else [None, [], run_ref]
+    assert starts == expected, starts
     assert cli_calls == []
     names = docker_world.record.names
     assert names & FORBIDDEN == set(), sorted(names & FORBIDDEN)

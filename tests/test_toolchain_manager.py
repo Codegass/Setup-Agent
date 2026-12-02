@@ -818,3 +818,46 @@ def test_registered_candidate_persists_but_is_not_live_resolution_authority():
         ]
     )
     assert reads_after == reads_before
+
+
+@pytest.mark.parametrize(
+    "raw, accepted, refused",
+    [
+        # Maven's exact pin: one version in brackets.
+        ("[3.9.9]", ["3.9.9", "3.9.9.0"], ["3.9.8", "3.9.11", "3.8.8"]),
+        # More than one set: a version inside any of them is inside the range.
+        ("[3.8.1,3.9.0),(3.9.0,)", ["3.8.1", "3.8.8", "3.9.9", "4.0"], ["3.8.0", "3.9.0"]),
+        ("(,3.9.9),(3.9.9,)", ["3.8.8", "3.9.11"], ["3.9.9"]),
+        ("[3.6.3],[3.9.9]", ["3.6.3", "3.9.9"], ["3.8.8"]),
+    ],
+)
+def test_maven_exact_pins_and_ranges_of_several_sets_are_read(raw, accepted, refused):
+    manager = ToolchainManager(None)
+    requirement = ToolVersionRequirement.from_raw(raw, source="project_metadata")
+
+    assert manager.reads_requirement(requirement) is True
+    for version in accepted:
+        assert manager.matches_requirement(version, requirement) is True, version
+    for version in refused:
+        assert manager.matches_requirement(version, requirement) is False, version
+
+
+@pytest.mark.parametrize(
+    "raw, readable",
+    [
+        ("[3.9,)", True),
+        ("[3.9.9]", True),
+        ("[3.8.1,3.9.0),(3.9.0,)", True),
+        ("3.9.9", True),
+        (">=3.9", True),
+        ("[${a},${b})", False),
+        ("[${maven.min.version},)", False),
+        ("[3.9", False),
+        ("[3.9.9),(", False),
+        ("[a,b)", False),
+    ],
+)
+def test_the_matcher_says_whether_it_can_read_a_requirement(raw, readable):
+    requirement = ToolVersionRequirement.from_raw(raw, source="project_metadata")
+
+    assert ToolchainManager(None).reads_requirement(requirement) is readable

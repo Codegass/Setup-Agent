@@ -876,6 +876,111 @@ class EvidencePublicationAuthority:
             self._records[key] = publication
             return publication
 
+    def publish_bytes_many(
+        self,
+        *,
+        record_kind: EvidenceRecordKind,
+        records: list[tuple[str, bytes]],
+    ) -> list[PublicationAttempt]:
+        """``publish_bytes`` for several records, with one host append.
+
+        Each record gets the attempt it would get on its own, in order: the
+        same publication event, or the same refusal. Only the new events are
+        written, all in one append, so the ledger holds exactly the lines one
+        call per record would leave.
+        """
+
+        attempts: list[PublicationAttempt] = []
+        new: list[tuple[int, tuple[EvidenceRecordKind, str], EvidencePublicationPayload]] = []
+        # Records answered by a publication still waiting in ``new``; they
+        # share its fate if the host append fails.
+        waiting_on: dict[int, tuple[EvidenceRecordKind, str]] = {}
+        with self._lock:
+            pending: dict[tuple[EvidenceRecordKind, str], EvidencePublicationPayload] = {}
+            for index, (record_id, raw) in enumerate(records):
+                try:
+                    publication = _immutable_publication_payload(
+                        record_kind=record_kind,
+                        record_id=record_id,
+                        raw=raw,
+                        run_id=self.run_id,
+                        contract_id=None,
+                        contract_hash=None,
+                    )
+                except (TypeError, ValueError) as exc:
+                    attempts.append(PublicationAttempt("publication_invalid", detail=str(exc)))
+                    continue
+                if self._bound_store_identity is None:
+                    attempts.append(
+                        PublicationAttempt(
+                            "publication_unavailable",
+                            detail="evidence authority has no durable immutable store binding",
+                        )
+                    )
+                    continue
+                key = (publication.record_kind, publication.record_id)
+                prior = self._records.get(key)
+                if prior is None and key in pending:
+                    prior = pending[key]
+                    waiting_on[index] = key
+                if prior is not None:
+                    attempts.append(
+                        PublicationAttempt("published", publication=prior)
+                        if prior == publication
+                        else PublicationAttempt(
+                            "publication_conflict",
+                            detail="evidence publication identity already commits different bytes",
+                        )
+                    )
+                    continue
+                if self._sink is None:
+                    attempts.append(
+                        PublicationAttempt(
+                            "publication_unavailable",
+                            detail="evidence publication authority is read-only",
+                        )
+                    )
+                    continue
+                pending[key] = publication
+                new.append((index, key, publication))
+                attempts.append(PublicationAttempt("published", publication=publication))
+            failed: set[tuple[EvidenceRecordKind, str]] = set()
+            emit_many = getattr(self._sink, "emit_many", None)
+            if new and callable(emit_many):
+                try:
+                    emit_many(
+                        EVIDENCE_PUBLICATION_EVENT_KIND,
+                        [p.model_dump(mode="json", exclude_unset=True) for _, _, p in new],
+                    )
+                except Exception:
+                    failed = {key for _, key, _ in new}
+                else:
+                    for _, key, publication in new:
+                        self._records[key] = publication
+            else:
+                for _, key, publication in new:
+                    try:
+                        self._sink.emit(
+                            EVIDENCE_PUBLICATION_EVENT_KIND,
+                            publication.model_dump(mode="json", exclude_unset=True),
+                        )
+                    except Exception:
+                        failed.add(key)
+                    else:
+                        self._records[key] = publication
+            # The allowlist is updated only after durable host emission.
+            unavailable = PublicationAttempt(
+                "publication_unavailable",
+                detail="host evidence-publication event could not be persisted",
+            )
+            for index, key, _ in new:
+                if key in failed:
+                    attempts[index] = unavailable
+            for index, key in waiting_on.items():
+                if key in failed:
+                    attempts[index] = unavailable
+        return attempts
+
     def publish_revision(
         self,
         *,
@@ -1276,6 +1381,30 @@ def publish_evidence_bytes(
     return PublicationAttempt("published", publication=publication)
 
 
+def publish_evidence_bytes_many(
+    source: Any,
+    *,
+    record_kind: EvidenceRecordKind,
+    records: list[tuple[str, bytes]],
+) -> list[PublicationAttempt]:
+    """``publish_evidence_bytes`` for several records, in order, without raising.
+
+    One authority, one host append for every new publication; each record gets
+    the attempt a call of its own would have returned.
+    """
+
+    if not records:
+        return []
+    authority = evidence_publication_authority_for(source)
+    publish_many = getattr(authority, "publish_bytes_many", None)
+    if not callable(publish_many):
+        return [
+            publish_evidence_bytes(source, record_kind=record_kind, record_id=record_id, raw=raw)
+            for record_id, raw in records
+        ]
+    return publish_many(record_kind=record_kind, records=list(records))
+
+
 def verify_evidence_bytes(
     source: Any,
     *,
@@ -1420,6 +1549,7 @@ __all__ = [
     "install_evidence_publication_authority",
     "latest_publication_raw_sha256",
     "publish_evidence_bytes",
+    "publish_evidence_bytes_many",
     "publish_evidence_revision",
     "reset_evidence_publication_authority",
     "revoke_evidence_artifact",

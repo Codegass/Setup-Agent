@@ -41,7 +41,7 @@ from sag.runtime.env_overlay import (
     RUNTIME_REQUIREMENT_CONFLICT,
     EnvOverlayStore,
 )
-from sag.tools.base import BaseTool, ToolResult
+from sag.tools.base import BaseTool, InvocationStatus, OperationOutcome, ToolResult
 from sag.tools.internal.build_preflight import (
     REQUIREMENTS_PATH,
     JdkPreflight,
@@ -51,7 +51,13 @@ from sag.tools.internal.build_preflight import (
     classify_runner_java_requirement,
     read_live_build_requirements,
 )
-from sag.tools.internal.java_versions import java_constraint_matches
+from sag.tools.internal.java_hold import (
+    declared_range_text,
+    kept_clause,
+    record_build_without_success,
+    refused_by_maven_version,
+)
+from sag.tools.internal.java_versions import java_constraint_matches, java_major
 
 from .backends import (
     BUILD_MARKERS,
@@ -844,6 +850,7 @@ class BuildTool(BaseTool):
                 runtime_resolution.get("required_major"),
                 requirements=java_requirements,
                 runtime_constraints=runtime_resolution.get("runtime_constraints"),
+                manifest=requirements,
                 source=(
                     str(runtime_resolution.get("authority") or "unknown")
                     + ":"
@@ -858,6 +865,10 @@ class BuildTool(BaseTool):
             outcome.active_version = dispatch_runtime.get("major")
             if (
                 outcome.provisioned
+                # A JDK the hold made active (a pinned task's, or the
+                # survey's choice) is not the stored floor's JDK: confirming
+                # the floor's record against it would record a false fact.
+                and outcome.held_major is None
                 and jdk_store is not None
                 and runtime_target_sha
                 and runtime_scope
@@ -1139,6 +1150,8 @@ class BuildTool(BaseTool):
             actual_executions.append(_execute_backend())
         execution_contracts.append(contract)
         inner = actual_executions[-1].result
+        if outcome is not None:
+            self._note_build_result(inner, (dispatch_runtime or {}).get("major"))
 
         # Bounded retry (spec §1c): one physical failure may authorize at most
         # one retry.  The runner's version wording is persisted BEFORE the
@@ -1351,10 +1364,36 @@ class BuildTool(BaseTool):
                                 execution_contracts.append(retry_contract)
                                 contract = retry_contract
                                 inner = actual_executions[-1].result
+                                self._note_build_result(inner, needed)
 
         steering = self._java_provision_steering(inner, outcome, jdk_retry_meta)
         if steering:
             preamble_lines.append(steering)
+        held_major = getattr(outcome, "held_major", None)
+        ran_on_held = (
+            held_major
+            and java_major(str((dispatch_runtime or {}).get("major") or "")) == held_major
+        )
+        if ran_on_held and self._ended_without_success(actual_executions[0].result):
+            # Only a build that ran on the held major ends the hold; after a
+            # failed install the build ran on another JDK, and the pre-flight
+            # line already said so.
+            kept = kept_clause(declared_range_text(java_requirements))
+            preamble_lines.append(
+                f"[pre-flight] This build on Java {held_major} did not succeed, so builds are no "
+                f"longer held on it: from now on {kept}."
+            )
+        elif (
+            ran_on_held
+            and self._ended_after_dispatch(actual_executions[0].result)
+            and self._refused_by_maven_version(actual_executions[0].result)
+        ):
+            # Every hold sentence says "until a build on it has failed"; this
+            # one failed, and the hold stands, so the answer says why.
+            preamble_lines.append(
+                f"[pre-flight] This build was refused for its Maven version, not its JDK, so "
+                f"builds are still held on Java {held_major}."
+            )
 
         # --- contract-vs-receipt assessment (Plan 6 Stage C, spec §C5) ------
         # What the dispatch MEANT is decided here, against the contract that
@@ -1385,6 +1424,46 @@ class BuildTool(BaseTool):
             jdk_retry_meta,
             contract,
         ).with_execution_trace(actual_executions)
+
+    @staticmethod
+    def _ended_without_success(result: Any) -> bool:
+        """A dispatched build that finished and did not succeed.
+
+        Only a runner the backend says it started counts (the Maven tool sets
+        ``runner_dispatched`` for every build it dispatched): a refusal before
+        dispatch (a Maven version not installed, no pom.xml) never ran. A
+        detached handoff has not finished; a build the controller ends later
+        is recorded where it ends it. A build Maven's own version contract
+        refused stopped for the Maven that ran it, not for its JDK, so it does
+        not count either: the hold stands.
+        """
+        return (
+            BuildTool._ended_after_dispatch(result)
+            and not BuildTool._refused_by_maven_version(result)
+        )
+
+    @staticmethod
+    def _ended_after_dispatch(result: Any) -> bool:
+        """A dispatched build that finished and did not succeed, for any reason."""
+        return (
+            isinstance(result, ToolResult)
+            and result.invocation_status is InvocationStatus.COMPLETED
+            and result.operation_outcome is OperationOutcome.FAILED
+            and (result.metadata or {}).get("runner_dispatched") is True
+        )
+
+    @staticmethod
+    def _refused_by_maven_version(result: Any) -> bool:
+        """The Maven tool classified the build MAVEN_VERSION_ERROR and read
+        from its log that Maven's version contract is what ended it."""
+        return isinstance(result, ToolResult) and refused_by_maven_version(
+            result.error_code, result.metadata
+        )
+
+    def _note_build_result(self, result: Any, major: Any) -> None:
+        """Record a build on Java ``major`` that did not succeed."""
+        if major and self._ended_without_success(result):
+            record_build_without_success(self.docker_orchestrator, major)
 
     @staticmethod
     def _java_provision_steering(

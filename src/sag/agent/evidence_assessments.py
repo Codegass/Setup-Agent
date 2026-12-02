@@ -1668,6 +1668,12 @@ def test_failure_exits(
     """
     if _exit_code(receipt) == 0 or not _text((receipt or {}).get("receipt_id")):
         return []
+    # The checks below rest on ABSENCE (no execution fault, no missing
+    # prerequisite in the runner output); a log read in part cannot show one.
+    from sag.runtime.job_log import truncated_log_size
+
+    if truncated_log_size(output) is not None:
+        return []
     assert isinstance(receipt, Mapping)
     from sag.agent.receipt_suite_totals import receipt_suite_totals
 

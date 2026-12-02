@@ -17,6 +17,7 @@ import pytest
 # dataclasses as test classes.
 from sag.agent.attempt_policy import TestAttemptRequirement as AttemptRequirement
 from sag.agent.attempt_policy import TestCandidateResolution as CandidateResolution
+from sag.agent.forced_build_graph import BuildGraphProofs
 from sag.agent.native_messages import render_messages
 from sag.agent.phase_machine import PhaseMachine
 from sag.agent.react_engine import ReActEngine
@@ -47,10 +48,21 @@ def _resolution(requirement):
 
 
 @pytest.fixture
-def forced_engine():
+def forced_engine(monkeypatch):
     def _build():
         requirement = _requirement()
         engine = ReActEngine.__new__(ReActEngine)
+        # Every production engine holds a record set, and a forced build
+        # proves its candidate fresh right before it runs: the fixture answers
+        # that fresh question with the candidate, as an unchanged tree does.
+        engine._build_graph_proofs = BuildGraphProofs()
+        engine.fresh_questions = []
+
+        def resolve(orchestrator, **kwargs):
+            engine.fresh_questions.append(kwargs)
+            return _resolution(requirement)
+
+        monkeypatch.setattr("sag.agent.react_engine.resolve_survey_test_candidates", resolve)
         engine.phase_machine = PhaseMachine(start_phase="test")
         engine.steps = []
         engine.tools = {}
@@ -118,6 +130,7 @@ def test_forced_attempt_pairs_a_synthetic_call_with_its_observation(forced_engin
     engine, requirement = forced_engine()
 
     assert engine._force_required_test_attempt(requirement, trigger="floor") is True
+    assert engine.fresh_questions == [{"proofs": engine._build_graph_proofs, "fresh": True}]
 
     action, observation = engine.steps
     assert action.step_type == StepType.ACTION

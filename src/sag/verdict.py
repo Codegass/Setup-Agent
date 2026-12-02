@@ -80,6 +80,15 @@ BUILD_SCOPE_CONFLICTS = frozenset(
     }
 )
 
+# An option of the run's own test command (one of Maven's test switches, or a
+# property a module's POM reads to skip its tests) switched off the tests of a
+# module that declares tests, and no test result of the run comes from it
+# (`sag.agent.skipped_test_goals`). The counts beside it are true and cover what ran;
+# the run did not run those tests, so the conflict caps the word at partial.
+# A skip whose cause SAG could not tie to the command is a data note, never
+# this conflict.
+TEST_SWITCHED_OFF_CONFLICT = "test_modules_switched_off_by_command"
+
 ADJUDICATED_CONFLICTS = frozenset(
     {
         *COUNT_DERIVED_CONFLICTS,

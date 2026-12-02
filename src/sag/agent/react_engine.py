@@ -41,9 +41,11 @@ from .attempt_policy import (
     forced_test_refusal_receipts,
     has_test_candidate_refresh_receipt,
     required_test_attempt,
+    test_attempt_floor,
     resolve_current_build_receipt_scope,
     resolve_survey_test_candidates,
     run_test_receipts,
+    test_closure_question_asked,
     test_execution_binding,
     test_execution_matches_candidate,
 )
@@ -70,6 +72,7 @@ from .evidence_assessments import (
     write_assessment,
 )
 from .evidence_state import EvidenceRole, RunEvidenceState, StateScope
+from .forced_build_graph import BuildGraphProofs
 from .history_state import history_entry_kind_for_tool
 from .invocation_contracts import (
     CONTRACT_AUTHORITY_MISSING,
@@ -144,7 +147,10 @@ from .repair_contexts import (
     RepairContext,
     RepairFingerprintSet,
     ToolSemanticAffordance,
+    REPAIR_CONTEXT_READ,
     build_repair_context,
+    read_live_repair_context,
+    repair_context_identity,
     repair_context_reference_set,
     repair_context_sha256,
     write_repair_context,
@@ -152,14 +158,19 @@ from .repair_contexts import (
 from .replay import recover_active_repair_context_from_path
 from .report_departures import render_departure_block, report_turn_needed
 from .stall_diagnostics import (
+    STALL_CONFIRMATION_GRACE_SECONDS,
     STALL_CONFIRMATION_TRIGGER,
+    UNMEASURED_PROGRESS_CODES,
     WALL_GUARD_TRIGGER,
     CleanupResult,
     JobProgressSnapshot,
     StallControlResult,
     cancel_registered_process_group,
+    carry_forward_snapshot,
     control_stalled_job,
+    process_group_answers,
     probe_job_progress,
+    stall_control_could_not_measure,
 )
 from .task_provisioning import (
     PROVISIONED_CLOSING_LINE,
@@ -459,6 +470,13 @@ def phase_objective(phase: str, build_system: Optional[str] = None) -> str:
     return PHASE_OBJECTIVES.get(phase, "")
 
 
+def _utc_text(timestamp: float) -> str:
+    """A run-clock time as UTC ISO text, to the second."""
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(float(timestamp), tz=timezone.utc).isoformat(timespec="seconds")
+
+
 def wall_clock_exceeded(
     start_time: float, cap_seconds: Optional[float], now: Optional[float] = None
 ) -> bool:
@@ -542,6 +560,13 @@ class ReActEngine:
     ):
         self.context_manager = context_manager
         self.tools = {tool.name: tool for tool in tools}
+        # The last full module-graph proof of each test coordinate, for this
+        # engine's run only. The phase tool asks the same question at a close
+        # and reads the same records.
+        self._build_graph_proofs = BuildGraphProofs()
+        phase_tool = self.tools.get("phase")
+        if phase_tool is not None and hasattr(phase_tool, "build_graph_proofs"):
+            phase_tool.build_graph_proofs = self._build_graph_proofs
         self.config = get_config()
         self.control_event_sink = control_event_sink
         self.orchestrator = orchestrator or getattr(context_manager, "orchestrator", None)
@@ -684,6 +709,9 @@ class ReActEngine:
         bind_recovery = getattr(phase_tool, "bind_analysis_facts_recovery", None)
         if callable(bind_recovery):
             bind_recovery(self._recover_analysis_facts_once)
+        bind_scope_refusal = getattr(phase_tool, "bind_scope_refusal_allowed", None)
+        if callable(bind_scope_refusal):
+            bind_scope_refusal(self._scope_refusal_allowed)
         # Share the validator with the context manager so ContextTool's
         # completion-evidence gate reuses it (probe cache + threshold) instead
         # of constructing a fresh one per completion attempt.
@@ -1274,6 +1302,27 @@ class ReActEngine:
             )
         return min(float(self._REPORT_RESERVE_SECONDS), max(0.0, float(cap) * 0.10))
 
+    def _run_clock_line(self, run_started_at: float, clock_source: str, cap: Any) -> str:
+        """The one trace line of the run clock: the start it uses and where it
+        came from, the wall-clock cap, and the hold deadline that follows.
+        Never raises: a trace never stops a run."""
+        try:
+            start = _utc_text(run_started_at)
+        except Exception:
+            start = "a time that could not be written"
+        try:
+            deadline = self._hold_deadline()
+            deadline_text = _utc_text(deadline) if deadline is not None else "not known"
+        except Exception:
+            deadline_text = "not known"
+        line = f"Run clock: the run started at {start}, from {clock_source}; "
+        if isinstance(cap, bool) or not isinstance(cap, (int, float)) or cap <= 0:
+            # `wall_clock_exceeded` applies no cap then.
+            return line + (
+                f"no wall-clock cap is applied ({cap}); the hold deadline is {deadline_text}"
+            )
+        return line + f"the wall-clock cap is {cap}s, so the hold deadline is {deadline_text}"
+
     def _hold_deadline(self) -> Optional[float]:
         """When must any hold stop — ONE computation (P3, spec §4.2).
 
@@ -1290,6 +1339,35 @@ class ReActEngine:
             getattr(self, "config", None), "max_wall_clock_seconds", 7200
         )
         return float(started_at) + float(cap) - self._report_reserve_seconds(cap)
+
+    @staticmethod
+    def _result_forces_test_attempt(result) -> bool:
+        """Whether a refused claim hands the next step to the harness's own test run.
+
+        Only TEST_ATTEMPT_REQUIRED does. The one refusal of a test close whose
+        command switched tests off (TEST_SCOPE_SWITCHED_OFF) leaves the next
+        step to the model.
+        """
+
+        return getattr(result, "error_code", None) == "TEST_ATTEMPT_REQUIRED"
+
+    def _scope_refusal_allowed(self) -> bool:
+        """Whether a test close may still be refused for tests its command switched off.
+
+        Not when the close is the budget's or the deadline's: in the last turns
+        before the later phases' reserve, or past the hold deadline, the model
+        could not act on what the refusal tells it.
+        """
+
+        machine = getattr(self, "phase_machine", None)
+        phase = getattr(machine, "current_phase", None)
+        if phase not in PHASE_NAMES:
+            return False
+        _, reserved, remaining = self._phase_budget_numbers(phase)
+        if remaining <= reserved + 2:
+            return False
+        deadline = self._hold_deadline()
+        return deadline is None or time.time() < deadline
 
     def _install_hold_deadline_provider(self) -> None:
         orchestrator = getattr(self, "orchestrator", None)
@@ -1408,6 +1486,12 @@ class ReActEngine:
                     grace_seconds=grace_seconds,
                 )
             results[job_id] = result
+            if result.term_sent:
+                self._remember_controller_ending(
+                    job_id,
+                    signals="TERM, then KILL" if result.kill_sent else "TERM",
+                    reason=reason_text,
+                )
             if result.group_live:
                 logger.warning(
                     f"Detached job {job_id} remained live during {reason_text}: {result.code}"
@@ -1678,6 +1762,7 @@ class ReActEngine:
                 f"[job terminal] job {terminal.job_id}: exit {terminal.exit_code}; "
                 "receipt settlement pending"
             )
+            lines.extend(self._controller_ending_line(terminal.job_id, terminal.exit_code))
 
         settled_announced = self._assessment_guard("_announced_job_settlements")
         for settlement in reconciliation.settlements:
@@ -1685,6 +1770,7 @@ class ReActEngine:
                 continue
             settled_announced.add(settlement.job_id)
             self._emit_control_event("job_settled", settlement.event_payload())
+            lines.extend(self._controller_ending_line(settlement.job_id, settlement.exit_code))
             lines.append(settlement.notice())
 
         unpersisted_announced = self._assessment_guard("_announced_job_terminal_unpersisted")
@@ -1710,6 +1796,50 @@ class ReActEngine:
                     timestamp=self._get_timestamp(),
                 )
             )
+
+    def _remember_controller_ending(self, job_id: str, **ending: Any) -> None:
+        """Keep what the controller did to a job, for the line the model reads."""
+
+        endings = getattr(self, "_controller_endings", None)
+        if endings is None:
+            endings = {}
+            self._controller_endings = endings
+        endings[job_id] = dict(ending)
+
+    def _controller_ending_line(self, job_id: str, exit_code: Any) -> List[str]:
+        """The one line that says the controller ended this job, at most once.
+
+        Observations only: what was not seen to change, for how long, which
+        signals were sent and where the diagnostic is. The exit status is the
+        signal's, so it says nothing about the build.
+        """
+
+        ending = (getattr(self, "_controller_endings", None) or {}).get(job_id)
+        if not ending:
+            return []
+        announced = self._assessment_guard("_announced_controller_endings")
+        if job_id in announced:
+            return []
+        announced.add(job_id)
+        status = f"Its exit status {exit_code} is the signal's, not the build's."
+        if ending.get("diagnostic_ref"):
+            unchanged = "no log growth, build-output change, test-report change or process change"
+            quiet = int(ending.get("quiet_seconds") or 0)
+            observed = (
+                "the dispatch hold handed it over reporting no observable progress, and "
+                f"two samples {STALL_CONFIRMATION_GRACE_SECONDS} s apart then showed {unchanged}"
+                if ending.get("handed_off")
+                else f"{unchanged} for {quiet} s"
+            )
+            return [
+                f"[controller ended] job {job_id}: {observed}; "
+                f"the controller ended it ({ending.get('signals')}); "
+                f"its diagnostic is at {ending['diagnostic_ref']}. {status}"
+            ]
+        return [
+            f"[controller ended] job {job_id}: the controller ended it ({ending.get('signals')}) "
+            f"when the run closed as {ending.get('reason') or 'cancelled'}. {status}"
+        ]
 
     def _reconcile_ephemeral_jobs(self) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
         """Wait for runner handles whose complete obligation never landed."""
@@ -1892,7 +2022,13 @@ class ReActEngine:
             state.setdefault("first_wait_at", observed_at)
             snapshot = state.get("snapshot")
             snapshot = snapshot if isinstance(snapshot, JobProgressSnapshot) else None
-            digest = canonical_sha256(snapshot.as_dict() if snapshot is not None else {})
+            probe_code = str(state.get("probe_code") or "")
+            digest = canonical_sha256(
+                {
+                    "snapshot": snapshot.as_dict() if snapshot is not None else {},
+                    "probe_code": probe_code,
+                }
+            )
             changed = digest != state.get("wait_digest")
             state["wait_digest"] = digest
             if not (changed or waits % self._BARRIER_WAIT_EVERY == 1):
@@ -1924,6 +2060,10 @@ class ReActEngine:
                 # prior sample to compare with, or no observation at all.
                 "progressing": state.get("progressing"),
             }
+            if probe_code:
+                # The code of this wait's probe: `observed`, or what could not
+                # be measured. The values above are the last known ones.
+                payload["probe_code"] = probe_code
             self._emit_control_event("job_barrier_wait", payload)
 
     def _record_job_barrier_integrity_failure(self, failures: Sequence[str]) -> None:
@@ -1991,6 +2131,30 @@ class ReActEngine:
             self._job_barrier_progress_by_job = states
         return states
 
+    def _note_controller_ended_build(self, job: Mapping[str, Any], result: Any) -> None:
+        """A build the controller ended on Java N ends the hold on N.
+
+        It leaves no receipt (the controller stopped it), so the JDK hold
+        (`java_hold`) learns it here, from the JDK its dispatch recorded.
+        Never raises.
+        """
+        try:
+            cleanup = getattr(result, "cleanup", None)
+            if cleanup is None or not (
+                getattr(cleanup, "term_sent", False) or getattr(cleanup, "kill_sent", False)
+            ):
+                return
+            major = (job.get("effective_jdk") or {}).get("major")
+            orchestrator = getattr(self, "orchestrator", None) or getattr(
+                getattr(self, "physical_validator", None), "docker_orchestrator", None
+            )
+            if major and orchestrator is not None:
+                from sag.tools.internal.java_hold import record_build_without_success
+
+                record_build_without_success(orchestrator, major)
+        except Exception as exc:
+            logger.debug(f"JDK hold not updated from a controller-ended build: {exc}")
+
     def _record_job_stall_observation(
         self,
         job: Mapping[str, Any],
@@ -2046,6 +2210,24 @@ class ReActEngine:
                     transition,
                     progress_fingerprint=fingerprint,
                 )
+
+    @staticmethod
+    def _note_probe_code(
+        job_id: str,
+        progress_state: Dict[str, Any],
+        code: str,
+        detail: Mapping[str, Any],
+    ) -> None:
+        """Keep the latest probe code for the wait row; log a change to it."""
+
+        previous = progress_state.get("probe_code")
+        progress_state["probe_code"] = code
+        if code != previous and code != "observed":
+            shown = ", ".join(f"{key}={value}" for key, value in sorted(detail.items()))
+            logger.warning(
+                f"controller job barrier: the probe of job {job_id} could not measure "
+                f"everything ({code}){': ' + shown if shown else ''}; the job is still waited on"
+            )
 
     @staticmethod
     def _stall_control_failure(result: StallControlResult) -> str:
@@ -2223,26 +2405,56 @@ class ReActEngine:
                         wall_guard_failures.append(f"{job_id}:wall_guard_identity_unavailable")
                         continue
                     prior = progress_states.get(job_id, {}).get("snapshot")
+                    prior = prior if isinstance(prior, JobProgressSnapshot) else None
                     result = control_stalled_job(
                         execute,
                         job,
                         trigger=WALL_GUARD_TRIGGER,
-                        previous=prior if isinstance(prior, JobProgressSnapshot) else None,
+                        previous=prior,
                         now=now,
                         sleep=sleep,
                     )
-                    if result.progress is not None and result.progress.code == "observed":
-                        progress_states.setdefault(job_id, {})[
-                            "snapshot"
-                        ] = result.progress.snapshot
+                    if result.progress is not None and result.progress.measured:
+                        progress_states.setdefault(job_id, {})["snapshot"] = (
+                            carry_forward_snapshot(prior, result.progress.snapshot)
+                        )
+                    process_measured_running = bool(
+                        result.progress is not None
+                        and result.progress.measured
+                        and result.progress.snapshot.measured("process")
+                        and result.progress.snapshot.process_state == "running"
+                    )
                     if result.code == "terminal_no_wait":
                         terminal_jobs.append(job_id)
-                    elif (
-                        result.progress is not None
-                        and result.progress.code == "observed"
-                        and result.progress.snapshot.process_state == "running"
-                    ):
+                    elif process_measured_running:
                         verified_live_jobs.append(job_id)
+                    elif result.code == "wall_guard_progressing" or stall_control_could_not_measure(
+                        result
+                    ):
+                        # The probe did not read the process list (or could
+                        # not measure at all): log growth since the last
+                        # sample does not show the group is alive NOW. The
+                        # group itself can still say whether a member is
+                        # alive. A live job is disclosed live at the deadline,
+                        # never an integrity failure: nothing about it is in
+                        # doubt but its pace. An exec can fail once at random,
+                        # so an unanswered question is asked once more.
+                        answers = process_group_answers(execute, job)
+                        if answers is None:
+                            answers = process_group_answers(execute, job)
+                        if answers is True:
+                            verified_live_jobs.append(job_id)
+                        elif answers is False:
+                            terminal_jobs.append(job_id)
+                        elif result.code == "wall_guard_progressing":
+                            # Still no answer, but the log grew since the last
+                            # sample and nothing says the group is gone: the
+                            # job is disclosed live, as before the group was
+                            # asked, and the run is not ended over two failed
+                            # execs.
+                            verified_live_jobs.append(job_id)
+                        else:
+                            wall_guard_failures.append(self._stall_control_failure(result))
                     else:
                         wall_guard_failures.append(self._stall_control_failure(result))
                 for job_id in terminal_jobs:
@@ -2297,24 +2509,56 @@ class ReActEngine:
                         job,
                         previous=previous_snapshot,
                     )
-                    if progress.code != "observed":
+                    self._note_probe_code(job_id, progress_state, progress.code, progress.detail)
+                    if not progress.measured:
                         progress_state["progressing"] = None
-                        failures_seen = int(progress_state.get("probe_failures") or 0) + 1
-                        progress_state["probe_failures"] = failures_seen
+                        if progress.code in UNMEASURED_PROGRESS_CODES:
+                            # A sample that measured nothing is a wait: the
+                            # job stays behind the barrier and is probed again.
+                            progress_state["probe_failures"] = (
+                                int(progress_state.get("probe_failures") or 0) + 1
+                            )
+                            continue
+                        # The record belongs to another job, or was changed.
+                        failures_seen = int(progress_state.get("identity_failures") or 0) + 1
+                        progress_state["identity_failures"] = failures_seen
                         if failures_seen >= self._JOB_INTEGRITY_RETRIES:
                             control_failures.append(
                                 f"{job_id}:stall_control_progress_unobservable:" f"{progress.code}"
                             )
                         continue
                     progress_state["probe_failures"] = 0
+                    progress_state["identity_failures"] = 0
+                    sample = progress.snapshot
+                    # The last known value of every measure: a part this
+                    # sample missed keeps its earlier value, so the next sample
+                    # still sees a change that happened across the blind one.
+                    known = carry_forward_snapshot(previous_snapshot, sample)
+                    newly_known = previous_snapshot is not None and bool(
+                        set(previous_snapshot.missing) - set(known.missing)
+                    )
+                    progress_state["snapshot"] = known
+                    previous_snapshot = known
+                    if sample.measured("process") and sample.process_state == "terminal":
+                        marker_jobs.append(job_id)
+                        continue
+                    if "last_progress_at" not in progress_state:
+                        progress_state["last_progress_at"] = observed_at
+                    elif newly_known:
+                        # A measure blind since before the clock started has
+                        # its first value now; "no change" in it can only be
+                        # claimed from here on.
+                        progress_state["last_progress_at"] = max(
+                            float(progress_state["last_progress_at"]), observed_at
+                        )
+                    if not progress.progressing and not sample.complete:
+                        # A partial sample may prove progress; it may never
+                        # prove no-progress, so the stall clock is not read.
+                        progress_state["progressing"] = None
+                        continue
                     progress_state["progressing"] = (
                         bool(progress.progressing) if comparable else None
                     )
-                    progress_state["snapshot"] = progress.snapshot
-                    previous_snapshot = progress.snapshot
-                    if progress.snapshot.process_state == "terminal":
-                        marker_jobs.append(job_id)
-                        continue
                     if progress.progressing:
                         progress_state["last_progress_at"] = observed_at
                         memory = getattr(self, "loop_memory", None)
@@ -2329,8 +2573,6 @@ class ReActEngine:
                                     }
                                 ),
                             )
-                    elif "last_progress_at" not in progress_state:
-                        progress_state["last_progress_at"] = observed_at
                     due_for_confirmation = bool(
                         stall_seconds > 0
                         and observed_at - float(progress_state["last_progress_at"]) >= stall_seconds
@@ -2339,6 +2581,7 @@ class ReActEngine:
                 if not due_for_confirmation:
                     continue
                 progress_state["handoff_stall_consumed"] = True
+                confirmation_started = now()
                 result = control_stalled_job(
                     execute,
                     job,
@@ -2348,8 +2591,11 @@ class ReActEngine:
                     sleep=sleep,
                 )
                 self._record_job_stall_observation(job, result)
-                if result.progress is not None and result.progress.code == "observed":
-                    progress_state["snapshot"] = result.progress.snapshot
+                self._note_controller_ended_build(job, result)
+                if result.progress is not None and result.progress.measured:
+                    progress_state["snapshot"] = carry_forward_snapshot(
+                        previous_snapshot, result.progress.snapshot
+                    )
                 if result.code == "progress_observed":
                     # The confirmation compared two samples of its own and saw
                     # the job move; that IS this iteration's predicate.
@@ -2359,7 +2605,47 @@ class ReActEngine:
                 if result.code == "terminal_no_wait":
                     marker_jobs.append(job_id)
                     continue
+                if stall_control_could_not_measure(result):
+                    # Nothing was signalled and nothing changed: a wait. A
+                    # handed-off stall is confirmed again at the next poll.
+                    progress_state["progressing"] = None
+                    progress_state["handoff_stall_consumed"] = not handoff_stall
+                    nested = result.progress if result.code == "progress_unobservable" else None
+                    self._note_probe_code(
+                        job_id,
+                        progress_state,
+                        nested.code if nested is not None else result.diagnostic.code,
+                        nested.detail if nested is not None else {},
+                    )
+                    continue
                 if result.confirmed_stall and result.cleanup is not None:
+                    if result.cleanup.term_sent:
+                        last_progress = progress_state.get("last_progress_at")
+                        self._remember_controller_ending(
+                            job_id,
+                            signals=(
+                                "TERM, then KILL" if result.cleanup.kill_sent else "TERM"
+                            ),
+                            diagnostic_ref=(
+                                result.diagnostic.evidence_ref if result.diagnostic else ""
+                            ),
+                            # What the barrier itself observed: quiet from
+                            # its last progress to the confirmation, then the
+                            # confirmation's own quiet. A job the dispatch
+                            # hold handed off as stalled was never probed by
+                            # the barrier before its confirmation: only the
+                            # confirmation's two samples are the barrier's,
+                            # and the hold's window is the hold's report.
+                            handed_off=last_progress is None,
+                            quiet_seconds=(
+                                (
+                                    confirmation_started - float(last_progress)
+                                    if last_progress is not None
+                                    else 0
+                                )
+                                + STALL_CONFIRMATION_GRACE_SECONDS
+                            ),
+                        )
                     if result.marker_reconciliation_required:
                         marker_jobs.append(job_id)
                         continue
@@ -2386,7 +2672,9 @@ class ReActEngine:
                         return marker_status
                 continue
 
-            remaining = deadline - now()
+            # A poll whose work ended past the deadline waits not at all: the
+            # next pass starts at once, where the wall guard runs.
+            remaining = max(deadline - now(), 0.0)
             logger.info(
                 f"controller job barrier waiting for {', '.join(running)}: "
                 f"{remaining:.0f}s remain before the report reserve"
@@ -2398,7 +2686,7 @@ class ReActEngine:
                 remaining=remaining,
                 observed_at=observed_at,
             )
-            sleep(min(self._OBLIGATION_POLL_SECONDS, remaining))
+            sleep(max(0.0, min(self._OBLIGATION_POLL_SECONDS, remaining)))
 
     def _finalize_evidence(self, reason: EvidenceCloseReason):
         state = getattr(self, "run_evidence_state", None)
@@ -2607,21 +2895,51 @@ class ReActEngine:
 
         def survey() -> TestCandidateResolution:
             if not resolved:
-                resolved.append(resolve_survey_test_candidates(getattr(self, "orchestrator", None)))
+                resolved.append(self._resolve_test_candidates())
             return resolved[0]
 
         return survey
+
+    def _resolve_test_candidates(self, *, fresh: bool = False) -> TestCandidateResolution:
+        """The survey's test coordinates, with this run's module-graph proofs.
+
+        A question asked to decide or render reuses the last full proof while
+        the files it rests on are unchanged; ``fresh`` (the forced action about
+        to execute) always walks in full. An engine without a record set asks
+        exactly as before.
+        """
+        orchestrator = getattr(self, "orchestrator", None)
+        proofs = getattr(self, "_build_graph_proofs", None)
+        if proofs is None:
+            return resolve_survey_test_candidates(orchestrator)
+        return resolve_survey_test_candidates(orchestrator, proofs=proofs, fresh=fresh)
 
     def _missing_required_test_attempt(
         self,
         survey: Callable[[], TestCandidateResolution] | None = None,
     ) -> TestAttemptRequirement | None:
+        return self._test_attempt_floor(survey)[0]
+
+    def _test_attempt_floor(
+        self,
+        survey: Callable[[], TestCandidateResolution] | None = None,
+    ) -> tuple[TestAttemptRequirement | None, str]:
+        """`_missing_required_test_attempt` with the reason none is forced
+        (a key of `attempt_policy.NO_TEST_ATTEMPT_FORCED`)."""
         machine = getattr(self, "phase_machine", None)
         if machine is None or machine.is_complete:
-            return None
+            return None, "not_asked"
+        # Outside the test phase of a build that opened a test entry the
+        # question does not exist, and its answer was computed only to be
+        # discarded (one module-graph walk per turn, in every phase).
+        if not test_closure_question_asked(
+            getattr(self, "run_evidence_state", None),
+            phase=machine.current_phase,
+        ):
+            return None, "not_asked"
         resolution = (survey or self._test_candidate_survey())()
         self._last_test_candidate_resolution = resolution
-        return required_test_attempt(
+        return test_attempt_floor(
             getattr(self, "run_evidence_state", None),
             getattr(self, "orchestrator", None),
             phase=machine.current_phase,
@@ -2839,6 +3157,23 @@ class ReActEngine:
 
     _FORCED_ATTEMPT_NATIVE_TEXT = "[harness] executing the mandatory test attempt"
 
+    def _forced_test_attempt_sentence(self, requirement: TestAttemptRequirement, ran: bool) -> str:
+        """What the model is told about a forced action it asked about.
+
+        A forced action its fresh module-graph proof refused did not run, and
+        is never described as run. Otherwise the sentence names the action
+        the harness ran, which is the survey refresh when the fresh proof
+        turned the build into one.
+        """
+        refusal = getattr(self, "_forced_test_attempt_refusal", None)
+        if not ran and refusal:
+            return str(refusal)
+        executed = getattr(self, "_last_forced_test_requirement", None) if ran else None
+        return (
+            "The harness executed the required action: "
+            f"{(executed or requirement).action_text()}"
+        )
+
     def _force_required_test_attempt(
         self,
         requirement: TestAttemptRequirement,
@@ -2846,6 +3181,7 @@ class ReActEngine:
         trigger: str,
     ) -> bool:
         """Execute a must-attempt action in the harness, never through a model plan."""
+        self._forced_test_attempt_refusal = None
         if getattr(self, "_forcing_required_test_attempt", False):
             return False
         machine = getattr(self, "phase_machine", None)
@@ -2854,8 +3190,51 @@ class ReActEngine:
         turn_started = self._turn_stamp()
         branch_task_id = getattr(getattr(self, "context_manager", None), "current_task_id", None)
         resolution = getattr(self, "_last_test_candidate_resolution", None)
-        if not isinstance(resolution, TestCandidateResolution):
-            resolution = resolve_survey_test_candidates(getattr(self, "orchestrator", None))
+        if requirement.required_action.get("tool") == "build":
+            # The close that decided to force may have answered from a reused
+            # proof. The action about to run is decided by a fresh, full one.
+            resolution = self._resolve_test_candidates(fresh=True)
+            self._last_test_candidate_resolution = resolution
+            if resolution.status != "available" or not any(
+                (candidate.root, candidate.system) == (requirement.root, requirement.system)
+                for candidate in resolution.candidates
+            ):
+                # The candidate no longer passes. The requirement is decided
+                # again from the fresh proof, exactly as a deciding question
+                # that had seen it would have decided it: usually the bounded
+                # survey refresh, which then runs instead.
+                fresh_requirement = required_test_attempt(
+                    getattr(self, "run_evidence_state", None),
+                    getattr(self, "orchestrator", None),
+                    phase=machine.current_phase,
+                    attempt_id=machine.current_attempt_id,
+                    resolution=resolution,
+                    validator=getattr(self, "physical_validator", None),
+                )
+                if fresh_requirement is None:
+                    self._forced_test_attempt_refusal = (
+                        "The harness did not run the required action "
+                        f"{requirement.action_text()}: the module-graph proof made "
+                        "just before running it no longer passes for "
+                        f"{requirement.root} ({requirement.system}; {resolution.status}), "
+                        "so nothing ran. The test phase is judged again on the next turn."
+                    )
+                    getattr(self, "agent_logger", logger).warning(
+                        "The forced test action was not run: its candidate "
+                        f"{requirement.root} ({requirement.system}) no longer passes "
+                        f"the module-graph proof ({resolution.status})"
+                    )
+                    return False
+                getattr(self, "agent_logger", logger).warning(
+                    "The forced test action's candidate "
+                    f"{requirement.root} ({requirement.system}) no longer passes the "
+                    f"module-graph proof ({resolution.status}); the harness runs "
+                    f"{fresh_requirement.action_text()} instead"
+                )
+                requirement = fresh_requirement
+        elif not isinstance(resolution, TestCandidateResolution):
+            resolution = self._resolve_test_candidates()
+        self._last_forced_test_requirement = requirement
 
         action = requirement.required_action
         tool, exact_params = self._canonicalize_tool_action(
@@ -2939,7 +3318,7 @@ class ReActEngine:
             if tool == "build":
                 self._mark_forced_test_refusals(execution, requirement)
             if tool == "project":
-                refreshed = resolve_survey_test_candidates(getattr(self, "orchestrator", None))
+                refreshed = self._resolve_test_candidates()
                 self._last_test_candidate_resolution = refreshed
                 if refreshed.status != "available":
                     conflict = (
@@ -3038,6 +3417,11 @@ class ReActEngine:
         survey_state = ""
         if phase in ("analyze", "build", "test"):
             survey_state = self._ensure_project_facts()
+        elif phase == "provision" and self._checkout_at_requested_ref():
+            # The checkout is already there at the run's ref: the model sees
+            # the JDK choice before it installs one. No checkout: nothing is
+            # surveyed and nothing is said.
+            survey_state = self._ensure_project_facts()
         # Project-aware objective: by build/test time the analyzer has recorded
         # the detected build system on the trunk, so a Python project gets the
         # Python evidence contract instead of the Java one.
@@ -3086,6 +3470,18 @@ class ReActEngine:
             inventory_guidance = self._document_inventory_guidance()
             if inventory_guidance:
                 lines.extend(["", inventory_guidance])
+        if phase in ("provision", "build", "test") and survey_state in ("created", "present"):
+            java_line = self._java_choice_survey_line()
+            if java_line:
+                anchor = lines.index(f"Objective: {objective}") + 1
+                lines.insert(anchor, java_line)
+        if phase == "test":
+            # The facts the test-entry advisor is given, in the worker's own
+            # entry message (dev4: only the advisor was told).
+            entry_facts = self._test_entry_worker_lines()
+            if entry_facts:
+                anchor = lines.index(f"Objective: {objective}") + 1
+                lines[anchor:anchor] = entry_facts
         if phase == "provision":
             # What the harness already did from the pinned task, right under
             # the objective. Every line starts with "Provisioned: ", which the
@@ -3201,7 +3597,7 @@ class ReActEngine:
         # The ref is only known after storing the omitted lines, so reserve room
         # for the widest possible count and a store_output-sized ref id.
         reserved_footer = footer_template.format(count=len(candidates), ref="output_" + "x" * 12)
-        important = ("=== PHASE:", "Objective:", "Budget:", "Task ", "Required task", "Runtime observed:", "Receipt source:", "Survey:", "Departure", "Provisioned: ")
+        important = ("=== PHASE:", "Objective:", "Budget:", "Task ", "Required task", "Runtime observed:", "Receipt source:", "Survey:", "Departure", "Provisioned: ", "At test entry ")
         ordered = sorted(candidates, key=lambda pair: (not pair[1].startswith(important), pair[0]))
         selected = []
         used = len(reserved_footer)
@@ -3333,10 +3729,74 @@ class ReActEngine:
             from .survey_brief import render_survey_brief
 
             trunk = self.context_manager.load_trunk_context()
-            return render_survey_brief(getattr(trunk, "environment_summary", None) or {})
+            summary = getattr(trunk, "environment_summary", None) or {}
+            released, task_major = self._java_hold_view(summary.get("survey_facts") or {})
+            return render_survey_brief(
+                summary,
+                released=released,
+                task_major=task_major,
+                ci_commands=self._ci_commands_shown(),
+            )
         except Exception as exc:
             logger.debug(f"survey brief unavailable: {exc}")
             return []
+
+    def _hold_orchestrator(self):
+        return getattr(self, "orchestrator", None) or getattr(
+            getattr(self, "physical_validator", None), "docker_orchestrator", None
+        )
+
+    def _java_hold_view(self, facts: Mapping[str, Any]) -> tuple[Optional[str], Any]:
+        """(why the hold on the JDK builds run on has ended, or None; a pinned
+        task's JDK, or the several its steps name)."""
+        from sag.tools.internal.java_hold import hold_view
+
+        return hold_view(self._hold_orchestrator(), (facts or {}).get("java_version"))
+
+    def _java_choice_survey_line(self) -> Optional[str]:
+        """The survey's java line as one ``Survey:`` line, or None."""
+        try:
+            from .survey_brief import render_java_survey_line
+
+            trunk = self.context_manager.load_trunk_context()
+            facts = (getattr(trunk, "environment_summary", None) or {}).get("survey_facts") or {}
+            if not isinstance(facts, Mapping) or not facts:
+                return None
+            released, task_major = self._java_hold_view(facts)
+            return render_java_survey_line(facts, released=released, task_major=task_major) or None
+        except Exception as exc:
+            logger.debug(f"java survey line unavailable: {exc}")
+            return None
+
+    def _checkout_at_requested_ref(self) -> bool:
+        """Whether /workspace/<project> holds a checkout at the run's ref (any
+        commit when the run names no ref). Never raises."""
+        from sag.agent.invocation_receipts import target_sha
+        from sag.tools.internal.project_setup_tool import ref_names_commit
+
+        orchestrator = self._hold_orchestrator()
+        execute = getattr(orchestrator, "execute_control_command", None)
+        if not callable(execute):
+            return False
+        try:
+            name = self._project_name_for_gate()
+        except Exception:
+            return False
+        if not name:
+            return False
+        checkout = f"/workspace/{name}"
+        try:
+            probe = execute(f"test -e {shlex.quote(checkout + '/.git')}") or {}
+            if probe.get("exit_code") != 0:
+                return False
+            head = str(target_sha(execute, checkout) or "").lower()
+            if not head:
+                return False
+            ref = getattr(orchestrator, "checkout_ref", None)
+            return ref_names_commit(execute, checkout, ref, head) if ref else True
+        except Exception as exc:
+            logger.debug(f"checkout at start unreadable: {exc}")
+            return False
 
     def _document_inventory_guidance(self) -> str:
         """Bounded Analyze inventory projection; never a document allowlist."""
@@ -3854,14 +4314,14 @@ class ReActEngine:
                 return None
             required_attempt = self._missing_required_test_attempt(survey)
             if required_attempt is not None:
-                self._force_required_test_attempt(
+                ran = self._force_required_test_attempt(
                     required_attempt,
                     trigger="terminal_metadata",
                 )
                 self._add_system_guidance(
                     "TEST_ATTEMPT_REQUIRED: terminal phase metadata cannot bypass "
-                    "the missing runner receipt. The harness executed the required "
-                    f"action: {required_attempt.action_text()}",
+                    "the missing runner receipt. "
+                    + self._forced_test_attempt_sentence(required_attempt, ran),
                     priority=9,
                 )
                 return None
@@ -4215,20 +4675,28 @@ class ReActEngine:
         _, reserved, remaining = self._phase_budget_numbers(phase)
 
         # One close, one survey read — the requirement, the unresolved-coordinate
-        # cap and the refusals below all answer the same question.
+        # cap and the refusals below all answer the same question. The read is
+        # lazy: with budget to spare (every turn but the last few) nothing
+        # below uses the answer, so nothing asks.
         survey = self._test_candidate_survey()
-        required_attempt = self._missing_required_test_attempt(survey)
+        required_attempt = (
+            self._missing_required_test_attempt(survey) if remaining <= reserved + 2 else None
+        )
         # Install the deterministic dispatch/poll while two turns remain
         # outside downstream floors: one to dispatch and one to poll.  Waiting
         # until remaining == reserved would consume the report guarantee.
-        if required_attempt is not None and remaining <= reserved + 2:
-            self._force_required_test_attempt(
+        if required_attempt is not None:
+            ran = self._force_required_test_attempt(
                 required_attempt,
                 trigger="phase_floor",
             )
+            sentence = self._forced_test_attempt_sentence(required_attempt, ran)
+            # The sentence is part of the key: an action that was refused on
+            # one turn and runs on the next is stated again, correctly.
             guidance_key = (
                 str(machine.current_attempt_id),
                 required_attempt.action_text(),
+                sentence,
             )
             if getattr(self, "_test_attempt_floor_guidance_key", None) != guidance_key:
                 self._test_attempt_floor_guidance_key = guidance_key
@@ -4237,8 +4705,7 @@ class ReActEngine:
                         step_type=StepType.SYSTEM_GUIDANCE,
                         content=(
                             "TEST_ATTEMPT_REQUIRED: the test phase floor cannot close "
-                            "without a terminal runner receipt. The harness executed "
-                            f"the required action: {required_attempt.action_text()}"
+                            f"without a terminal runner receipt. {sentence}"
                         ),
                         timestamp=self._get_timestamp(),
                     )
@@ -4593,7 +5060,28 @@ class ReActEngine:
         self._executor_base_system_prompt = base_system_prompt
         self._executor_task_prompt = initial_prompt or ""
 
+        # The cap counts from the start of the run command, handed over by the
+        # agent, so the survey before this loop is inside it; an engine given
+        # no start (or one in the future) counts from here.
         run_started_at = time.time()
+        command_started_at = getattr(self, "_command_started_at", None)
+        clock_source = "the engine's own clock (no run start was handed over)"
+        if isinstance(command_started_at, bool) or not isinstance(
+            command_started_at, (int, float)
+        ):
+            if command_started_at is not None:
+                clock_source = (
+                    "the engine's own clock (the run start handed over was not a time, so it "
+                    "was not used)"
+                )
+        elif command_started_at <= run_started_at:
+            run_started_at = float(command_started_at)
+            clock_source = "the run command's start"
+        else:
+            clock_source = (
+                "the engine's own clock (the run start handed over was later than now, so it "
+                "was not used)"
+            )
         self._logical_tool_calls = 0
         wall_clock_cap = getattr(self.config, "max_wall_clock_seconds", 7200)
         # The evidence-close wait (§3.2, _await_open_obligations) needs the
@@ -4601,6 +5089,7 @@ class ReActEngine:
         # could overrun the cap the loop is about to apply.
         self._run_started_at = run_started_at
         self._wall_clock_cap = wall_clock_cap
+        logger.info(self._run_clock_line(run_started_at, clock_source, wall_clock_cap))
         # The dispatch hold (stall window) must stop at the same line the
         # evidence-close wait stops at; both consume _hold_deadline (P3).
         self._install_hold_deadline_provider()
@@ -5382,6 +5871,13 @@ class ReActEngine:
             or any(type(counts.get(k)) is not int or counts[k] != 0 for k in ("failed", "errors"))
         ):
             return False
+        from sag.agent.skipped_test_goals import by_option_total
+
+        if by_option_total(rollup.get("switched_off")):
+            # An option the pinned task does not carry switched off a
+            # module's tests. The model is told that once, at its own close,
+            # as in any other run; the harness does not close over it.
+            return False
         self._seal_engine_gate(claim, gate, carry=False)
         self._record_gate_facts("test", gate)
         record = machine.close_attempt(gate)
@@ -5432,10 +5928,25 @@ class ReActEngine:
                 floor_key = (machine.current_attempt_id, required.action_text())
                 if floor_key not in self._no_tool_floor_attempts:
                     self._no_tool_floor_attempts.add(floor_key)
-                    self._force_required_test_attempt(required, trigger="no_tool_progress")
+                    ran = self._force_required_test_attempt(required, trigger="no_tool_progress")
+                    refusal = getattr(self, "_forced_test_attempt_refusal", None)
+                    if not ran and refusal:
+                        # Nothing ran, so the next correction may try again.
+                        self._no_tool_floor_attempts.discard(floor_key)
+                        return (f"No tool was called. {refusal}", False)
+                    executed = getattr(self, "_last_forced_test_requirement", None) or required
+                    if ran and executed.action_text() != required.action_text():
+                        # The survey refresh ran instead of the build. Only the
+                        # action that ran spends its guard; the build is still
+                        # owed, and the next correction that requires it forces it.
+                        self._no_tool_floor_attempts.discard(floor_key)
+                        self._no_tool_floor_attempts.add(
+                            (machine.current_attempt_id, executed.action_text())
+                        )
                     return (
                         "No tool was called. The harness attempted the required test-floor "
-                        "action; use its actual result to continue or close the phase honestly.",
+                        f"action {executed.action_text() if ran else required.action_text()}; "
+                        "use its actual result to continue or close the phase honestly.",
                         False,
                     )
             return (
@@ -5499,6 +6010,7 @@ class ReActEngine:
         if state.context is None:
             return
         self._pending_repair_context = state.context
+        self._opened_repair_contexts()[state.context.trigger_assessment_id] = state.context
         self._add_system_guidance(
             self._repair_context_guidance(state.context),
             priority=9,
@@ -6253,7 +6765,11 @@ class ReActEngine:
         callback = getattr(self, "_target_repo_sha_callback", None)
         if resolved_commit and callable(callback):
             try:
-                callback(str(resolved_commit))
+                # The directory the answer is about decides whether it can pin.
+                callback(
+                    str(resolved_commit),
+                    checkout_path=str((result.metadata or {}).get("clone_path") or ""),
+                )
             except Exception as exc:
                 logger.warning(f"Could not update target repository run pin: {exc}")
 
@@ -6789,6 +7305,22 @@ class ReActEngine:
         if not assessment_persisted:
             return None, "repair_assessment_persist_failed"
 
+        # One trigger names one context, and a published context is immutable.
+        # The same refusal graded again (the same assessment) reopens the
+        # context it already has: rebuilding it would read the domain from the
+        # last command's working directory, and a context whose bytes moved
+        # under an unchanged name is a publication conflict that aborts the run.
+        opened = self._opened_repair_contexts()
+        earlier = self._earlier_repair_context(assessment.assessment_id, opened)
+        if earlier is not None:
+            write_code = ""
+            for _ in range(2):
+                write_result = write_repair_context(execute, earlier)
+                write_code = write_result.code
+                if write_result.persisted:
+                    return earlier, "persisted"
+            return None, write_code or "repair_context_persist_failed"
+
         try:
             constraint = RepairConstraint(
                 constraint_id=f"constraint-{assessment.assessment_id[-8:]}",
@@ -6827,8 +7359,50 @@ class ReActEngine:
             write_result = write_repair_context(execute, context)
             write_code = write_result.code
             if write_result.persisted:
+                opened[assessment.assessment_id] = context
                 return context, "persisted"
         return None, write_code or "repair_context_persist_failed"
+
+    def _opened_repair_contexts(self) -> Dict[str, RepairContext]:
+        opened = getattr(self, "_repair_contexts_by_trigger", None)
+        if opened is None:
+            opened = self._repair_contexts_by_trigger = {}
+        return opened
+
+    def _earlier_repair_context(
+        self,
+        trigger_assessment_id: str,
+        opened: Dict[str, RepairContext],
+    ) -> RepairContext | None:
+        """The context this trigger already published, from memory or from the record.
+
+        A restarted engine has no memory of what it opened, so it looks at the
+        context it recovered from the control stream and then at the published
+        ledger. A context that cannot be found is built anew, as before.
+        """
+        earlier = opened.get(trigger_assessment_id)
+        if earlier is not None:
+            return earlier
+        pending = getattr(self, "_pending_repair_context", None)
+        if (
+            isinstance(pending, RepairContext)
+            and pending.trigger_assessment_id == trigger_assessment_id
+        ):
+            opened[trigger_assessment_id] = pending
+            return pending
+        try:
+            read = read_live_repair_context(
+                getattr(self, "orchestrator", None),
+                repair_context_identity(trigger_assessment_id),
+            )
+        except Exception:
+            return None
+        if read.code != REPAIR_CONTEXT_READ or read.context is None:
+            return None
+        if read.context.trigger_assessment_id != trigger_assessment_id:
+            return None
+        opened[trigger_assessment_id] = read.context
+        return read.context
 
     @staticmethod
     def _repair_context_guidance(context: RepairContext) -> str:
@@ -7048,13 +7622,47 @@ class ReActEngine:
         required_attempt = self._missing_required_test_attempt()
         if required_attempt is not None:
             floor_key = (str(machine.current_attempt_id), required_attempt.action_text())
-            if getattr(self, "_no_op_convergence_floor_key", None) != floor_key:
+            spent_before = getattr(self, "_no_op_convergence_floor_key", None)
+            if spent_before != floor_key:
                 self._no_op_convergence_floor_key = floor_key
                 if self._force_required_test_attempt(required_attempt, trigger="no_op_convergence"):
+                    executed = (
+                        getattr(self, "_last_forced_test_requirement", None) or required_attempt
+                    )
+                    # The guard is spent on the action that ran. When the
+                    # fresh proof ran the survey refresh instead of the build,
+                    # the build is still owed, and the next convergence that
+                    # requires it forces it instead of closing the phase.
+                    self._no_op_convergence_floor_key = (
+                        str(machine.current_attempt_id),
+                        executed.action_text(),
+                    )
+                    if executed.action_text() == required_attempt.action_text():
+                        guidance = (
+                            "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
+                            "close the test phase before the harness executes the "
+                            f"required action: {required_attempt.action_text()}"
+                        )
+                    else:
+                        guidance = (
+                            "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
+                            "close the test phase this turn. "
+                            f"{self._forced_test_attempt_sentence(required_attempt, True)}. "
+                            "The test phase is judged again on the next turn."
+                        )
+                    self._add_system_guidance(guidance, priority=9)
+                    return False
+                refusal = getattr(self, "_forced_test_attempt_refusal", None)
+                if refusal:
+                    # The model was told the controller would run this action.
+                    # It did not run, so the phase is not closed on that
+                    # promise in this turn: it stays open and says why. Nothing
+                    # ran, so the guard is not spent: the next convergence
+                    # that still requires the action forces it again.
+                    self._no_op_convergence_floor_key = spent_before
                     self._add_system_guidance(
                         "TEST_ATTEMPT_REQUIRED: no-op completion claims cannot "
-                        "close the test phase before the harness executes the "
-                        f"required action: {required_attempt.action_text()}",
+                        f"close the test phase this turn. {refusal}",
                         priority=9,
                     )
                     return False
@@ -7785,7 +8393,20 @@ class ReActEngine:
         )
 
     def _execute_tool_call(self, call: ToolCall) -> ToolExecution:
-        """Execute one call and audit construction-time persistence failure."""
+        """Execute one call and audit construction-time persistence failure.
+
+        The model's call may run anything in the container, so it ends every
+        open overlay stretch's reading when it starts and when it ends.
+        """
+        from sag.runtime.env_overlay import end_overlay_stretches
+
+        end_overlay_stretches()
+        try:
+            return self._execute_tool_call_once(call)
+        finally:
+            end_overlay_stretches()
+
+    def _execute_tool_call_once(self, call: ToolCall) -> ToolExecution:
         try:
             return self._get_tool_orchestrator().execute(call)
         except OutputPersistenceError as exc:
@@ -8550,14 +9171,14 @@ class ReActEngine:
             return False
         required_attempt = self._missing_required_test_attempt()
         if required_attempt is not None:
-            self._force_required_test_attempt(
+            ran = self._force_required_test_attempt(
                 required_attempt,
                 trigger="loop_close",
             )
             self._add_system_guidance(
                 "TEST_ATTEMPT_REQUIRED: repeated pre-execution failures cannot close "
-                "a test-ready phase. The harness executed the required action: "
-                f"{required_attempt.action_text()}",
+                "a test-ready phase. "
+                + self._forced_test_attempt_sentence(required_attempt, ran),
                 priority=9,
             )
             return False
@@ -9096,6 +9717,7 @@ class ReActEngine:
         required = [
             AdvisorSection("ORIGINAL TASK AND CONSTRAINTS", task_text, priority=5, policy="keep"),
             AdvisorSection("CURRENT EVIDENCE DIGEST", digest, priority=10, policy="keep"),
+            *self._advisor_test_entry_sections(),
         ]
         note = getattr(self, "_advisor_actor_question", {})
         if getattr(self.config, "advisor_actor_note", True) and any(note.values()):
@@ -9295,6 +9917,176 @@ class ReActEngine:
         self._advisor_message_batches[0] = (messages, self._last_advisor_context)
         return messages
 
+    _ADVISOR_TEST_ENTRY_SECTION = "RECORDED FACTS AT TEST ENTRY"
+    # What the forced test attempt still requires, by the kind of action it names.
+    _FORCED_TEST_ATTEMPT_REQUIRES = {
+        "build": "one terminal test execution receipt from this test phase",
+        "search": "the result of the test run still pending",
+        "project": "a refreshed survey of where the tests run",
+    }
+
+    def _ci_commands_shown(self) -> bool:
+        """Whether the survey's CI test commands are shown: not with a pinned task,
+        which stays the only authority on the command."""
+        try:
+            return self._bound_acceptance_task() is None
+        except Exception:
+            return False
+
+    def _advisor_test_entry_sections(self) -> list:
+        """At the test phase's entry consult only: what the run has established
+        about the test command, and whether the harness still forces a test
+        attempt in this phase (the floor the test phase's gate starts from;
+        the gate also grades completion and the task, which is not stated
+        here).
+
+        The build phase's last receipt (command, exit, test counts) is already
+        in the evidence digest; these two are not, so without them the advisor
+        asks the worker to find out again what the run has recorded. When the
+        question is not asked, nothing is said of it. Every other consult gets
+        nothing from here.
+        """
+        trigger = getattr(self, "_active_advisor_trigger", None) or {}
+        phase = str(getattr(getattr(self, "phase_machine", None), "current_phase", "") or "")
+        if phase != "test" or trigger.get("reason") != "phase_entry":
+            return []
+        from .advisor_context import AdvisorSection
+        from .survey_brief import (
+            render_ci_test_command_entry_lines,
+            render_test_command_survey_line,
+        )
+
+        facts: Dict[str, Any] = {}
+        catalog = None
+        try:
+            trunk = self.context_manager.load_trunk_context()
+            summary = getattr(trunk, "environment_summary", None) or {}
+            line = render_test_command_survey_line(summary.get("survey_facts"))
+            if line:
+                facts["survey_test_command"] = line
+            ci_lines = (
+                render_ci_test_command_entry_lines(summary.get("survey_facts"))
+                if self._ci_commands_shown()
+                else []
+            )
+            if ci_lines:
+                facts["survey_ci_test_commands"] = ci_lines
+            catalog = self._catalog_totals(summary.get("test_catalog_summary"))
+        except Exception as exc:
+            logger.debug(f"test-entry survey facts unavailable: {exc}")
+        from .attempt_policy import NO_TEST_ATTEMPT_FORCED
+
+        try:
+            requirement, why = self._test_attempt_floor()
+        except Exception as exc:
+            logger.debug(f"test-entry forced test attempt unavailable: {exc}")
+        else:
+            if requirement is not None:
+                facts["forced_test_attempt"] = {
+                    "still_requires": self._FORCED_TEST_ATTEMPT_REQUIRES.get(
+                        str(requirement.required_action.get("tool")),
+                        "the action named here",
+                    ),
+                    # What the requirement is: dev4's advisor read it as the
+                    # whole gap ("one receipt, run it once").
+                    "still_requires_is": (
+                        "the least the harness accepts before the test phase can close, "
+                        "not the extent of the project's tests"
+                    ),
+                    "required_action": requirement.action_text(),
+                    "reason_code": requirement.reason_code,
+                }
+            elif why in NO_TEST_ATTEMPT_FORCED and why != "not_asked":
+                facts["forced_test_attempt"] = {
+                    "still_requires": None,
+                    "because": NO_TEST_ATTEMPT_FORCED[why],
+                }
+        if catalog is not None:
+            facts["test_catalog"] = catalog
+        if not facts:
+            return []
+        return [
+            AdvisorSection(
+                self._ADVISOR_TEST_ENTRY_SECTION, canonical_json(facts), priority=10, policy="keep"
+            )
+        ]
+
+    @staticmethod
+    def _catalog_totals(summary: Any) -> Optional[Dict[str, int]]:
+        """How many modules declare tests and how many tests, from the survey's catalog."""
+
+        if not isinstance(summary, Mapping):
+            return None
+        by_module = summary.get("by_module")
+        counts = [
+            count
+            for count in (by_module.values() if isinstance(by_module, Mapping) else ())
+            if type(count) is int and count > 0
+        ]
+        total = summary.get("total_tests")
+        declared = total if type(total) is int and total >= 0 else sum(counts)
+        if not counts and not declared:
+            return None
+        # The catalog names a module only for tests under `<dir>/src`; the
+        # root module's own tests are the ones no named module holds, so a
+        # single-module project is one module, not none.
+        root = 1 if declared > sum(counts) else 0
+        return {"modules_declaring_tests": len(counts) + root, "declared_tests": declared}
+
+    def _test_entry_worker_lines(self) -> List[str]:
+        """What the worker reads at test entry: the facts the advisor is given.
+
+        The survey's documented test command, when there is one; the CI's
+        tested-build commands on record, unless a pinned task is bound; and, while the
+        harness still requires a test attempt in this phase, that it does, the
+        action it will run, and that the worker may issue that action itself.
+        Computed once per test-phase attempt, so the entry message stays what
+        it was when the phase opened.
+        """
+
+        machine = getattr(self, "phase_machine", None)
+        if str(getattr(machine, "current_phase", "") or "") != "test":
+            return []
+        attempt = str(getattr(machine, "current_attempt_id", "") or "")
+        cached = getattr(self, "_test_entry_worker_cache", None)
+        if cached is not None and cached[0] == attempt:
+            return list(cached[1])
+        from .survey_brief import (
+            render_ci_test_command_entry_lines,
+            render_test_command_survey_line,
+        )
+
+        lines: List[str] = []
+        try:
+            trunk = self.context_manager.load_trunk_context()
+            summary = getattr(trunk, "environment_summary", None) or {}
+            line = render_test_command_survey_line(summary.get("survey_facts"))
+            if line:
+                lines.append(line)
+            if self._ci_commands_shown():
+                # The CI's commands with their job and guard, as the survey read
+                # them: facts, never a pinned task.
+                lines.extend(render_ci_test_command_entry_lines(summary.get("survey_facts")))
+        except Exception as exc:
+            logger.debug(f"test-entry survey facts unavailable for the worker: {exc}")
+        try:
+            requirement, _why = self._test_attempt_floor()
+        except Exception as exc:
+            logger.debug(f"test-entry forced test attempt unavailable for the worker: {exc}")
+            requirement = None
+        if requirement is not None:
+            still = self._FORCED_TEST_ATTEMPT_REQUIRES.get(
+                str(requirement.required_action.get("tool")), "the action named here"
+            )
+            action = requirement.action_text()
+            lines.append(
+                f"At test entry the harness still requires {still} before the phase can "
+                f"close. If none is recorded, it runs {action} itself; you may issue that "
+                "action yourself now."
+            )
+        self._test_entry_worker_cache = (attempt, tuple(lines))
+        return lines
+
     def _advisor_review_messages(self):
         """Task and observed facts first; archived originals stay behind source IDs."""
         from .acceptance_task import AcceptanceTask
@@ -9348,6 +10140,7 @@ class ReActEngine:
             AdvisorSection("UNRESOLVED JUDGE / FAILURE FACTS", canonical_json(self._advisor_problem_facts()), priority=10, policy="keep"),
             AdvisorSection("FAILURE EXCERPTS (incomplete; originals in catalog)", canonical_json(failures), priority=15, policy="excerpt"),
         ])
+        required.extend(self._advisor_test_entry_sections())
         note = getattr(self, "_advisor_actor_question", {})
         if getattr(self.config, "advisor_actor_note", True) and any(note.values()):
             required.append(AdvisorSection("ACTOR QUESTION AND HYPOTHESIS — UNVERIFIED", canonical_json(note), priority=20, policy="excerpt"))
@@ -10228,7 +11021,7 @@ class ReActEngine:
             logger.debug("Stopping the action batch after agent_no_progress closure")
             return "the finalizer closed this phase after agent no progress"
 
-        if result.error_code == "TEST_ATTEMPT_REQUIRED":
+        if self._result_forces_test_attempt(result):
             required_attempt = self._missing_required_test_attempt()
             if required_attempt is not None:
                 self._force_required_test_attempt(

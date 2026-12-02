@@ -34,6 +34,34 @@ from .python_env import detect_installer, ensure_venv_pip, venv_repair_note
 _JVM_BINDING_MARKERS = ("pom.xml", "build.gradle", "build.gradle.kts")
 
 
+def ref_names_commit(
+    execute: Any, clone_path: str, requested_ref: str, commit: Optional[str], **kwargs: Any
+) -> bool:
+    """Whether ``requested_ref`` names ``commit`` in the checkout at ``clone_path``.
+
+    A full commit id equal to ``commit`` names it with no git call. Any other
+    ref, a 40-hex id that is not ``commit`` included (it can be an annotated
+    tag object), is peeled to its commit locally with ``rev-parse --verify``;
+    nothing is fetched. With no way to run git, only the direct match counts.
+    """
+
+    ref = str(requested_ref or "").strip()
+    head = str(commit or "").strip().lower()
+    if not ref or not head:
+        return False
+    if ref.lower() == head:
+        return True
+    if not callable(execute):
+        return False
+    ref_spec = shlex.quote(f"{ref}^{{commit}}")
+    result = execute(
+        f"git -C {shlex.quote(clone_path)} rev-parse --verify --quiet {ref_spec}", **kwargs
+    ) or {}
+    if result.get("exit_code") != 0:
+        return False
+    return str(result.get("output") or "").strip().lower() == head
+
+
 def detect_jvm_binding_dir(project_type: Dict[str, Any], directory: str) -> Optional[str]:
     """Return the nested JVM-binding directory for a python-primary repo, else None.
 
@@ -519,18 +547,13 @@ class ProjectSetupTool(BaseTool):
         if project_type["build_files"]:
             output += f"📋 Build Files: {', '.join(project_type['build_files'])}\n"
 
-        # Detect Java version requirement for Java projects
+        # Detect the Java requirements for Java projects. The JDK to use is
+        # not narrated here: the `project` facade adds the survey's java line
+        # to every clone answer, from the survey, so a fresh clone and an
+        # existing checkout say the same thing.
         java_version_required = None
         if project_type["type"] in ["maven", "gradle"]:
             java_version_required = self._detect_java_version_requirement(clone_path, project_type)
-            if java_version_required:
-                output += f"☕ Java Version Required: {java_version_required}"
-                basis = getattr(self, "_detected_java_basis", None)
-                if project_type["type"] == "maven" and basis:
-                    from .java_versions import JAVA_CHOICE_BASIS_TEXT
-
-                    output += f" ({JAVA_CHOICE_BASIS_TEXT.get(basis, basis)})"
-                output += "\n"
 
         metadata = {
             "repository_url": repository_url,
@@ -937,7 +960,6 @@ class ProjectSetupTool(BaseTool):
 
         from sag.agent.physical_survey import read_ci_java_versions_from_checkout
 
-        from .build_preflight import active_java_runtime
         from .java_versions import choose_java_major, maven_java_requirements
 
         requirements = maven_java_requirements(list(zip(all_pom_contents, pom_locations)))
@@ -947,8 +969,8 @@ class ProjectSetupTool(BaseTool):
             str(ci.version_file_major) if ci.version_file_major is not None else None
         )
         self._detected_java_requirements = (project_path, requirements)
-        active = active_java_runtime(self.orchestrator)
-        choice = choose_java_major(requirements, active_version=active.get("version"))
+        # The survey's rule on the same requirements: the active JDK has no say.
+        choice = choose_java_major(requirements)
         self._detected_java_basis = choice.basis
         return choice.major
 
@@ -1022,7 +1044,11 @@ class ProjectSetupTool(BaseTool):
                     outcome = JdkPreflight(self.orchestrator).run(
                         java_version, requirements=requirements
                     )
-                    if outcome.mismatch or (outcome.unknown and not outcome.matched):
+                    # A JDK the hold made active satisfies the call as a
+                    # matching one does (the toolchain note alone does not
+                    # make it unknown).
+                    satisfied = outcome.matched or outcome.provisioned
+                    if outcome.mismatch or (outcome.unknown and not satisfied):
                         return {
                             "success": False,
                             "error": outcome.narration,
@@ -1039,7 +1065,11 @@ class ProjectSetupTool(BaseTool):
                         self._provision_required_maven_if_needed(directory)
                     return {
                         "success": bool(installed.get("success")),
-                        "installed": "Maven; active Java preserved after constraint verification",
+                        "installed": (
+                            f"Maven; Java {outcome.active_version} made active by the pre-flight"
+                            if outcome.provisioned
+                            else "Maven; active Java preserved after constraint verification"
+                        ),
                         "error": (
                             None
                             if installed.get("success")
@@ -1759,19 +1789,9 @@ class ProjectSetupTool(BaseTool):
                 logger.info(f"✅ Clone succeeded despite 'already exists' warning")
                 logger.info(f"✅ Verified git repository at: {target_directory}")
 
-                if not getattr(self.orchestrator, "adopted", False):
-                    # Return success with the verification info
-                    return ToolResult.completed_success(
-                        output=f"Repository cloned successfully to {target_directory}",
-                        metadata={
-                            "repository_url": repository_url,
-                            "target_directory": target_directory,
-                            "verification_details": verification_result["details"],
-                            "clone_warning": "Directory already existed but clone succeeded",
-                        },
-                    )
-                # In a container this run was given, the checkout is the
-                # framework's: say which commit it is at.
+                # The checkout already there is used as it is, in every
+                # configuration, and the answer says which commit it is at:
+                # the run pin takes its commit from this answer.
                 return self._existing_checkout_result(
                     repository_url=repository_url,
                     target_directory=target_directory,
@@ -1850,8 +1870,8 @@ class ProjectSetupTool(BaseTool):
         """The checkout that was already in the target directory, used as it is.
 
         Nothing is fetched, reset, cleaned or checked out: a checkout someone
-        else made (the benchmark framework's, at its frozen commit) stays
-        exactly as it was. The result states which commit it is at, read
+        else made (the benchmark framework's, at its frozen commit, or one made
+        earlier in the run with git itself) stays exactly as it was. The result states which commit it is at, read
         locally, and whether that is the requested ref, so a pinned task can
         tell whether the checkout is the one it asked for.
         """
@@ -1875,17 +1895,13 @@ class ProjectSetupTool(BaseTool):
         }
         if requested_ref:
             metadata["ref"] = requested_ref
-            ref_spec = shlex.quote(f"{requested_ref}^{{commit}}")
-            ref_result = self.orchestrator.execute_command(
-                f"git -C {shlex.quote(clone_path)} rev-parse --verify --quiet {ref_spec}",
+            ref_matches = ref_names_commit(
+                self.orchestrator.execute_command,
+                clone_path,
+                requested_ref,
+                resolved_commit,
                 workdir=working_directory,
             )
-            ref_commit = (
-                str(ref_result.get("output") or "").strip()
-                if ref_result.get("exit_code") == 0
-                else ""
-            )
-            ref_matches = bool(resolved_commit) and ref_commit == resolved_commit
             metadata["ref_matches"] = ref_matches
             if not ref_matches:
                 output += (
@@ -2152,8 +2168,10 @@ Project Setup Tool Usage Examples:
 
 1. Clone a repository (read-only Java version DETECTION; nothing is installed):
    project_setup(action="clone", repository_url="https://github.com/apache/tika.git")
-   # Reports "Java Version Required: 17" and stops. Install it explicitly with
-   # project(action='provision', java_version='17').
+   # Detects the Java requirements and stops; the `project` facade's clone
+   # answer adds the survey's java line ("java version to use: 17 ... Builds run
+   # on Java 17 until a build on it has failed."). Install another JDK
+   # explicitly with project(action='provision', java_version='21').
 
 2. Clone with specific options:
    project_setup(action="clone", repository_url="https://github.com/user/repo.git",

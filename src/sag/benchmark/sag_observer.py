@@ -1134,6 +1134,7 @@ class SAGRequirementObserver:
         from .native_evidence import maven_events
         from .requirements import bound_file, report_scope_errors
         from .wrapper_review import certified_invocation_inputs
+        from sag.runtime.job_log import truncated_log_size
 
         with self._lock:
             step = self._step(contract)
@@ -1149,6 +1150,8 @@ class SAGRequirementObserver:
                 or type(receipt.get("exit_code")) is not int
                 or not isinstance(output, str)
                 or output_content_hash(output) != receipt.get("output_content_hash")
+                # A log read in part cannot show every goal ran: no proof.
+                or truncated_log_size(output) is not None
             ):
                 return None
             observed = self.export_invocation(receipt["contract_id"])

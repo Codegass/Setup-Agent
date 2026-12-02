@@ -25,6 +25,23 @@ JDKs that only analysis, release, publishing or documentation jobs set up are
 returned apart (``other_majors``) and are not candidates. Early-access and
 other not-yet-released versions name nothing.
 
+Which JDK a build step is launched on: the job's steps are read in order.
+After `actions/setup-java` runs, `JAVA_HOME` and the front of `PATH` are those
+of the JDK it set up last; earlier JDKs stay installed and reachable only
+through `JAVA_HOME_<major>_<ARCH>` (a Maven toolchain, for example). So a
+setup step without `if:` replaces the JDKs a later step can be launched on, a
+setup step with `if:` (or inside a local action called under `if:`) adds to
+them, since it may not have run, and an unconditional setup step whose version
+cannot be read leaves the launcher unknown. Each test-running build step
+counts the JDKs it can be launched on; JDKs the job sets up but launches no
+such step on go to ``other_majors``. A build step that runs with a `JAVA_HOME`
+the YAML sets (`env: JAVA_HOME:` on the step, the job or the workflow;
+`JAVA_HOME=... mvn`; `export JAVA_HOME`) is listed under ``skipped`` and counts
+nothing. A step that writes `JAVA_HOME` to `$GITHUB_ENV` leaves the launcher
+unknown for the steps after it, until the next unconditional setup step. A
+reusable workflow's `java-version` input counts as the JDK its tested build
+runs on.
+
 How a `run:` script is read:
 
 - The command word may follow shell keywords and grouping (`then`, `do`,
@@ -141,6 +158,9 @@ class CiJavaVersions:
     files_read: Tuple[str, ...] = ()
     version_file_major: Optional[int] = None
     version_file: Optional[str] = None
+    # The CI's tested-build commands (``ci_test_commands.read_ci_test_commands``),
+    # read from the same files by the survey; None when not read.
+    test_commands: Optional[Dict[str, Any]] = None
 
     @property
     def files(self) -> Tuple[str, ...]:
@@ -592,15 +612,20 @@ class _Collector:
 
 def _job_steps(
     steps: Sequence[Any], actions: Mapping[str, Any], collector: _Collector, path: str, job_id: str
-) -> List[Tuple[Dict[Any, Any], Mapping[Any, Any]]]:
-    """The job's steps with each local composite action's steps written in (one level)."""
-    expanded: List[Tuple[Dict[Any, Any], Mapping[Any, Any]]] = []
+) -> List[Tuple[Dict[Any, Any], Mapping[Any, Any], bool]]:
+    """The job's steps with each local composite action's steps written in (one level).
+
+    Each step comes with its environment and whether it may not have run: a
+    step with its own `if:`, or a step of a local action called under `if:`.
+    """
+    expanded: List[Tuple[Dict[Any, Any], Mapping[Any, Any], bool]] = []
     for step in steps:
         if not isinstance(step, dict):
             continue
+        conditional = "if" in step
         local = _local_action_name(step.get("uses"))
         if local is None:
-            expanded.append((step, _mapping(step.get("env"))))
+            expanded.append((step, _mapping(step.get("env")), conditional))
             continue
         if local not in actions:
             collector.skip(path, job_id, f"local action {local} was not read")
@@ -613,8 +638,50 @@ def _job_steps(
                 if _local_action_name(inner.get("uses")) is not None:
                     collector.skip(path, job_id, f"nested local action inside {local} not read")
                     continue
-                expanded.append((inner, {**_mapping(step.get("env")), **_mapping(inner.get("env"))}))
+                expanded.append(
+                    (
+                        inner,
+                        {**_mapping(step.get("env")), **_mapping(inner.get("env"))},
+                        conditional or "if" in inner,
+                    )
+                )
     return expanded
+
+
+# A build step that points JAVA_HOME somewhere itself: which JDK it runs on
+# cannot be read from the YAML. Only an assignment counts: one at the start of
+# a command (after `;`, `&&`, `|`, `(`, `then`, `do`, `else` or `env`, and
+# after other assignments or a command wrapper such as `sudo -E` or
+# `xvfb-run -a`), or a name `export` sets. `echo JAVA_HOME=...` and
+# `grep JAVA_HOME= ...` only print or search it, and `TOOLCHAIN_JAVA_HOME=` is
+# another variable.
+_ASSIGNMENT = r"[A-Za-z_][A-Za-z0-9_]*=\S*\s+"
+# A wrapper word and its options; an option may take one value (`sudo -u runner`).
+_WRAPPER = r"(?:sudo|time|nice|nohup|xvfb-run|env)(?:\s+-[^\s=]*(?:\s+[^\s=-][^\s=]*)?)*\s+"
+_SETS_JAVA_HOME_RE = re.compile(
+    r"(?:^|[;&|(]|\b(?:then|do|else|env)\b)\s*"
+    rf"(?:{_WRAPPER}|{_ASSIGNMENT})*JAVA_HOME="
+    r"|\bexport\s+(?:[A-Za-z_][A-Za-z0-9_]*(?:=\S*)?\s+)*JAVA_HOME(?![A-Za-z0-9_])",
+    re.MULTILINE,
+)
+# A step that hands JAVA_HOME to every later step: `echo "JAVA_HOME=..." >>
+# $GITHUB_ENV` (any quoting of the file name). `TOOLCHAIN_JAVA_HOME=` is
+# another variable.
+_JAVA_HOME_TO_GITHUB_ENV_RE = re.compile(
+    r"(?<![A-Za-z0-9_])JAVA_HOME=[^\n]*>>\s*[\"']?\$\{?GITHUB_ENV\b", re.MULTILINE
+)
+
+
+def _sets_java_home(script: Any, env: Mapping[Any, Any]) -> bool:
+    """Whether a build step runs with a JAVA_HOME the YAML sets for it: in the
+    step's, the job's or the workflow's `env:`, or in its own script."""
+    if "JAVA_HOME" in env:
+        return True
+    return isinstance(script, str) and bool(_SETS_JAVA_HOME_RE.search(script))
+
+
+def _writes_java_home_to_github_env(script: Any) -> bool:
+    return isinstance(script, str) and bool(_JAVA_HOME_TO_GITHUB_ENV_RE.search(script))
 
 
 def _read_workflow(
@@ -643,8 +710,10 @@ def _read_workflow(
             matrix=_mapping(job.get("strategy")).get("matrix"),
             env_layers=(_mapping(job.get("env")), workflow_env),
         )
+        # The JDKs a tested build step was launched on, and every JDK the job
+        # set up; the second minus the first goes to `other`.
+        launched: List[Any] = []
         setup_values: List[Any] = []
-        tested = False
         scanning = False
         if isinstance(job.get("uses"), str):
             # A reusable workflow: its steps cannot be seen, so a java-version
@@ -655,11 +724,16 @@ def _read_workflow(
                 if why:
                     collector.skip(path, job_id, why)
                 setup_values.extend(values)
-                tested = True
+                launched.extend(values)
         else:
             raw_steps = job.get("steps")
             steps = _list(raw_steps, _MAX_STEPS)
-            for step, step_env in _job_steps(steps, actions, collector, path, job_id):
+            # The JDKs JAVA_HOME may point at when the next step starts. An
+            # unconditional setup step replaces them (setup-java puts the JDK
+            # it set up last on JAVA_HOME and PATH); one under `if:` may not
+            # have run, so it adds to them.
+            launcher: List[Any] = []
+            for step, step_env, conditional in _job_steps(steps, actions, collector, path, job_id):
                 if not collector.spend_step(path, job_id):
                     break
                 uses = step.get("uses")
@@ -669,6 +743,7 @@ def _read_workflow(
                     scanning = True
                 if _setup_uses(uses):
                     with_block = _mapping(step.get("with"))
+                    values: List[Any] = []
                     if "java-version" in with_block:
                         step_context = _JobContext(
                             path, job_id, context.matrix, (step_env, *context.env_layers)
@@ -676,22 +751,51 @@ def _read_workflow(
                         values, why = _resolve_value(with_block["java-version"], step_context)
                         if why:
                             collector.skip(path, job_id, why)
-                        setup_values.extend(values)
                     elif "java-version-file" in with_block:
                         collector.skip(path, job_id, "java-version-file is not read")
                     else:
                         collector.skip(path, job_id, "setup step names no java-version")
-                if not tested and collector.runs_tested_build(
-                    step.get("run"), {**workflow_env, **context.env_layers[0], **step_env}
-                ):
-                    tested = True
+                    setup_values.extend(values)
+                    if conditional:
+                        launcher.extend(value for value in values if value not in launcher)
+                    else:
+                        # A JDK that cannot be named still takes JAVA_HOME:
+                        # the launcher is then unknown, and names nothing.
+                        launcher = list(values)
+                script = step.get("run")
+                step_scope_env = {**workflow_env, **context.env_layers[0], **step_env}
+                if collector.runs_tested_build(script, step_scope_env):
+                    if _sets_java_home(script, step_scope_env):
+                        collector.skip(
+                            path,
+                            job_id,
+                            "a build step sets JAVA_HOME itself; its JDK is not read",
+                        )
+                    else:
+                        launched.extend(value for value in launcher if value not in launched)
+                if _writes_java_home_to_github_env(script):
+                    # Later steps run on whatever that JAVA_HOME names, which
+                    # the YAML does not say: the launcher is unknown until the
+                    # next unconditional setup step.
+                    collector.skip(
+                        path,
+                        job_id,
+                        "a step writes JAVA_HOME to $GITHUB_ENV; the JDK later steps run on "
+                        "is not read",
+                    )
+                    launcher = []
         # A code-scanning job builds to analyse, not to test.
-        target = collector.tested if tested and not scanning else collector.other
+        tested = launched if not scanning else []
         for value in setup_values:
             major = java_major_from_ci_value(value)
             if major is None:
                 collector.skip(path, job_id, f"java-version {_short(value)} is not a released JDK")
                 continue
+            target = (
+                collector.tested
+                if any(java_major_from_ci_value(other) == major for other in tested)
+                else collector.other
+            )
             collector._add(target, major, (path, job_id))
 
 

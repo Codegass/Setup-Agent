@@ -20,7 +20,13 @@ from sag.agent.evidence_publications import (
     latest_publication_raw_sha256,
     publish_evidence_revision,
 )
+from sag.runtime import overlay_stretch as _stretches
 from sag.runtime.container_io import read_container_text, resolve_control_execute
+from sag.runtime.overlay_stretch import (  # noqa: F401  (re-exported)
+    end_overlay_stretches,
+    overlay_stretch,
+    overlay_unchanged_guard,
+)
 from sag.utils.container_io import compare_publish_container_text_atomic
 
 DEFAULT_OVERLAY_JSON = "/workspace/.setup_agent/env_overlay.json"
@@ -70,6 +76,9 @@ class EnvOverlayStore:
         self._loaded_raw: Optional[str] = None
         self._loaded_head_sha256: str = "0" * 64
         self._loaded_authorized = False
+        # Whether the last load used a reading held by an open stretch rather
+        # than a read of its own; the runner then guards its command with it.
+        self.last_reading_held = False
 
     def inspect(self) -> dict[str, Any]:
         """Return the current overlay, recovering invalid state to an empty overlay."""
@@ -108,6 +117,12 @@ class EnvOverlayStore:
             return "absent"
 
         payload = self._canonical_overlay_json(self._empty_overlay())
+        try:
+            return self._bootstrap_replace(payload, previous)
+        finally:
+            end_overlay_stretches()
+
+    def _bootstrap_replace(self, payload: str, previous: str) -> str:
         # Reuse the store's one production/test-double CAS boundary.  The
         # previous bytes are a compare token only; no field is parsed or
         # preserved from the foreign body.
@@ -140,15 +155,28 @@ class EnvOverlayStore:
     def authorized_environment(
         self,
         base_environment: Optional[Mapping[str, Any]] = None,
+        *,
+        reuse_stretch_reading: bool = False,
     ) -> dict[str, str]:
         """Derive one runner environment from the exact host-authorized JSON head.
 
         The generated ``env_overlay.sh`` is deliberately not consulted.  An
         invalid, stale, deleted, mirror-only or otherwise unpublished JSON
         body makes the overlay unavailable rather than partially applying it.
+
+        ``reuse_stretch_reading`` lets an open ``overlay_stretch`` answer the
+        container read; the host check runs on those bytes exactly as on a
+        fresh read, and ``last_reading_held`` / ``_loaded_raw`` tell the runner
+        which bytes its command must find unchanged.
         """
 
-        overlay, warnings = self._load_overlay()
+        overlay, warnings = self._load_overlay(reuse_stretch_reading=reuse_stretch_reading)
+        if warnings and self.last_reading_held:
+            # The held bytes no longer pass the host check (the head moved by
+            # a path that did not end the stretch): read the file again, as a
+            # command outside any stretch would have.
+            end_overlay_stretches()
+            overlay, warnings = self._load_overlay(reuse_stretch_reading=reuse_stretch_reading)
         if warnings:
             raise EnvOverlayUnavailableError("; ".join(warnings))
 
@@ -673,12 +701,32 @@ class EnvOverlayStore:
             requirement=requirement,
         )
 
-    def _load_overlay(self) -> tuple[dict[str, Any], list[str]]:
+    def _read_overlay_raw(self, reuse_stretch_reading: bool) -> Optional[str]:
+        """The overlay file's bytes: this stretch's reading, or a read of its own.
+
+        Only a runner's read (``reuse_stretch_reading``) made inside an open
+        stretch becomes its reading. A read that fails is never held: the next
+        command reads again, as today.
+        """
+
+        self.last_reading_held = False
+        held, generation = _stretches.held_reading(self.orchestrator, self.overlay_json)
+        if reuse_stretch_reading and held is not None:
+            self.last_reading_held = True
+            return held.raw
+        raw = self._read_file(self.overlay_json)
+        if reuse_stretch_reading:
+            _stretches.hold_reading(self.orchestrator, self.overlay_json, raw, generation)
+        return raw
+
+    def _load_overlay(
+        self, *, reuse_stretch_reading: bool = False
+    ) -> tuple[dict[str, Any], list[str]]:
         self._loaded_raw = None
         self._loaded_head_sha256 = "0" * 64
         self._loaded_authorized = False
         try:
-            raw = self._read_file(self.overlay_json)
+            raw = self._read_overlay_raw(reuse_stretch_reading)
             authority = evidence_publication_authority_for(self.orchestrator)
             observed: dict[str, MutablePublicationObservation] = {}
             normalized: dict[str, Any] | None = None
@@ -712,6 +760,14 @@ class EnvOverlayStore:
             return self._empty_overlay(), [f"Env overlay unavailable at {self.overlay_json}: {exc}"]
 
     def _write_overlay(self, overlay: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._write_overlay_once(overlay)
+        finally:
+            # Whatever reached the container or the host, no stretch may keep
+            # a reading from before this write.
+            end_overlay_stretches()
+
+    def _write_overlay_once(self, overlay: dict[str, Any]) -> dict[str, Any]:
         if not self._loaded_authorized:
             raise EnvOverlayUnavailableError(
                 "env overlay update requires one exact current host-published predecessor"

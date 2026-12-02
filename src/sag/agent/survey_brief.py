@@ -13,13 +13,24 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any, List
 
+from sag.tools.internal.java_hold import java_line_sentence
 from sag.tools.internal.java_versions import JAVA_CHOICE_BASIS_TEXT
 
 SURVEY_LINE_PREFIX = "Survey: "
 MAX_SURVEY_BRIEF_CHARS = 900
+# The analyze answer's fact-sheet metadata key for what builds run on now. The
+# `project` facade adds it from the hold's state; the engine renders it at the
+# end of the fact sheet's java line (the fact sheet itself states facts only).
+JAVA_HOLD_SENTENCE_KEY = "java_hold_sentence"
 
 _CLOSING_LINE = (
     "Survey: these are observed facts recorded by the harness, not a plan or a runner choice."
+)
+# With a JDK choice the java line is not only an observation: builds run on
+# that JDK (`java_hold`), and the closing line says so.
+_CHOICE_CLOSING_LINE = (
+    "Survey: apart from the java version to use, these are observed facts recorded by the "
+    "harness, not a plan or a runner choice."
 )
 # Per-line cap so one long fact cannot crowd every later line out of the budget.
 _LINE_CAP = 300
@@ -113,13 +124,77 @@ def _ci_part(facts: Mapping[str, Any]) -> str:
     return f"CI builds on {', '.join(versions)}" + (f" in {', '.join(files)}" if files else "")
 
 
-def render_java_choice(facts: Mapping[str, Any]) -> str:
+def has_java_choice(facts: Mapping[str, Any]) -> bool:
+    """Whether the facts carry the Maven survey's JDK choice (a major and its basis)."""
+    return _has(facts.get("java_version")) and _has(facts.get("java_version_basis"))
+
+
+def holds_java_choice(facts: Mapping[str, Any]) -> bool:
+    """Whether builds are held on the facts' JDK choice: a choice the survey
+    did not record as one the pre-flight leaves unheld (``java_choice_held``)."""
+    return has_java_choice(facts) and facts.get("java_choice_held") is not False
+
+
+def render_java_choice(
+    facts: Mapping[str, Any],
+    *,
+    released: Any = False,
+    task_major: Any = None,
+    with_hold: bool = True,
+) -> str:
     """One line: the JDK to use and why, with what the CI and the build files say.
 
     The Maven survey records a choice basis and the declared range; a fact set
     without them (Gradle, or an older survey) keeps the build-config number and
-    adds the CI's JDKs when known.
+    adds the CI's JDKs when known. With a choice, the line ends with what will
+    happen: builds run on it until a build on it has failed (``released``: the
+    hold has ended, "build" or "install" saying how, so a JDK the model
+    provisions is kept). A bound pinned task's launcher JDK (``task_major``)
+    is the one builds run on; several (a tuple) hold nothing. ``with_hold``
+    False leaves the sentence out, for a caller that adds it from the hold's
+    state (`hold_sentence`).
     """
+    body = _java_choice_body(facts)
+    if not with_hold:
+        return body
+    sentence = hold_sentence(facts, released=released, task_major=task_major)
+    return f"{body}. {sentence}" if body and sentence else body
+
+
+# What `describe_declared_java` says when no range bounds the JDK.
+_NO_RANGE_WORDS = frozenset(
+    {"a Java range SAG cannot read", "Java bounds that contradict each other", "no Java version"}
+)
+
+
+def hold_sentence(
+    facts: Mapping[str, Any], *, released: Any = False, task_major: Any = None
+) -> str:
+    """The java line's closing sentence: what builds run on ("" without a
+    choice, and "" for a choice the pre-flight does not hold unless a pinned
+    task's JDK is named)."""
+    if not has_java_choice(facts):
+        return ""
+    if not task_major and not holds_java_choice(facts):
+        return ""
+    declared = facts.get("java_declared")
+    # The line already names the range; the release sentence refers to it.
+    in_range = (
+        ""
+        if _has(declared)
+        and str(declared) not in _NO_RANGE_WORDS
+        and not facts.get("java_unresolved")
+        else None
+    )
+    return java_line_sentence(
+        _text(facts["java_version"], 40),
+        released_now=released,
+        task_major=task_major,
+        declared=in_range,
+    )
+
+
+def _java_choice_body(facts: Mapping[str, Any]) -> str:
     ci = _ci_part(facts)
     if not (_has(facts.get("java_version_basis")) or _has(facts.get("java_declared"))):
         if not _has(facts.get("java_version")):
@@ -167,9 +242,38 @@ def render_java_choice(facts: Mapping[str, Any]) -> str:
     return f"{head} ({'; '.join(parts)})"
 
 
+def render_java_survey_line(
+    facts: Mapping[str, Any],
+    *,
+    released: Any = False,
+    task_major: Any = None,
+    limit: Any = None,
+) -> str:
+    """The java line as one ``Survey:`` line; "" when the facts name no JDK.
+
+    The facts are cut at 300 characters like every survey line; the sentence
+    saying what builds run on follows them whole. With ``limit`` the whole
+    line fits in that many characters, the facts cut first ("" when even the
+    sentence does not fit with a useful part of them).
+    """
+    body = _java_line(facts)
+    if not body:
+        return ""
+    sentence = hold_sentence(facts, released=released, task_major=task_major)
+    room = _LINE_CAP if limit is None else int(limit)
+    if sentence:
+        room = min(_LINE_CAP, room - len(sentence) - 2) if limit is not None else _LINE_CAP
+        if room < _MIN_CUT_LINE:
+            return ""
+        return f"{_cut(SURVEY_LINE_PREFIX + body, room)}. {sentence}"
+    if room < _MIN_CUT_LINE:
+        return ""
+    return _cut(SURVEY_LINE_PREFIX + body, room)
+
+
 def _java_line(facts: Mapping[str, Any]) -> str:
     parts = []
-    choice = render_java_choice(facts)
+    choice = _java_choice_body(facts)
     if choice:
         parts.append(choice)
     documentation = facts.get("documentation")
@@ -219,16 +323,58 @@ def _command_line(facts: Mapping[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def _ci_command_line(facts: Mapping[str, Any]) -> str:
+    """The CI's tested-build commands in one line: counts, and a job whose steps
+    a matrix axis selects (see `ci_test_commands`)."""
+    from sag.tools.internal.ci_test_commands import render_ci_test_commands_survey_line
+
+    line = render_ci_test_commands_survey_line(facts.get("ci_test_commands"))
+    return line[len(SURVEY_LINE_PREFIX) :] if line.startswith(SURVEY_LINE_PREFIX) else line
+
+
+def render_ci_test_command_entry_lines(facts: Any) -> List[str]:
+    """The CI's tested-build commands as the test entry lists them, or []."""
+    from sag.tools.internal.ci_test_commands import render_ci_test_commands_entry
+
+    if not isinstance(facts, Mapping):
+        return []
+    return render_ci_test_commands_entry(facts.get("ci_test_commands"))
+
+
+def render_test_command_survey_line(facts: Any) -> str:
+    """The survey's documented test commands as one ``Survey:`` line, or ""."""
+    if not isinstance(facts, Mapping):
+        return ""
+    documentation = facts.get("documentation")
+    if not isinstance(documentation, Mapping):
+        return ""
+    commands = _items(documentation.get("test_commands"), first=3, limit=120)
+    if not commands:
+        return ""
+    return _cut(f"{SURVEY_LINE_PREFIX}documented test commands: {', '.join(commands)}", _LINE_CAP)
+
+
 def _cut(line: str, limit: int) -> str:
     return line if len(line) <= limit else line[: limit - 1] + "…"
 
 
-def render_survey_brief(environment_summary: Any) -> List[str]:
+def render_survey_brief(
+    environment_summary: Any,
+    *,
+    released: Any = False,
+    task_major: Any = None,
+    ci_commands: bool = True,
+) -> List[str]:
     """The survey facts as ``Survey: `` lines, at most 900 characters in all.
 
     Returns ``[]`` when the trunk carries no ``survey_facts``. A line whose
     facts are missing is left out; lines that do not fit are cut at the end
-    (with ``…``) or dropped, so the closing line always survives.
+    (with ``…``) or dropped, so the closing line always survives. The java
+    line says what builds run on (see `render_java_choice`); the closing line
+    then excepts it. The CI's test commands line comes after the fact lines,
+    with 300 characters of its own beside the 900, so it never crowds them out;
+    ``ci_commands`` False leaves it out (a pinned task is then the only
+    authority on the command).
     """
     if not isinstance(environment_summary, Mapping):
         return []
@@ -243,9 +389,12 @@ def render_survey_brief(environment_summary: Any) -> List[str]:
     }
     if not fact_lines:
         return []
+    if 1 in fact_lines:
+        fact_lines[1] = render_java_survey_line(facts, released=released, task_major=task_major)
+    closing = _CHOICE_CLOSING_LINE if has_java_choice(facts) else _CLOSING_LINE
     # The budget is spent in order of use to the model (documented commands
     # before the dependency sample); the lines are printed in their own order.
-    used = len(_CLOSING_LINE)
+    used = len(closing)
     kept = {}
     for position in sorted(fact_lines, key=_BUDGET_ORDER.index):
         line = fact_lines[position]
@@ -253,7 +402,17 @@ def render_survey_brief(environment_summary: Any) -> List[str]:
         if len(line) > room:
             if room < _MIN_CUT_LINE:
                 continue
-            line = _cut(line, room)
+            if position == 1:
+                # The java line keeps its closing sentence whole.
+                line = render_java_survey_line(
+                    facts, released=released, task_major=task_major, limit=room
+                )
+                if not line:
+                    continue
+            else:
+                line = _cut(line, room)
         kept[position] = line
         used += len(line) + 1
-    return [*(kept[position] for position in sorted(kept)), _CLOSING_LINE]
+    ci_line = _ci_command_line(facts) if ci_commands else ""
+    ci = [_cut(SURVEY_LINE_PREFIX + ci_line, _LINE_CAP)] if ci_line else []
+    return [*(kept[position] for position in sorted(kept)), *ci, closing]

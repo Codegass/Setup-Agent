@@ -90,6 +90,7 @@ from sag.agent.receipt_test_rows import (
     validate_testcase_execution_row,
 )
 from sag.runtime.container_io import resolve_control_execute
+from sag.runtime.job_log import JOB_LOG_TRUNCATED
 from sag.utils.container_io import (
     WRITE_COMPARE_CONFLICT,
     WRITE_INVALID_ARGUMENTS,
@@ -242,9 +243,15 @@ GRADLE_CLAIMS_UNIDENTIFIED = "gradle_claimed_reports_unidentified"
 # without one carries this beside the measurement: the absence is real and its
 # meaning is unestablished. It is never evidence that tests were expected.
 GRADLE_TEST_ABSENCE_UNDECIDED = "gradle_test_absence_disposition_unknown"
+# The job's log was larger than `sag.runtime.job_log.LIMIT_BYTES`, was read as
+# its head and tail, and the bounded pass for the lines a module list is read
+# from (Gradle's task rows, Maven's project headers) did not answer. A list
+# parsed from the head and tail alone would name only some of its modules.
+# (`JOB_LOG_TRUNCATED`, imported from `sag.runtime.job_log`.)
 DECLARED_OMISSION_REASONS = frozenset(
     {
         "maven_reactor_summary_boundaries_unavailable",
+        JOB_LOG_TRUNCATED,
         GRADLE_NO_TEST_REPORTS,
         GRADLE_NO_CLAIMED_TEST_REPORTS,
         GRADLE_SUITE_TOTALS_UNREADABLE,
@@ -343,6 +350,7 @@ _RECEIPT_V2_OPTIONAL_FIELDS = frozenset(
         "gradle_row_disclosure",
         "capability_observations",
         "module_outcomes",
+        "test_goal_skips",
         "excluded_claimed_paths",
         "evidence_omissions",
     }
@@ -363,6 +371,7 @@ _RECEIPT_OMITTABLE_EVIDENCE_FIELDS = frozenset(
         "gradle_row_disclosure",
         "capability_observations",
         "module_outcomes",
+        "test_goal_skips",
     }
 )
 _RECEIPT_V1_FIELDS = frozenset(
@@ -3146,6 +3155,10 @@ def validate_receipt_v2(
         _validate_capability_observations(receipt.get("capability_observations"))
     if "module_outcomes" in receipt:
         _validate_module_outcomes(receipt.get("module_outcomes"), receipt=receipt)
+    if "test_goal_skips" in receipt:
+        from sag.agent.skipped_test_goals import validate_test_goal_skips
+
+        validate_test_goal_skips(receipt.get("test_goal_skips"))
     if "excluded_claimed_paths" in receipt:
         excluded = receipt.get("excluded_claimed_paths")
         if type(excluded) is not int or excluded <= 0:
@@ -3255,6 +3268,7 @@ def build_receipt(
     excluded_claimed_paths: Optional[int] = None,
     effective_jdk: Optional[Mapping[str, Any]] = None,
     producer_observations: Optional[Mapping[str, Any]] = None,
+    test_goal_skips: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble a schema-v2 receipt. Absent facts serialize as absent keys.
 
@@ -3472,6 +3486,17 @@ def build_receipt(
             modules,
             lambda value: _validate_module_outcomes(value, receipt=receipt),
         )
+    # What Maven itself said about each test goal of this run: which ones it
+    # printed "Tests are skipped." for, or that this could not be read
+    # (`skipped_test_goals`). Absent for every runner but Maven.
+    if test_goal_skips is not None:
+        from sag.agent.skipped_test_goals import validate_test_goal_skips
+
+        _attach(
+            "test_goal_skips",
+            dict(test_goal_skips) if isinstance(test_goal_skips, Mapping) else test_goal_skips,
+            validate_test_goal_skips,
+        )
     # The fields are all in; now they answer to each other. A contradiction
     # costs the field that claimed it, exactly as an unrepresentable shape does.
     _withdraw_unreconciled(receipt, omissions)
@@ -3681,6 +3706,7 @@ def record_invocation(
     effective_jdk: Optional[Mapping[str, Any]] = None,
     toolchain_observation: Optional[Mapping[str, str]] = None,
     producer_observations: Optional[Mapping[str, Any]] = None,
+    job_log_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persist the receipt for one runner call; return its ToolResult metadata.
 
@@ -3758,6 +3784,27 @@ def record_invocation(
         gradle_row_disclosure is None and bool(diagnostic_rows)
     )
     row_bound_disclosure = disclose_row_bounds(parsed_rows) if carries_bounded_rows else None
+    # Maven's own word on each test goal, read from the job's log in the
+    # container with one bounded command (or from the in-band output when the
+    # dispatch kept no log). A failure here is a "not known" record, never a
+    # lost receipt.
+    try:
+        from sag.agent.skipped_test_goals import read_test_goal_skips
+
+        goal_skips = read_test_goal_skips(
+            execute,
+            tool=tool,
+            argv=argv,
+            working_directory=working_directory,
+            domain_id=resolved_domain_id,
+            log_path=job_log_path,
+            output=output,
+        )
+    except Exception as exc:
+        logger.debug(f"test goal skips unavailable: {exc}")
+        goal_skips = (
+            {"state": "unknown", "reason": "log_unreadable"} if tool == "maven" else None
+        )
     receipt = build_receipt(
         receipt_id=resolved_receipt_id,
         run_id=resolved_run_id,
@@ -3835,6 +3882,7 @@ def record_invocation(
         excluded_claimed_paths=excluded_claimed_paths,
         effective_jdk=effective_jdk,
         producer_observations=normalized_producer_observations,
+        test_goal_skips=goal_skips,
         **survey_pins(requirements),
     )
     persistence = write_receipt_result(execute, receipt)

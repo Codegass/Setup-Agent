@@ -1950,8 +1950,13 @@ def test_a_member_in_another_session_keeps_the_refusal(monkeypatch):
         "term_sent",
         "kill_sent",
         "group_live",
+        "members_left",
+        "kill_wait_polls",
         "recorded_at",
     }
+    # No KILL was sent, so nothing was waited on; the members are as last listed.
+    assert record["kill_wait_polls"] == 0
+    assert record["members_left"] == []
 
 
 @pytest.mark.parametrize(

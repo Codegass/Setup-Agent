@@ -11,6 +11,8 @@ import posixpath
 import shlex
 from pathlib import Path
 
+from sag.runtime.job_log import truncated_log_size
+
 from .evaluator import evaluate
 from .recorder import no_symlinks, reference, write_json
 from .requirements import evaluation_identity, validate_requirements
@@ -186,6 +188,9 @@ def export_sag_requirements(orchestrator, state, *, validator, project_root, tas
                 if contract_receipt_binding_problem(contract, receipt) or receipt.get("compliance") != "exact":
                     raise ValueError("Selected receipt contract is not exact")
                 text = _bound_output(orchestrator, state, receipt, output_storage)
+                # A log above SAG's read bound is bound as its head and tail
+                # around a line stating what was not read: never a complete log.
+                truncated_size = truncated_log_size(text)
                 directory = out / step.id
                 directory.mkdir(exist_ok=True)
                 write_json(directory / "receipt.json", receipt)
@@ -202,12 +207,15 @@ def export_sag_requirements(orchestrator, state, *, validator, project_root, tas
                           "runner": step.runner, "argv": list(step.argv), "observed_argv": shlex.split(receipt["argv"]),
                           "cwd": step.cwd, "status": "completed" if dispatch_terminated(receipt) else "unavailable",
                           "exit_code": receipt.get("exit_code"), "log": reference(base, directory / "output.log"),
-                          "log_complete": True, "source_receipt": receipt_ref,
+                          "log_complete": truncated_size is None, "source_receipt": receipt_ref,
                           "source_contract": reference(base, directory / "contract.json"),
                           "runtime": {"source": "sag_host_authorized_receipt", "sag_dispatch_receipt": receipt_ref},
                           "effective_execution": {"inputs_complete": False, "serial": False, "wrapper_reviewed": False},
                           "reports": reports, "reports_collection_complete": False, "artifacts": [],
-                          "adapter_errors": report_errors}
+                          "adapter_errors": [*report_errors, *(
+                              [f"The job log is {truncated_size} bytes; only its first and last "
+                               "parts were read, so the exported log is incomplete"]
+                              if truncated_size is not None else [])]}
                 observer = getattr(orchestrator, "requirement_observer", None)
                 if observer is not None:
                     observation = observer.export_invocation(receipt["contract_id"], base=base)

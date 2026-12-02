@@ -322,6 +322,14 @@ def _test_catalog_summary(analysis: Mapping[str, Any]) -> dict[str, Any]:
     return summary
 
 
+def _ci_test_command_facts(record: Any) -> dict[str, Any]:
+    """The CI's tested-build commands: the survey's bounded, ranked copy."""
+    from sag.tools.internal.ci_test_commands import compact_ci_test_commands
+
+    compact = compact_ci_test_commands(record)
+    return dict(compact) if compact else {}
+
+
 def _compact_metadata_fallback(
     analysis: Mapping[str, Any],
     facts: Mapping[str, Any],
@@ -392,6 +400,9 @@ def project_fact_sheet_metadata(analysis: Mapping[str, Any]) -> dict[str, Any]:
     python = _python_facts(analysis.get("python_config"))
     if python:
         facts["python_config"] = python
+    ci_commands = _ci_test_command_facts(analysis.get("ci_test_commands"))
+    if ci_commands:
+        facts["ci_test_commands"] = ci_commands
     catalog = _test_catalog_summary(analysis)
     if catalog:
         facts["test_catalog_summary"] = catalog
@@ -400,6 +411,11 @@ def project_fact_sheet_metadata(analysis: Mapping[str, Any]) -> dict[str, Any]:
     # second recursive pass: legitimate domain coordinates are six levels deep
     # once wrapped in the public envelope and must not become "<depth-limited>".
     projected = with_project_fact_sheet_identity(facts)
+    if len(_json(projected).encode("utf-8")) > _METADATA_LIMIT and "ci_test_commands" in facts:
+        # The CI's commands are bounded on their own; should they still be
+        # what passes the limit, they are left out, not every other fact.
+        facts.pop("ci_test_commands")
+        projected = with_project_fact_sheet_identity(facts)
     if len(_json(projected).encode("utf-8")) > _METADATA_LIMIT:
         return _compact_metadata_fallback(analysis, facts)
     return projected

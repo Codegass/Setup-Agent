@@ -18,6 +18,7 @@ recommendations) stays at the tool layer until Category 3's A/B gate.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import posixpath
@@ -308,6 +309,16 @@ def analyze_project_structure(orch, project_path: str) -> Dict[str, Any]:
     return structure
 
 
+def documented_java_major(version: str) -> str:
+    """The Java major a documented version names: `1.8` is 8, `1.7` is 7
+    (Java's old `1.N` spelling of major N); `8`, `11` and `17.0.2` are their
+    first number."""
+    parts = str(version or "").split(".")
+    if len(parts) > 1 and parts[0] == "1" and parts[1].isdigit():
+        return str(int(parts[1]))
+    return parts[0]
+
+
 def analyze_documentation(orch, project_path: str) -> Dict[str, Any]:
     """分析项目文档，提取关键信息"""
     documentation = {
@@ -340,16 +351,16 @@ def analyze_documentation(orch, project_path: str) -> Dict[str, Any]:
     if readme_content:
         # 提取 Java 版本要求
         java_patterns = [
-            r"Java\s+(\d+)",
-            r"JDK\s+(\d+)",
-            r"java\.version.*?(\d+)",
-            r"requires.*Java\s+(\d+)",
+            r"Java\s+(\d+(?:\.\d+)?)",
+            r"JDK\s+(\d+(?:\.\d+)?)",
+            r"java\.version.*?(\d+(?:\.\d+)?)",
+            r"requires.*Java\s+(\d+(?:\.\d+)?)",
         ]
 
         for pattern in java_patterns:
             match = re.search(pattern, readme_content, re.IGNORECASE)
             if match:
-                documentation["java_version_requirement"] = match.group(1)
+                documentation["java_version_requirement"] = documented_java_major(match.group(1))
                 break
 
         # 提取构建命令 - 清理markdown格式
@@ -966,7 +977,11 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
                 version_file_major=result.version_file_major,
                 version_file=result.version_file,
             )
-        return result
+        # The same texts give the CI's tested-build commands; a file past a
+        # bound is recorded as one that could not be read.
+        from sag.tools.internal.ci_test_commands import read_ci_test_commands
+
+        return dataclasses.replace(result, test_commands=read_ci_test_commands(files, skipped))
     except Exception as exc:  # the survey never fails on the CI read
         logger.warning(f"CI configuration could not be read for the JDK facts: {exc}")
         return CiJavaVersions(
@@ -977,6 +992,9 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
 def _record_ci_java_facts(config: Dict[str, Any], ci) -> None:
     config["ci_java_versions"] = [str(major) for major in ci.majors]
     config["ci_java_version_files"] = list(ci.files)
+    test_commands = getattr(ci, "test_commands", None)
+    if test_commands is not None:
+        config["ci_test_commands"] = test_commands
 
 
 def analyze_maven_configuration(orch, project_path: str, config: Dict[str, Any]) -> None:
@@ -2674,6 +2692,42 @@ def config_fingerprint(orch, project_path: str) -> Optional[str]:
         return f"{container} L{layout_digest}"
     except Exception as exc:
         logger.debug(f"config fingerprint unavailable: {exc}")
+        return None
+
+
+def maven_inputs_fingerprint(orch, project_path: str) -> Optional[str]:
+    """Digest of what the Maven Java-requirement reading reads, or None.
+
+    The ``pom.xml`` files ``config_fingerprint`` covers (at any depth, pruning
+    build output, and one level outside the root) and the configuration files
+    directly in a ``.mvn/`` directory (``maven.config``, ``jvm.config``,
+    ``extensions.xml`` and the like). Not its subdirectories: a wrapper
+    downloads its jar into ``.mvn/wrapper/`` on its first run, and a build
+    extension can keep its own state in a directory there. A build's own
+    output elsewhere (a generated ``pyproject.toml``) changes
+    ``config_fingerprint`` and leaves this equal. File names travel NUL-separated,
+    so a path with a space in it is digested like any other.
+    None when the probe is unavailable: callers treat it as CANNOT COMPARE.
+    """
+    if not orch:
+        return None
+    prunes = " -o ".join(f"-name {d}" for d in FINGERPRINT_PRUNE_DIRS)
+    command = (
+        f"cd {project_path} && {{ "
+        f"{{ find . \\( {prunes} \\) -prune -o -type f -name pom.xml -print0 ; "
+        f"find .. -maxdepth 2 -type f -name pom.xml -print0 ; "
+        f"find . \\( {prunes} \\) -prune -o -type f -path '*/.mvn/*' "
+        f"! -path '*/.mvn/*/*' -print0 ; }} "
+        f"| sort -z -u | xargs -0 -r cksum ; }} 2>/dev/null | cksum"
+    )
+    try:
+        result = orch.execute_command(command)
+        if not result.get("success"):
+            return None
+        digest = (result.get("output") or "").strip()
+        return digest or None
+    except Exception as exc:
+        logger.debug(f"Maven inputs fingerprint unavailable: {exc}")
         return None
 
 

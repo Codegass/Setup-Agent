@@ -1,6 +1,9 @@
 """Project analyzer tool for physical project surveying."""
 
+import hashlib
+import json
 import re
+import shlex
 from collections.abc import Mapping
 from typing import Any, Dict, List, Optional
 
@@ -22,7 +25,9 @@ from sag.agent.physical_survey import (
 from sag.agent.physical_survey import normalize_java_version as _normalize_java_version
 from sag.agent.physical_survey import path_exists as _path_exists
 from sag.agent.physical_survey import root_has_installable_package as _root_has_installable_package
+from sag.runtime.overlay_stretch import in_overlay_stretch
 from sag.project_fact_sheet import (
+    is_project_fact_sheet_metadata,
     project_analysis_error_metadata,
     project_fact_sheet_metadata,
     serialize_project_analysis_error,
@@ -37,6 +42,27 @@ from sag.testcases.catalog import (
 from ..base import BaseTool, ToolResult
 
 PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
+
+# The fact sheet the last survey of the checkout gave, with what it was
+# surveyed from. A `project analyze` call answers from it, instead of
+# surveying the same checkout again, when the checkout is certainly the one
+# that survey read (`ProjectAnalyzerTool._answer_from_survey`).
+SURVEY_ANSWER_PATH = "/workspace/.setup_agent/survey_answer.json"
+SURVEY_ANSWER_SCHEMA_VERSION = 1
+# The file lives in the container, where the bash tool can write. The host
+# keeps the sha256 of the bytes it wrote on the orchestrator object of this
+# run, and only those exact bytes answer: a record changed in the container,
+# or left by another run (a `continue` run in the same container), never does.
+SURVEY_ANSWER_DIGEST_ATTRIBUTE = "_sag_survey_answer_sha256"
+
+
+def _vouch_for_survey_answer(orchestrator: Any, digest: Optional[str]) -> None:
+    """Keep (or, with None, withdraw) the host's digest of the survey answer.
+    An orchestrator that keeps no attribute vouches for nothing."""
+    try:
+        setattr(orchestrator, SURVEY_ANSWER_DIGEST_ATTRIBUTE, digest)
+    except Exception as exc:
+        logger.debug(f"survey answer digest not kept: {exc}")
 
 
 # Bumped when the survey's fact semantics change: an older-version manifest is
@@ -86,7 +112,22 @@ PROJECT_ANALYZER_VERSION = "project-analyzer-v1"
 # v15: the survey reads the repository's CI configuration and chooses the JDK
 # from it (ci_java_versions, java_version_basis). A v14 manifest chose the
 # lowest declared version and carries no CI facts, so it is re-surveyed.
-SURVEY_FACTS_VERSION = 15
+# v16: the CI majors are the JDKs a tested build is launched on (a JDK a job
+# installs only as a Maven toolchain no longer counts), and the build
+# pre-flight now holds the choice made from them. A v15 manifest counted the
+# toolchain JDKs, so holding its choice could install a JDK the CI never
+# builds on: it is re-surveyed once.
+# v17: the survey facts say whether the pre-flight holds the JDK choice
+# (java_choice_held). A v16 trunk has no such fact, so its sites would say
+# builds run on a choice the pre-flight leaves unheld: it is re-surveyed once.
+# v18: a documented `Java 1.N` is recorded as Java N (logging-flume's README
+# "Java 1.8" was recorded as "1"). A v17 trunk may carry the wrong major, so
+# it is re-surveyed once.
+# v19: the survey records the CI's tested-build commands (ci_test_commands)
+# and, in the manifest stamp, a digest of the POMs and `.mvn/` files alone
+# (maven_inputs_fingerprint). A v18 record has neither, so the test entry
+# would list no CI command: it is re-surveyed once.
+SURVEY_FACTS_VERSION = 19
 
 
 def _project_recommendation_coordinates(rec):
@@ -191,6 +232,20 @@ def compact_survey_facts(analysis: Dict[str, Any]) -> Dict[str, Any]:
         values = _survey_fact_list(analysis.get(key), first=8, limit=160)
         if values:
             facts[key] = values
+    from .ci_test_commands import compact_ci_test_commands
+
+    ci_commands = compact_ci_test_commands(analysis.get("ci_test_commands"))
+    if ci_commands is not None:
+        facts["ci_test_commands"] = ci_commands
+    if _survey_fact_value(analysis.get("java_version_basis")) and isinstance(
+        analysis.get("java_requirements"), Mapping
+    ):
+        # Whether the build pre-flight holds the choice: past unresolved
+        # declarations a choice the resolved ones exclude is not held, and no
+        # site may then say builds run on it.
+        from sag.tools.internal.java_hold import choice_applies
+
+        facts["java_choice_held"] = choice_applies(analysis["java_requirements"])
     for key in ("test_framework", "static_test_count", "method_count", "test_count_method"):
         facts[key] = analysis.get(key)
     if facts["test_framework"] is not None:
@@ -322,7 +377,7 @@ class ProjectAnalyzerTool(BaseTool):
                 # skipped the env-summary retry forever).
                 return "present"
 
-            analysis = self._perform_comprehensive_analysis(validated)
+            analysis, tree_clean = self._survey_checkout(validated)
             if not self._is_analysis_valid(analysis):
                 return "failed"
             if self.context_manager is not None:
@@ -357,6 +412,9 @@ class ProjectAnalyzerTool(BaseTool):
                 # None (probe down) is equality — a non-None mismatch in either
                 # direction means the readback is not this survey's write.
                 return "failed"
+            self._remember_answer(
+                validated, analysis, tree_clean and self.context_manager is not None
+            )
             return "created"
         except Exception as exc:
             logger.warning(f"framework survey failed: {exc}")
@@ -426,6 +484,7 @@ class ProjectAnalyzerTool(BaseTool):
         # a transiently unavailable probe must not thrash a good pinned survey.
         return bool(current) and current != stored
 
+    @in_overlay_stretch()
     def execute(
         self,
         action: str = "analyze",
@@ -464,8 +523,19 @@ class ProjectAnalyzerTool(BaseTool):
 
                 logger.info(f"✅ Using validated project path: {validated_path}")
 
+                # The survey this checkout already had answers, when the
+                # checkout is certainly the one it read (the same text as a
+                # fresh survey; the trunk it updated is current).
+                if update_context and self.context_manager is not None:
+                    answered = self._answer_from_survey(validated_path)
+                    if answered is not None:
+                        return ToolResult.completed_success(
+                            output=serialize_project_fact_sheet(answered),
+                            metadata=answered,
+                        )
+
                 # Step 2: Perform comprehensive analysis
-                analysis_result = self._perform_comprehensive_analysis(validated_path)
+                analysis_result, tree_clean = self._survey_checkout(validated_path)
 
                 # Step 3: Validate analysis results
                 if not self._is_analysis_valid(analysis_result):
@@ -494,6 +564,11 @@ class ProjectAnalyzerTool(BaseTool):
                         reason=requirements_problem,
                     )
 
+                self._remember_answer(
+                    validated_path,
+                    analysis_result,
+                    tree_clean and analysis_result.get("context_updated") is True,
+                )
                 fact_sheet = self._facts_projected_metadata(analysis_result)
                 return ToolResult.completed_success(
                     output=serialize_project_fact_sheet(fact_sheet),
@@ -511,6 +586,147 @@ class ProjectAnalyzerTool(BaseTool):
                 "ANALYSIS_EXCEPTION",
                 exception_type=type(e).__name__,
             )
+
+    def _tree_unchanged(self, validated: str) -> Optional[bool]:
+        """Whether the checkout's working tree holds exactly its HEAD: no
+        modified, staged, new or ignored file (`git status --porcelain
+        --ignored` prints nothing). None when git cannot say."""
+        orchestrator = self.docker_orchestrator
+        try:
+            result = orchestrator.execute_command(
+                f"git -C {shlex.quote(validated)} --no-optional-locks status --porcelain --ignored"
+            ) or {}
+        except Exception as exc:
+            logger.debug(f"working tree state unavailable: {exc}")
+            return None
+        if result.get("exit_code") != 0 or result.get("success") is False:
+            return None
+        return not str(result.get("output") or "").strip()
+
+    def _survey_checkout(self, validated: str) -> tuple[Dict[str, Any], bool]:
+        """Survey the checkout: (the analysis, whether the working tree held
+        exactly its HEAD before and after the survey read it)."""
+        before = self._tree_unchanged(validated)
+        analysis = self._perform_comprehensive_analysis(validated)
+        after = self._tree_unchanged(validated) if before is True else None
+        return analysis, before is True and after is True
+
+    def _remember_answer(self, validated: str, analysis: Dict[str, Any], usable: bool) -> None:
+        """Keep the fact sheet this survey gives, and what it was surveyed
+        from, for the next analyze call (``usable`` False keeps a record that
+        never answers, so an older survey's cannot either). Never raises."""
+        from sag.utils.container_io import write_container_text_atomic
+
+        record: Dict[str, Any] = {
+            "schema_version": SURVEY_ANSWER_SCHEMA_VERSION,
+            "analyzer_version": SURVEY_FACTS_VERSION,
+            "project_path": validated,
+            "usable": bool(usable),
+        }
+        if usable:
+            record.update(
+                {
+                    "config_fingerprint": analysis.get("config_fingerprint"),
+                    "target_sha": analysis.get("target_sha"),
+                    "document_map_fingerprint": analysis.get("document_map_fingerprint"),
+                    # What a fresh analyze answers: the trunk it updated is current.
+                    "fact_sheet": self._facts_projected_metadata(
+                        {**analysis, "context_updated": True, "context_error": None}
+                    ),
+                }
+            )
+        raw = json.dumps(record, sort_keys=True)
+        # Withdrawn first: a record that did not land, or is not usable, is
+        # vouched for by nothing.
+        _vouch_for_survey_answer(self.docker_orchestrator, None)
+        try:
+            write_container_text_atomic(
+                self.docker_orchestrator,
+                SURVEY_ANSWER_PATH,
+                raw,
+                validate_json=True,
+            )
+        except Exception as exc:
+            logger.debug(f"survey answer not kept: {exc}")
+            return
+        if usable:
+            _vouch_for_survey_answer(
+                self.docker_orchestrator, hashlib.sha256(raw.encode("utf-8")).hexdigest()
+            )
+
+    def _answer_from_survey(self, validated: str) -> Optional[Dict[str, Any]]:
+        """The fact sheet the last survey gave, when the checkout is certainly
+        the one it read; None otherwise (then the caller surveys again).
+
+        Certain means all of: that survey ran on a working tree holding
+        exactly its HEAD, at the HEAD the checkout is at now, and the tree
+        still holds exactly that HEAD (`git status --porcelain --ignored`
+        prints nothing, so no file in the checkout differs from the commit);
+        the digest of the files the survey reads, which also covers the
+        parent POMs beside the checkout, is unchanged; the manifest and the
+        trunk still carry that survey's stamps; and the record's bytes are
+        the ones this run's host wrote (their sha256 is kept on the host, not
+        in the container). Any of these that cannot be read is not certain.
+        The cost is a handful of container commands (a file read, `git
+        rev-parse`, one digest, `git status`, the manifest and document-map
+        reads), against a survey of 29 s to 543 s.
+
+        Build output counts as a change: once a build has left `target/` (or
+        `build/`), `git status --ignored` prints it and every later analyze
+        surveys again. The saving is for an analyze made before the first
+        build, the smoke's case.
+        """
+        from sag.agent.invocation_receipts import target_sha
+        from sag.agent.physical_survey import config_fingerprint
+        from sag.runtime.container_io import read_container_text
+
+        orchestrator = self.docker_orchestrator
+        try:
+            raw = read_container_text(orchestrator, SURVEY_ANSWER_PATH, exact_bytes=True)
+            vouched = getattr(orchestrator, SURVEY_ANSWER_DIGEST_ATTRIBUTE, None)
+            if not raw or not vouched:
+                return None
+            if hashlib.sha256(raw.encode("utf-8")).hexdigest() != vouched:
+                # Not the bytes this process wrote: a process in the container
+                # changed them, or another run left them.
+                return None
+            record = json.loads(raw)
+            if not (
+                isinstance(record, dict)
+                and record.get("schema_version") == SURVEY_ANSWER_SCHEMA_VERSION
+                and record.get("analyzer_version") == SURVEY_FACTS_VERSION
+                and record.get("project_path") == validated
+                and record.get("usable") is True
+                and is_project_fact_sheet_metadata(record.get("fact_sheet"))
+            ):
+                return None
+            fingerprint = record.get("config_fingerprint")
+            sha = record.get("target_sha")
+            if not fingerprint or not sha:
+                return None
+            if target_sha(orchestrator.execute_command, validated) != sha:
+                return None
+            if self._tree_unchanged(validated) is not True:
+                return None
+            if config_fingerprint(orchestrator, validated) != fingerprint:
+                return None
+            if not self._trunk_survey_current(validated, fingerprint, sha):
+                return None
+            stamps = {
+                "config_fingerprint": fingerprint,
+                "target_sha": sha,
+                "document_map_fingerprint": record.get("document_map_fingerprint"),
+            }
+            if self._live_build_requirements_problem(validated, stamps) is not None:
+                return None
+        except Exception as exc:
+            logger.debug(f"survey answer not usable: {exc}")
+            return None
+        logger.info(
+            f"project analyze answered from the survey of {validated} at {sha}: "
+            "the working tree holds exactly that commit and the surveyed files are unchanged"
+        )
+        return dict(record["fact_sheet"])
 
     def _live_build_requirements_problem(
         self,
@@ -1139,7 +1355,11 @@ class ProjectAnalyzerTool(BaseTool):
         nothing.
         """
         from sag.agent.claim_records import entry_has_extractors, extract_policy_claims
-        from sag.agent.document_map import DocumentSourceChangedError, read_entry_text
+        from sag.agent.document_map import (
+            DocumentSourceChangedError,
+            prefetch_entry_texts,
+            read_entry_text,
+        )
 
         domain_roots = [
             str(domain.get("root") or "")
@@ -1147,12 +1367,22 @@ class ProjectAnalyzerTool(BaseTool):
             if domain.get("root")
         ]
         claims: List[Any] = []
-        for entry in document_map.get("entries") or ():
-            body = entry.payload() if hasattr(entry, "payload") else dict(entry)
-            if not entry_has_extractors(body):
-                continue
+        bodies = [
+            body
+            for body in (
+                entry.payload() if hasattr(entry, "payload") else dict(entry)
+                for entry in document_map.get("entries") or ()
+            )
+            if entry_has_extractors(body)
+        ]
+        # The bodies' bytes in a few batched commands; any the batch could not
+        # answer is read on its own below, exactly as before.
+        prefetched = prefetch_entry_texts(execute, bodies)
+        for body, batched in zip(bodies, prefetched):
             try:
-                text = read_entry_text(execute, body, complete_lines_only=True)
+                text = read_entry_text(
+                    execute, body, complete_lines_only=True, prefetched=batched
+                )
             except DocumentSourceChangedError as exc:
                 self._record_survey_conflict(analysis, "document_source_changed", exc)
                 continue
@@ -1300,6 +1530,46 @@ class ProjectAnalyzerTool(BaseTool):
             "root": python_config.get("python_root") or project_path,
         }
 
+    def _same_maven_inputs_config_fingerprints(
+        self, project_path: str, analysis: Mapping[str, Any]
+    ) -> List[str]:
+        """The earlier surveys' whole-project fingerprints this survey agrees with.
+
+        Read from the stamp on the live manifest: the earlier survey's
+        fingerprint and those it carried, when it surveyed the same project on
+        the same commit and found the same Maven-inputs digest, and when this
+        fingerprint differs. [] otherwise, or when the stamp cannot be read.
+        """
+        from .build_preflight import (
+            MAX_SAME_MAVEN_INPUTS_FINGERPRINTS,
+            read_live_build_requirements,
+        )
+
+        digest = analysis.get("maven_inputs_fingerprint")
+        current = analysis.get("config_fingerprint")
+        if not digest or not current or not analysis.get("target_sha"):
+            return []
+        try:
+            live = read_live_build_requirements(self.docker_orchestrator)
+            if not live.complete or live.conflict is not None or not live.payload:
+                return []
+            stamp = live.payload.get("survey") or {}
+            if (
+                stamp.get("project_path") != project_path
+                or stamp.get("target_sha") != analysis.get("target_sha")
+                or stamp.get("maven_inputs_fingerprint") != digest
+            ):
+                return []
+            earlier: List[str] = []
+            carried = stamp.get("same_maven_inputs_config_fingerprints") or ()
+            for item in [stamp.get("config_fingerprint"), *carried]:
+                if isinstance(item, str) and item and item != current and item not in earlier:
+                    earlier.append(item)
+            return earlier[:MAX_SAME_MAVEN_INPUTS_FINGERPRINTS]
+        except Exception as exc:
+            logger.debug(f"the earlier survey stamp could not be read: {exc}")
+            return []
+
     def _persist_build_requirements(
         self,
         project_path: str,
@@ -1349,10 +1619,19 @@ class ProjectAnalyzerTool(BaseTool):
         # requires agreement — a manifest-only fingerprint let a stale trunk
         # pass on version+path alone).
         analysis["config_fingerprint"] = config_fingerprint(self.docker_orchestrator, project_path)
+        if "java_requirements" in analysis:
+            # What the Maven Java-requirement reading compares before it reads
+            # the last build: the POMs and `.mvn/` files only.
+            from sag.agent.physical_survey import maven_inputs_fingerprint
+
+            analysis["maven_inputs_fingerprint"] = maven_inputs_fingerprint(
+                self.docker_orchestrator, project_path
+            )
         analysis["target_sha"] = target_sha(
             self.docker_orchestrator.execute_command,
             project_path,
         )
+        earlier = self._same_maven_inputs_config_fingerprints(project_path, analysis)
 
         data = {
             "schema_version": BUILD_REQUIREMENTS_SCHEMA_VERSION,
@@ -1363,6 +1642,17 @@ class ProjectAnalyzerTool(BaseTool):
                 # derived from. None when the probe is unavailable — the fast
                 # path then skips the comparison rather than thrash.
                 "config_fingerprint": analysis["config_fingerprint"],
+                **(
+                    {"maven_inputs_fingerprint": analysis["maven_inputs_fingerprint"]}
+                    if analysis.get("maven_inputs_fingerprint")
+                    else {}
+                ),
+                # The whole-project fingerprints of the earlier surveys of this
+                # commit that found the same POMs and `.mvn/` files: a Maven
+                # build dispatched under one of them ran on the Maven inputs of
+                # this survey (an ignored file a build generates changes only
+                # the whole fingerprint).
+                **({"same_maven_inputs_config_fingerprints": earlier} if earlier else {}),
                 "target_sha": analysis["target_sha"],
                 # The map is a peer publication and may be unavailable.  The
                 # nullable field remains present so absence is typed rather

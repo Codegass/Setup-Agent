@@ -137,6 +137,7 @@ const CHECK_LABELS: Record<
   "built modules confirmed": "Built modules",
   "test outcome graded": "Test outcome",
   "test reports tied to the command": "Report binding",
+  "tests not switched off by the command": "Tests switched off",
 }
 
 export function MeasuredResultBand({

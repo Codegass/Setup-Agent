@@ -46,6 +46,12 @@ from sag.agent.project_execution_plan import sealed_test_disposition_status
 from sag.agent.receipt_test_rows import diagnostic_testcase_outcomes
 from sag.evidence import EvidenceAssessment, TestStats
 from sag.runtime.container_io import resolve_control_execute
+from sag.runtime.job_log import (
+    scope_of,
+    truncated_log_note,
+    truncated_scope_omission,
+    withhold_truncated_log_counts,
+)
 from sag.runtime.project_user import project_execute, project_user_kwargs
 from sag.utils.container_io import write_container_text_atomic
 
@@ -128,6 +134,27 @@ def _gradle_cached_report_dirs(output: str, working_directory: str) -> List[str]
         if candidate not in dirs:
             dirs.append(candidate)
     return dirs
+
+
+def _gradle_receipt_scope(
+    result: Mapping[str, Any], working_directory: str
+) -> Tuple[List[Dict[str, str]], List[str], List[Dict[str, Any]]]:
+    """Module outcomes, cached report roots and omissions for one result.
+
+    The same rule settlement applies: a log read whole is parsed whole; a
+    truncated one is parsed from its scope lines and tail; without those, no
+    module list and no cached root is recorded (an under-claim), and the
+    receipt says the log was truncated.
+    """
+
+    scope = scope_of(result)
+    if scope is None:
+        return [], [], [truncated_scope_omission()]
+    return (
+        _gradle_module_outcomes(scope),
+        _gradle_cached_report_dirs(scope, working_directory),
+        [],
+    )
 
 
 def _gradle_module_outcomes(output: str) -> List[Dict[str, str]]:
@@ -1063,8 +1090,9 @@ class GradleTool(BaseTool):
                 )
             requirements = dict(manifest_read.payload)
             # A Maven survey's java_version is the CHOICE, not a floor: with
-            # its declared requirements the pre-flight keeps an in-range JDK,
-            # as the Maven tool does. A Gradle manifest carries none (None).
+            # its declared requirements the pre-flight holds that choice (the
+            # build runs on it until a build on it has failed), as the Maven
+            # tool does. A Gradle manifest carries none (None).
             outcome = JdkPreflight(self.orchestrator).run(
                 requirements.get("java_version"),
                 source=requirements.get("java_version_source") or "unknown",
@@ -1271,6 +1299,15 @@ class GradleTool(BaseTool):
                         tool="gradle",
                     ) or {}
                     dispatched = _run_build()
+                    # What Gradle itself ran, module by module — the coverage
+                    # denominator is built from this rather than from every
+                    # source tree on disk — and the reports it vouched for
+                    # without rewriting them (`--build-cache`): claimable, and
+                    # kept distinct from what this dispatch physically wrote.
+                    # Both read what settlement reads; see `_gradle_receipt_scope`.
+                    ran_modules, cached_roots, scope_omissions = _gradle_receipt_scope(
+                        dispatched, working_directory
+                    )
                     self._record_invocation_receipt(
                         requested_action=tasks,
                         argv=gradle_cmd,
@@ -1280,19 +1317,9 @@ class GradleTool(BaseTool):
                         toolchain_observation=toolchain,
                         before=before,
                         requirements=requirements,
-                        # What Gradle itself ran, module by module — the
-                        # coverage denominator is built from this rather than
-                        # from every source tree on disk.
-                        module_outcomes=_gradle_module_outcomes(
-                            dispatched.get("full_output") or dispatched.get("output") or ""
-                        ),
-                        # Reports Gradle vouched for without rewriting them
-                        # (`--build-cache`): claimable, and kept distinct from
-                        # what this dispatch physically wrote.
-                        cached_report_roots=_gradle_cached_report_dirs(
-                            dispatched.get("full_output") or dispatched.get("output") or "",
-                            working_directory,
-                        ),
+                        module_outcomes=ran_modules,
+                        cached_report_roots=cached_roots,
+                        scope_omissions=scope_omissions,
                     )
                 return dispatched
 
@@ -1348,6 +1375,7 @@ class GradleTool(BaseTool):
                 compile_source_languages=_compile_source_languages,
             )
             self._prefer_current_report_counts(analysis)
+            withhold_truncated_log_counts(analysis, result, counts_key="test_results")
             compile_mismatch = analysis.get("compile_source_mismatch")
             if compile_mismatch is None and _compile_source_languages is None:
                 # P0-C follow-up (live p5v-bigtop-r1): the recovery path re-ran
@@ -1570,6 +1598,7 @@ class GradleTool(BaseTool):
         toolchain_observation: Optional[Mapping[str, str]] = None,
         module_outcomes: Optional[List[Dict[str, str]]] = None,
         cached_report_roots: Optional[List[str]] = None,
+        scope_omissions: Sequence[Mapping[str, Any]] = (),
     ) -> None:
         """Persist the P0-A invocation receipt for one physical dispatch.
 
@@ -1642,7 +1671,14 @@ class GradleTool(BaseTool):
             gradle_suite_summaries=harvest.suite_summaries,
             gradle_row_disclosure=harvest.row_disclosure,
             harvested_testcase_outcomes=harvest.testcase_outcomes,
-            declared_omissions=harvest.omissions,
+            declared_omissions=[
+                *(
+                    entry
+                    for entry in harvest.omissions or ()
+                    if not scope_omissions or entry.get("field") != "module_outcomes"
+                ),
+                *scope_omissions,
+            ],
             cached_report_roots=cached_report_roots,
             output=result.get("full_output") or result.get("output"),
             requirements=requirements,
@@ -2135,6 +2171,8 @@ class GradleTool(BaseTool):
             output += f", {results.get('skipped', 0)} skipped"
         else:
             output += "\nTest counts: unavailable in this result."
+        if truncated_log_note(analysis):
+            output += f"\n{truncated_log_note(analysis)}"
 
         # Reference to full output
         if ref_id:
@@ -2312,6 +2350,9 @@ class GradleTool(BaseTool):
                     "Verify all required plugins are properly configured",
                 ]
             )
+
+        if truncated_log_note(analysis):
+            error_message += f"\n{truncated_log_note(analysis)}"
 
         # Extract the most relevant error snippet
         error_snippet = self._extract_gradle_key_info(output)

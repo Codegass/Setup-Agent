@@ -689,18 +689,25 @@ class _GradedDecision:
 def _test_execution_decision(rollup: Mapping[str, Any]) -> _GradedDecision:
     """The one green test decision, rendered from the counts that earned it."""
 
+    from .skipped_test_goals import gate_reason_clause
+
     unique = rollup.get("unique") if isinstance(rollup.get("unique"), Mapping) else {}
+    reason = execution_sentence(
+        executed=int(unique.get("executed") or 0),
+        discovered=rollup.get("discovered"),
+        passed=int(unique.get("passed") or 0),
+        failed=int(unique.get("failed") or 0),
+        errors=int(unique.get("errors") or 0),
+        skipped=int(unique.get("skipped") or 0),
+    )
+    # The counts stay as they are; beside them, how many modules that declare
+    # tests the run's own test commands switched off, or that this is not
+    # known (`skipped_test_goals`). Nothing is added when there is nothing to say.
+    clause = gate_reason_clause(rollup.get("switched_off"))
     return _GradedDecision(
         state=ValidatorState.GREEN,
         code="test_execution_observed",
-        reason=execution_sentence(
-            executed=int(unique.get("executed") or 0),
-            discovered=rollup.get("discovered"),
-            passed=int(unique.get("passed") or 0),
-            failed=int(unique.get("failed") or 0),
-            errors=int(unique.get("errors") or 0),
-            skipped=int(unique.get("skipped") or 0),
-        ),
+        reason=f"{reason} · {clause}" if clause else reason,
     )
 
 
@@ -803,6 +810,13 @@ class _JobLedgerObservation:
         return facts
 
 
+#: The code of the controller's one refusal of a test close whose command
+#: switched off a module's tests (``sag.tools.phase_tool``). It refuses a claim
+#: the gate accepted, whatever outcome was claimed, so a regrade of its record
+#: refuses it again.
+SCOPE_REFUSAL_CODE = "TEST_SCOPE_SWITCHED_OFF"
+
+
 def validate_phase_claim(
     claim: PhaseClaim | PhaseOutcome | str,
     validator_state: ValidatorState | str,
@@ -832,6 +846,21 @@ def validate_phase_claim(
     # or a still-running job into a project-level failed/partial outcome.  The
     # ClaimDisposition remains the legacy-compatible rejection shape while the
     # orthogonal control disposition states the actual owner and next action.
+    if code == SCOPE_REFUSAL_CODE:
+        return GateResult(
+            accepted=False,
+            validated_outcome=PhaseOutcome.UNKNOWN,
+            claim_disposition=ClaimDisposition.CONTRADICTED,
+            validator_state=ValidatorState.UNAVAILABLE,
+            control_disposition=control,
+            blocker_owner=owner,
+            reason=reason,
+            evidence_refs=tuple(evidence_refs),
+            suggestions=(),
+            code=code,
+            validated_facts=facts,
+            claim=phase_claim,
+        )
     integrity_failures = _job_integrity_failures(facts)
     barrier_jobs = _barrier_job_ids(facts)
     if integrity_failures:
@@ -1484,7 +1513,7 @@ def _inspect_phase_evidence(
 ) -> _ValidatorObservation:
     try:
         if phase == "provision":
-            return _inspect_provision(orchestrator, project_name)
+            return _inspect_provision(orchestrator, project_name, validator=validator)
         if phase == "analyze":
             return _inspect_analyze(
                 validator,
@@ -1516,7 +1545,7 @@ def _inspect_phase_evidence(
         )
 
 
-def _inspect_provision(orchestrator, project_name) -> _ValidatorObservation:
+def _inspect_provision(orchestrator, project_name, validator=None) -> _ValidatorObservation:
     if orchestrator is None:
         raise RuntimeError("no orchestrator available")
     workdir = f"/workspace/{project_name}" if project_name else "/workspace"
@@ -1536,6 +1565,9 @@ def _inspect_provision(orchestrator, project_name) -> _ValidatorObservation:
             ),
             code="workspace_missing",
         )
+    missing_commit = _unrecorded_checkout_commit(validator, orchestrator, workdir)
+    if missing_commit is not None:
+        return missing_commit
     return _ValidatorObservation(
         ValidatorState.GREEN,
         reason=f"workspace {workdir} exists",
@@ -1543,6 +1575,58 @@ def _inspect_provision(orchestrator, project_name) -> _ValidatorObservation:
         code="workspace_present",
         validated_facts={"provision.workspace_ready": True},
     )
+
+
+def _unrecorded_checkout_commit(validator, orchestrator, workdir) -> _ValidatorObservation | None:
+    """The refusal while this run's record names no commit for its checkout.
+
+    Only a gate whose validator is bound to a run id checks this, and only the
+    exact ``target_sha_missing`` status: a record that is unreadable or
+    belongs to another run stays the harness's problem, handled as before.
+    The model can answer this one: a clone answer for the checkout, at the
+    run's ref, records the commit. That is stated in the reason, the text the
+    model reads, as a fact of how the record is made. The workspace is not
+    reported ready, so a provision closed in this state ends the run on its
+    evidence instead of building a checkout no result can be tied to.
+    """
+
+    run_id = str(getattr(validator, "receipt_run_id", "") or "").strip()
+    if not run_id:
+        return None
+    from sag.agent.attempt_policy import resolve_current_build_receipt_scope
+
+    scope = resolve_current_build_receipt_scope(
+        orchestrator,
+        run_id=run_id,
+        workspace_root=str(getattr(validator, "project_path", "") or "/workspace").strip(),
+        project_root=workdir,
+    )
+    if scope.status != "target_sha_missing":
+        return None
+    call = checkout_commit_call(orchestrator)
+    return _ValidatorObservation(
+        ValidatorState.RED,
+        reason=(
+            f"workspace {workdir} exists, but this run's record names no commit for it, "
+            "so no build or test result can be tied to this checkout; the record takes "
+            f"its commit from the answer to {call} while {workdir} is at that commit"
+        ),
+        evidence_refs=(workdir,),
+        validated_facts={"provision.workspace_ready": False},
+        suggestions=(f"{call} records the checkout's commit in this run's record.",),
+        code="target_sha_missing",
+    )
+
+
+def checkout_commit_call(orchestrator) -> str:
+    """The clone call, with this run's repository and ref, whose answer pins the commit."""
+
+    repository = getattr(orchestrator, "acceptance_task_repository", None) or "<repository URL>"
+    ref = getattr(orchestrator, "checkout_ref", None)
+    if not ref:
+        ref = getattr(getattr(orchestrator, "acceptance_task", None), "sha", None)
+    call = f"project(action='clone', repo_url='{repository}'"
+    return call + (f", ref='{ref}')" if ref else ")")
 
 
 def _state_from_evidence_status(value: Any) -> ValidatorState:
@@ -1747,10 +1831,24 @@ def _validated_test_rollup(status: Mapping[str, Any]) -> dict[str, Any] | None:
                     ]
                     or None
                 ),
+                # Which modules that declare tests the test commands switched
+                # off, and by what (`skipped_test_goals.switched_off_modules`).
+                "switched_off": _switched_off(status.get("test_switched_off")),
             }.items()
             if value is not None
         },
     }
+
+
+def _switched_off(value: Any) -> dict[str, Any] | None:
+    from .skipped_test_goals import validate_switched_off
+
+    if value is None:
+        return None
+    try:
+        return validate_switched_off(value)
+    except ValueError:
+        return None
 
 
 def _excluded_report_counts(value: Any) -> dict[str, int] | None:

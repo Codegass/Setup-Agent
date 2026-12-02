@@ -4,13 +4,15 @@ import json
 import posixpath
 import re
 import shlex
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Tuple
 
 from loguru import logger
 
 from sag.runtime.env_overlay import EnvOverlayStore
+from sag.runtime.overlay_stretch import overlay_stretch
 from sag.tools.internal.build_preflight import read_live_build_requirements
 from sag.tools.internal.java_versions import (
     java_constraint_matches,
@@ -166,9 +168,44 @@ class ToolchainManager:
     def __init__(self, orchestrator):
         self.orchestrator = orchestrator
         self.env_overlay = EnvOverlayStore(orchestrator) if orchestrator is not None else None
+        # Within one resolution (one snapshot of the overlay, no command of the
+        # model's and no write in between) the same probe of the same path is
+        # the same question; it is asked once. None outside a resolution.
+        self._resolution_probes: Optional[Dict[Tuple[str, str], Any]] = None
+
+    @contextmanager
+    def _one_resolution(self) -> Iterator[None]:
+        """One resolution: its probes asked once, its commands one overlay stretch."""
+        outer = self._resolution_probes
+        if outer is None:
+            self._resolution_probes = {}
+        try:
+            if self.orchestrator is not None:
+                with overlay_stretch(self.orchestrator):
+                    yield
+            else:
+                yield
+        finally:
+            if outer is None:
+                self._resolution_probes = None
+
+    def _probe_once(self, kind: str, path: str, ask: Callable[[], Any]) -> Any:
+        memo = self._resolution_probes
+        if memo is None:
+            return ask()
+        key = (kind, path)
+        if key not in memo:
+            memo[key] = ask()
+        return memo[key]
 
     def resolve(
         self, spec: ToolchainSpec, working_directory: str = "/workspace"
+    ) -> Optional[ResolvedToolExecutable]:
+        with self._one_resolution():
+            return self._resolve(spec, working_directory)
+
+    def _resolve(
+        self, spec: ToolchainSpec, working_directory: str
     ) -> Optional[ResolvedToolExecutable]:
         overlay = self._env_overlay_snapshot()
         observed_requirements = self._observed_requirements_from_overlay(
@@ -295,8 +332,9 @@ class ToolchainManager:
     def discover(
         self, spec: ToolchainSpec, working_directory: str = "/workspace"
     ) -> List[ToolExecutableCandidate]:
-        overlay = self._env_overlay_snapshot()
-        return self._discover_with_overlay(spec, working_directory, overlay)
+        with self._one_resolution():
+            overlay = self._env_overlay_snapshot()
+            return self._discover_with_overlay(spec, working_directory, overlay)
 
     def _discover_with_overlay(
         self,
@@ -541,6 +579,9 @@ class ToolchainManager:
         )
 
     def _is_executable(self, path: str) -> bool:
+        return self._probe_once("executable", path, lambda: self._ask_is_executable(path))
+
+    def _ask_is_executable(self, path: str) -> bool:
         result = self.orchestrator.execute_command(
             f"test -x {shlex.quote(path)} && echo EXISTS || echo MISSING"
         )
@@ -610,6 +651,9 @@ class ToolchainManager:
         return None
 
     def _probe_version(self, path: str) -> Optional[str]:
+        return self._probe_once("version", path, lambda: self._ask_version(path))
+
+    def _ask_version(self, path: str) -> Optional[str]:
         result = self.orchestrator.execute_command(f"{shlex.quote(path)} -version")
         if result.get("exit_code") != 0:
             return None
@@ -789,17 +833,82 @@ class ToolchainManager:
         # for unsupported expressions. Unknown cannot satisfy a hard constraint.
         return all(java_constraint_matches(bound, version) is True for bound in constraints)
 
+    def reads_requirement(self, requirement: Optional[ToolVersionRequirement]) -> bool:
+        """Whether this matcher can read the requirement at all.
+
+        A requirement it cannot read (a `${...}` property for a bound, a set
+        that is not closed, a bound that is not a version) is refused by
+        `matches_requirement` for every version, so a caller must not take
+        that refusal to mean no version satisfies it.
+        """
+        if requirement is None or requirement.kind == "preferred":
+            return True
+        raw = requirement.raw.strip()
+        if "${" in raw:
+            return False
+        if requirement.kind == "range" and raw.startswith(("[", "(")):
+            sets = self._range_sets(raw)
+            return sets is not None and all(
+                not bound or self._is_version(bound)
+                for _, lower, upper, _ in sets
+                for bound in (lower, upper)
+            )
+        bounds = [re.sub(r"^(?:>=|<=|>|<)", "", clause.strip()) for clause in raw.split(",")]
+        return all(self._is_version(bound.strip()) for bound in bounds)
+
+    @staticmethod
+    def _is_version(text: str) -> bool:
+        return re.fullmatch(r"\d+(?:[._-][0-9A-Za-z]+)*", text) is not None
+
+    @staticmethod
+    def _range_sets(raw_range: str) -> Optional[List[Tuple[bool, str, str, bool]]]:
+        """Maven's version range as its sets: (lower inclusive, lower, upper,
+        upper inclusive) each. `[3.9.9]` is one set of one version, and
+        `[3.8.1,3.9.0),(3.9.0,)` two sets a version may lie in either of.
+        None when the text is not a range of that shape."""
+        sets: List[Tuple[bool, str, str, bool]] = []
+        rest = raw_range.strip()
+        while rest:
+            match = re.match(r"([\[\(])([^\]\)\[\(]*)([\]\)])\s*(,\s*)?", rest)
+            if match is None:
+                return None
+            opening, inside, closing, separator = match.groups()
+            if "," in inside:
+                lower, upper = (part.strip() for part in inside.split(",", 1))
+                if "," in upper:
+                    return None
+            elif opening == "[" and closing == "]" and inside.strip():
+                lower = upper = inside.strip()
+            else:
+                return None
+            sets.append((opening == "[", lower, upper, closing == "]"))
+            rest = rest[match.end() :]
+            if rest and not separator:
+                return None
+            if separator and not rest:
+                return None
+        return sets or None
+
     def _matches_range(self, version: str, raw_range: str) -> bool:
         if not raw_range.startswith(("[", "(")):
             return self._matches_relational_range(version, raw_range)
 
-        match = re.match(r"^([\[\(])\s*([^,]*)\s*,\s*([^\]\)]*)\s*([\]\)])$", raw_range)
-        if not match:
+        sets = self._range_sets(raw_range)
+        if sets is None:
             return False
-        lower_inclusive = match.group(1) == "["
-        upper_inclusive = match.group(4) == "]"
-        lower = match.group(2).strip()
-        upper = match.group(3).strip()
+        return any(
+            self._inside_set(version, lower_inclusive, lower, upper, upper_inclusive)
+            for lower_inclusive, lower, upper, upper_inclusive in sets
+        )
+
+    def _inside_set(
+        self,
+        version: str,
+        lower_inclusive: bool,
+        lower: str,
+        upper: str,
+        upper_inclusive: bool,
+    ) -> bool:
         if lower:
             cmp_lower = self._compare_versions(version, lower)
             if cmp_lower < 0 or (cmp_lower == 0 and not lower_inclusive):

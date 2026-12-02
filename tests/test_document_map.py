@@ -167,6 +167,7 @@ class FakeTree:
         listing=None,
         writable=True,
         realpath_ok=True,
+        batches=True,
     ):
         self.files = dict(files or {})
         self.links = dict(links or {})
@@ -175,6 +176,8 @@ class FakeTree:
         self.listing = listing
         self.writable = writable
         self.realpath_ok = realpath_ok
+        self.batches = batches
+        self.batch_opened = []
         self.commands = []
         self.command_options = []
         self.persisted = {}
@@ -208,6 +211,12 @@ class FakeTree:
         tokens = (
             shlex.split(command) if "\n" not in command or command.startswith("python3 -c ") else []
         )
+        if "SAG_FILE_PREFIXES_END_V1" in command:
+            # The batched read, answered as its script answers in the
+            # container: every file it names counts as read (reads()).
+            if not self.batches:
+                return fail("batched read: switched off in this fake")
+            return ok(self.batched_prefixes(tokens))
         if "SAG_FILE_PREFIX_V1" in command:
             path, limit = tokens[-2:]
             relative = self.relative(path)
@@ -267,8 +276,45 @@ class FakeTree:
             if " find . " in command
         ]
 
+    def batched_prefixes(self, tokens):
+        budget, arguments = int(tokens[3]), tokens[4:]
+        lines, used = [], 0
+        for n in range(len(arguments) // 2):
+            limit, path = int(arguments[2 * n]), arguments[2 * n + 1]
+            relative = self.relative(path)
+            self.batch_opened.append(shlex.join([path, str(limit)]))
+            if relative in self.unreadable or relative not in self.files:
+                lines.append(f"SAG_FILE_PREFIX_SKIP_V1\t{n}")
+                continue
+            content = self.files[relative]
+            data = (content if isinstance(content, bytes) else content.encode("utf-8"))[
+                : limit + 1
+            ]
+            raw = data[:limit]
+            if used and used + len(raw) > budget:
+                lines.append(f"SAG_FILE_PREFIX_DEFER_V1\t{n}")
+                break
+            used += len(raw)
+            lines.append(
+                f"SAG_FILE_PREFIX_V1\t{n}\t{len(raw)}\t{hashlib.sha256(raw).hexdigest()}\t"
+                f"{int(len(data) > limit)}\t{base64.b64encode(raw).decode('ascii')}"
+            )
+        lines.append("SAG_FILE_PREFIXES_END_V1")
+        return "\n".join(lines) + "\n"
+
     def reads(self):
-        return [command for command in self.commands if "SAG_FILE_PREFIX_V1" in command]
+        """One ``path limit`` record per file a read opened, batched or one by one.
+
+        A batched command names the files after its first on its command line,
+        but its script opens them in order and stops at its byte bound; the
+        files it opened (answered, skipped or deferred) are the ones it read.
+        """
+        records = list(self.batch_opened)
+        for command in self.commands:
+            if "SAG_FILE_PREFIX_V1" in command and "SAG_FILE_PREFIXES_END_V1" not in command:
+                path, limit = shlex.split(command)[-2:]
+                records.append(shlex.join([path, limit]))
+        return records
 
 
 def paths_of(result):
@@ -901,6 +947,51 @@ def test_the_byte_budget_stops_at_the_cap_and_the_fingerprint_covers_the_indexed
     }
     assert result["document_map_fingerprint"] == document_map_fingerprint(result["entries"])
     assert [int(shlex.split(command)[-1]) for command in execute.reads()] == [24, 8]
+
+
+@pytest.mark.parametrize(
+    "sizes",
+    [
+        (12, 12, 12, 12, 12),
+        (16, 12, 12, 30, 2),
+        (4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4),
+        (16, 0, 16, 16, 9),
+        (40, 40, 40),
+    ],
+)
+@pytest.mark.parametrize("total", [40, 50, 70])
+def test_no_file_past_the_byte_budget_is_opened_by_any_read(monkeypatch, sizes, total):
+    """The batched reads stop where the one-by-one loop stopped: a file the
+    total byte budget leaves out is opened by no command of any shape, and a
+    file is read under the same bound either way."""
+    monkeypatch.setattr(document_map, "MAX_FILE_BYTES", 16)
+    monkeypatch.setattr(document_map, "MAX_TOTAL_BYTES", total)
+    files = {f"d{index:02d}/README.md": "x" * size for index, size in enumerate(sizes)}
+
+    alone = FakeTree(files=files, batches=False)
+    expected = discover_document_map(alone, ROOT)
+    together = FakeTree(files=files)
+    batched = discover_document_map(together, ROOT)
+
+    assert payload_of(batched) == payload_of(expected)
+    never_read = {f"{ROOT}/{relative}" for relative in files} - {
+        shlex.split(record)[0] for record in alone.reads()
+    }
+    opened = {shlex.split(record)[0] for record in together.reads()}
+    assert not opened & never_read
+    assert set(together.reads()) <= set(alone.reads())
+    assert any("SAG_FILE_PREFIXES_END_V1" in command for command in together.commands)
+
+
+def test_a_tree_of_small_files_is_read_in_few_commands():
+    files = {f"docs/note-{index:03d}.md": "# note\n" for index in range(120)}
+    execute = FakeTree(files=files)
+
+    result = discover_document_map(execute, ROOT)
+
+    assert len(result["entries"]) == 120
+    assert sum("SAG_FILE_PREFIX_V1" in command for command in execute.commands) == 1
+    assert len(execute.reads()) == 120
 
 
 def test_a_file_over_the_per_file_budget_is_indexed_truncated_not_dropped(monkeypatch):

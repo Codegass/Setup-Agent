@@ -24,6 +24,8 @@ Example Usage:
         print("Project built and tested successfully!")
 """
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -32,8 +34,20 @@ import re
 import shlex
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Mapping,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+)
 from urllib.parse import quote, unquote, urlparse
 
 from loguru import logger
@@ -48,6 +62,7 @@ from sag.agent.receipt_structure import module_key as _receipt_module_key
 from sag.agent.receipt_test_rows import _SUREFIRE_RETRIES_SOURCE
 from sag.case_census import TestCensus, census_from_catalog_summary, produce_census
 from sag.config.settings import DEFAULT_BUILD_COVERAGE_THRESHOLD
+from sag.runtime.overlay_stretch import in_overlay_stretch
 from sag.runtime.container_io import (
     ContainerFileReadError,
 )
@@ -100,6 +115,141 @@ def _census_facts(census: TestCensus) -> Dict[str, Any]:
 MAVEN_BUILD_ACTIONS = frozenset(
     {"compile", "test", "package", "integration-test", "verify", "install", "deploy"}
 )
+# Goals that delete a Maven build's output directory.
+_MAVEN_CLEAN_GOALS = frozenset({"clean", "post-clean", "clean:clean"})
+# Maven's fail-never: the run exits 0 even when a module failed.
+_MAVEN_FAIL_NEVER_FLAGS = frozenset({"-fn", "--fail-never"})
+# Flags that make Maven print its version or its help and stop without
+# building (the same set the bash tool treats as informational).
+_MAVEN_INFORMATIONAL_FLAGS = frozenset({"-v", "-version", "--version", "-h", "-help", "--help"})
+# Plugin prefixes whose goals compile or run tests.
+_MAVEN_COMPILING_PLUGIN_PREFIXES = frozenset({"compiler", "surefire", "failsafe"})
+
+
+# The lifecycle phases a run can name without reaching `package`: Maven's
+# clean lifecycle and the default lifecycle up to and including `test`.
+_MAVEN_CLEAN_PHASES = frozenset({"pre-clean", "clean", "post-clean"})
+_MAVEN_PRE_PACKAGE_PHASES = _MAVEN_CLEAN_PHASES | frozenset(
+    {
+        "validate",
+        "initialize",
+        "generate-sources",
+        "process-sources",
+        "generate-resources",
+        "process-resources",
+        "compile",
+        "process-classes",
+        "generate-test-sources",
+        "process-test-sources",
+        "generate-test-resources",
+        "process-test-resources",
+        "test-compile",
+        "process-test-classes",
+        "test",
+    }
+)
+
+
+def _maven_run_stops_before_packaging(argv: str) -> Optional[tuple[str, ...]]:
+    """The goals of a Maven run that compiles or tests and packages nothing, else None.
+
+    Every goal is a lifecycle phase before ``package`` and at least one is not
+    a clean phase, so the run neither produces a build's packaged output nor
+    only removes it. A bare ``mvn`` (the POM's default goal), a plugin goal or a
+    goal list that cannot be read is None.
+    """
+    from sag.metrics.build_scope import parse_ci_command
+
+    try:
+        command = parse_ci_command(argv)
+    except Exception:
+        return None
+    goals = tuple(str(goal).strip().lower() for goal in command.goals or ())
+    # A property can narrow which modules or tests run (the parser's scope
+    # caveat); it cannot make a run whose phases stop before `package` package.
+    if (
+        command.tool != "maven"
+        or not goals
+        or any(goal not in _MAVEN_PRE_PACKAGE_PHASES for goal in goals)
+        or all(goal in _MAVEN_CLEAN_PHASES for goal in goals)
+    ):
+        return None
+    return goals
+
+
+def _maven_run_builds_nothing(argv: str) -> Optional[tuple[str, ...]]:
+    """What a Maven run that neither builds nor cleans ran, else None.
+
+    Plugin goals named by prefix, none of them the compiler's, a test
+    runner's or the clean plugin's (``dependency:tree``, ``help:evaluate``), or
+    a call that only prints Maven's version or help. Anything else, or an
+    argument list that cannot be read, is None.
+    """
+    from sag.metrics.build_scope import parse_ci_command
+
+    try:
+        tokens = shlex.split(argv)
+        command = parse_ci_command(argv)
+    except Exception:
+        return None
+    if command.tool != "maven":
+        return None
+    goals = tuple(str(goal).strip().lower() for goal in command.goals or ())
+    informational = [token for token in tokens if token in _MAVEN_INFORMATIONAL_FLAGS]
+    if not goals:
+        return (informational[0],) if informational else None
+    for goal in goals:
+        prefix, colon, name = goal.partition(":")
+        if (
+            not colon
+            or not prefix
+            or not name
+            or ":" in name
+            or prefix in _MAVEN_COMPILING_PLUGIN_PREFIXES
+            or prefix == "clean"
+        ):
+            return None
+    return goals
+
+
+def _maven_receipt_finished_green(receipt: Mapping[str, Any]) -> bool:
+    """The run reached its end with exit 0 (its tests may still be red)."""
+
+    return (
+        type(receipt.get("exit_code")) is int
+        and receipt.get("exit_code") == 0
+        and str(receipt.get("outcome") or "completed") != "failed"
+        and str(receipt.get("lifecycle_state") or "finished") == "finished"
+    )
+
+
+def _maven_goals_clean_after_building(goals: Sequence[str]) -> bool:
+    """A build phase, then a ``clean``, then nothing that compiles or tests.
+
+    After the last clean only plugin goals named by prefix (``javadoc:javadoc``)
+    are allowed, and not the compiler's or a test runner's. A phase, or a goal
+    named by its full coordinates, could compile again, so it is refused.
+    """
+    names = [str(goal).strip().lower() for goal in goals]
+    cleans = [index for index, name in enumerate(names) if name in _MAVEN_CLEAN_GOALS]
+    if not cleans:
+        return False
+    last_clean = cleans[-1]
+    if not any(name in MAVEN_BUILD_ACTIONS for name in names[:last_clean]):
+        return False
+    for name in names[last_clean + 1 :]:
+        prefix, colon, goal = name.partition(":")
+        if (
+            not colon
+            or not prefix
+            or not goal
+            or ":" in goal
+            or prefix in _MAVEN_COMPILING_PLUGIN_PREFIXES
+        ):
+            return False
+    return True
+
+
 # Gradle tasks that build the project, named by their last path segment.
 _GRADLE_BUILD_TASKS = frozenset({"build", "assemble", "check", "test", "classes"})
 
@@ -171,6 +321,21 @@ _MAVEN_REACTOR_CONFLICT_REASONS = {
     "maven_module_depth_exceeded": "the declared module graph exceeds the depth limit",
     "maven_module_cap_exceeded": "the declared module graph exceeds the node limit",
 }
+
+
+def _newest_class_mtime_command(project_dir: str, flavor: str) -> str:
+    """The newest ``.class`` file's mtime in seconds, one line.
+
+    ``find ... -exec stat {} +`` hands the files to as few ``stat`` processes
+    as the argument limit allows (one for most trees), with the same output as
+    one ``stat`` per file. iotdb's per-file form took 252 s.
+    """
+
+    stat_format = "-c '%Y'" if flavor == "gnu" else "-f '%m'"
+    return (
+        f"find {project_dir} -name '*.class' -type f -exec stat {stat_format} {{}} + "
+        "2>/dev/null | sort -rn | head -1"
+    )
 
 
 class _MavenReactorLimit(Exception):
@@ -1243,6 +1408,21 @@ def decide_test_evidence(
     )
 
 
+#: How many probe commands one batched container command asks.
+PROBE_BATCH_SIZE = 200
+_PROBE_MARK = "SAG_PROBE_V1"
+_PROBE_END = "SAG_PROBES_END_V1"
+
+#: The per-leaf probes of the Maven expected-artifact walk, by the text each
+#: leaf's own command has; the batch and the leaf build them from the same text.
+_POM_PROPERTIES_PROBE = "cat {}/target/maven-archiver/pom.properties 2>/dev/null"
+_MAIN_SOURCES_PROBE = "test -d {}/src/main/java && echo EXISTS"
+_MAIN_SOURCE_COUNT_PROBE = "find {}/src/main/java -name '*.java' -type f 2>/dev/null | wc -l"
+
+#: The largest report file read in a batch; a larger one is read on its own.
+REPORT_READ_MAX_BYTES = 512_000
+
+
 def _format_build_duration(seconds: float) -> str:
     """Human-friendly build duration.
 
@@ -1366,7 +1546,13 @@ class PhysicalValidator:
                     "error": "No docker orchestrator available",
                 }
 
-            result = self.docker_orchestrator.execute_command(command)
+            answered = getattr(self, "_probe_answers", None)
+            if answered and command in answered:
+                # Answered by the batched probe this command was asked in;
+                # the same text, the same environment, the same moment.
+                result = answered.pop(command)
+            else:
+                result = self.docker_orchestrator.execute_command(command)
 
             # Standardize result format
             exit_code = result.get("exit_code", 1)  # Default to failure if not provided
@@ -1402,6 +1588,116 @@ class PhysicalValidator:
                 "error": str(e),
                 "command": command[:100] + "..." if len(command) > 100 else command,
             }
+
+    @contextmanager
+    def _probes_answered_together(self, commands: Sequence[str]) -> Iterator[None]:
+        """Ask ``commands`` in one container command; inside, each is answered from it.
+
+        ``_execute_command_with_logging`` takes a command's answer from here
+        once, exactly as its own command would have answered: the same text
+        run by the same shell in the same environment. A command the batch
+        could not answer exactly, or one asked again, runs on its own.
+
+        Fewer than two distinct commands are not batched (one batch would cost
+        what the command costs). Blocks nest: an inner block sees the outer
+        answers, and an answer taken inside is gone from the outer block too.
+        Nothing is answered after the outermost block ends.
+        """
+        previous = getattr(self, "_probe_answers", None)
+        answers = dict(previous or {})
+        if len(set(command for command in commands if command)) > 1:
+            try:
+                answers.update(self._probe_many(commands))
+            except Exception as exc:
+                logger.debug(f"batched probes unavailable: {exc}")
+        self._probe_answers = answers
+        try:
+            yield
+        finally:
+            self._probe_answers = previous
+            if previous:
+                for command in [command for command in previous if command not in answers]:
+                    del previous[command]
+
+    def _probe_many(self, commands: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+        """Run several probe commands in one container command, each answer exact.
+
+        Each command runs as ``/bin/bash -c <its text>`` inside the batch, with
+        its stdout and stderr captured apart and its exit status kept, and its
+        answer is rebuilt as ``execute_command`` builds one (decoded, stripped,
+        and cut by the orchestrator's presentation rule). Only a clean answer
+        is kept: status 0 or 1 and nothing on stderr. Everything else, and
+        every command of a batch whose reply does not verify, is left out and
+        runs on its own.
+        """
+        orchestrator = self.docker_orchestrator
+        present = getattr(orchestrator, "present_command_output", None)
+        if orchestrator is None or not callable(present):
+            return {}
+        wanted = list(dict.fromkeys(command for command in commands if command))
+        answers: Dict[str, Dict[str, Any]] = {}
+        for start in range(0, len(wanted), PROBE_BATCH_SIZE):
+            batch = wanted[start : start + PROBE_BATCH_SIZE]
+            lines = ['t="$(mktemp -d)" || exit 97']
+            for index, command in enumerate(batch):
+                lines.append(
+                    f'/bin/bash -c {shlex.quote(command)} >"$t/o" 2>"$t/e"; s=$?; '
+                    f"printf '{_PROBE_MARK}\\t{index}\\t%s\\t' \"$s\"; "
+                    'base64 -w 0 <"$t/o" || exit 98; printf \'\\t\'; '
+                    'base64 -w 0 <"$t/e" || exit 98; printf \'\\n\''
+                )
+            lines.append(f"rm -rf -- \"$t\"; printf '{_PROBE_END}\\n'")
+            script = "\n".join(lines)
+            try:
+                result = orchestrator.execute_command(script, truncate_output=False)
+            except Exception as exc:
+                logger.debug(f"batched probe command failed: {exc}")
+                continue
+            if (
+                not isinstance(result, Mapping)
+                or result.get("exit_code") != 0
+                or result.get("dispatch_status")
+                or (result.get("stderr") or "")
+            ):
+                continue
+            frames = str(result.get("stdout") or result.get("output") or "").split("\n")
+            if not frames or frames[-1] != _PROBE_END or len(frames) != len(batch) + 1:
+                continue
+            parsed: Dict[str, Dict[str, Any]] = {}
+            for index, (command, frame) in enumerate(zip(batch, frames)):
+                fields = frame.split("\t")
+                if (
+                    len(fields) != 5
+                    or fields[0] != _PROBE_MARK
+                    or fields[1] != str(index)
+                    or re.fullmatch(r"0|[1-9][0-9]{0,2}", fields[2]) is None
+                ):
+                    parsed = {}
+                    break
+                try:
+                    stdout = base64.b64decode(fields[3], validate=True)
+                    stderr = base64.b64decode(fields[4], validate=True)
+                except (binascii.Error, ValueError):
+                    parsed = {}
+                    break
+                if stderr or fields[2] not in ("0", "1"):
+                    # Not a clean answer: this probe runs on its own.
+                    continue
+                exit_code = int(fields[2])
+                output = present(
+                    command,
+                    stdout.decode("utf-8", errors="replace").strip() if stdout else "",
+                    True,
+                )
+                parsed[command] = {
+                    "success": exit_code == 0,
+                    "exit_code": exit_code,
+                    "output": output,
+                    "stdout": output,
+                    "stderr": "",
+                }
+            answers.update(parsed)
+        return answers
 
     def validate_build_artifacts(self, project_name: str = None) -> Dict[str, any]:
         """
@@ -1577,7 +1873,7 @@ class PhysicalValidator:
         """Check if compilation is recent (within last hour)."""
         try:
             # Try GNU stat first (Linux/container environments) - get newest file
-            cmd = f"find {project_dir} -name '*.class' -type f -exec stat -c '%Y' {{}} \\; 2>/dev/null | sort -rn | head -1"
+            cmd = _newest_class_mtime_command(project_dir, "gnu")
             result = self._execute_command_with_logging(cmd, "GNU stat compilation check")
 
             if result["success"] and result["output"].strip():
@@ -1599,7 +1895,7 @@ class PhysicalValidator:
 
             # Fallback to BSD stat (macOS) - get newest file
             logger.debug("GNU stat failed, trying BSD stat")
-            cmd_bsd = f"find {project_dir} -name '*.class' -type f -exec stat -f '%m' {{}} \\; 2>/dev/null | sort -rn | head -1"
+            cmd_bsd = _newest_class_mtime_command(project_dir, "bsd")
             result_bsd = self._execute_command_with_logging(cmd_bsd, "BSD stat compilation check")
 
             if result_bsd["success"] and result_bsd["output"].strip():
@@ -2397,11 +2693,6 @@ class PhysicalValidator:
         partial module summary cannot satisfy it.
         """
 
-        from sag.agent.receipt_structure import (
-            maven_module_identity_ambiguous,
-            single_maven_module_proven,
-        )
-
         receipts = self._current_scoped_receipts(project_dir)
         if not receipts:
             return None
@@ -2419,7 +2710,22 @@ class PhysicalValidator:
         ]
         if not candidates:
             return None
-        latest = max(candidates, key=self._receipt_sequence)
+        return self._proven_root_maven_reactor(
+            max(candidates, key=self._receipt_sequence), project_dir
+        )
+
+    def _proven_root_maven_reactor(
+        self,
+        latest: Mapping[str, Any],
+        project_dir: str,
+    ) -> Optional[Dict[str, Any]]:
+        """One root Maven receipt's own proof that every reactor module succeeded."""
+
+        from sag.agent.receipt_structure import (
+            maven_module_identity_ambiguous,
+            single_maven_module_proven,
+        )
+
         outcomes = latest.get("module_outcomes")
         if not outcomes:
             from sag.agent.evidence_assessments import (
@@ -2465,6 +2771,196 @@ class PhysicalValidator:
             "requested_action": str(latest.get("requested_action") or ""),
         }
 
+    def _maven_goals_ending_in_clean(
+        self,
+        receipt: Mapping[str, Any],
+        project_dir: str,
+    ) -> Optional[tuple[str, ...]]:
+        """The goals a Maven run built with and then removed its output with.
+
+        The goals are the command line's, or for a bare ``mvn`` the root POM's
+        ``<defaultGoal>``. ``None`` unless a build phase ran before a ``clean``
+        and nothing after that clean compiles or runs tests again: then the run
+        itself removed the class files and reports a later file check looks
+        for. A goal list that cannot be read, a scope
+        set by properties, or a default goal a profile might replace is
+        ``None`` too, so nothing is explained away on a guess.
+
+        The run must also have built the whole root project: a command that
+        picks modules (``-pl``), another POM (``-f``) or a profile (``-P``),
+        or that keeps going past a failure (``-fn``), is ``None``, and so is
+        one that only prints Maven's version or help (``-v``, ``--help``),
+        which builds nothing. So is a root
+        whose ``pom.xml`` or ``.mvn`` files differ from the commit the receipt
+        ran on, or that has a ``.mvn/maven.config`` adding options, because
+        then the POM read now is not known to be the one the run used.
+        """
+        from sag.metrics.build_scope import maven_default_goal, parse_ci_command
+        from sag.runtime.container_io import ContainerFileReadError, read_container_text
+
+        argv = str(receipt.get("argv") or "")
+        try:
+            command = parse_ci_command(argv)
+            tokens = shlex.split(argv)
+        except Exception:
+            return None
+        if (
+            command.tool != "maven"
+            or command.unsupported_scope_reason
+            or command.projects
+            or command.build_file
+            or command.profiles
+            or any(token in _MAVEN_FAIL_NEVER_FLAGS for token in tokens)
+            or any(token in _MAVEN_INFORMATIONAL_FLAGS for token in tokens)
+        ):
+            return None
+        goals = tuple(command.goals)
+        if goals and not _maven_goals_clean_after_building(goals):
+            return None
+        if not self._maven_root_inputs_unchanged(project_dir):
+            return None
+        if not goals:
+            try:
+                pom_text = read_container_text(
+                    self.docker_orchestrator, posixpath.join(project_dir, "pom.xml")
+                )
+            except ContainerFileReadError:
+                return None
+            if not pom_text or not pom_text.strip():
+                return None
+            if pom_text.count("<defaultGoal>") != 1:
+                # None, or one a profile could replace: not a known goal list.
+                return None
+            goals = tuple((maven_default_goal(pom_text) or "").split())
+            if not _maven_goals_clean_after_building(goals):
+                return None
+        return goals
+
+    def _maven_root_inputs_unchanged(self, project_dir: str) -> bool:
+        """The root's Maven inputs are the commit's, and add no options.
+
+        Receipts are scoped to the commit (HEAD), so a ``pom.xml`` or ``.mvn``
+        file that differs from it could differ from what the run read. A
+        ``.mvn/maven.config`` with any content adds command-line options this
+        reader does not interpret. Any doubt is ``False``.
+        """
+        from sag.agent.invocation_receipts import _succeeded
+        from sag.runtime.container_io import (
+            ContainerFileReadError,
+            read_container_text,
+            resolve_control_execute,
+        )
+        from sag.runtime.project_user import harness_git_prefix
+
+        execute = resolve_control_execute(self.docker_orchestrator)
+        if not callable(execute):
+            return False
+        try:
+            unchanged = (
+                execute(
+                    f"{harness_git_prefix(self.docker_orchestrator)}git -C "
+                    f"{shlex.quote(project_dir)} diff --quiet HEAD -- "
+                    "pom.xml .mvn/maven.config .mvn/extensions.xml"
+                )
+                or {}
+            )
+        except Exception:
+            return False
+        if not _succeeded(unchanged) or unchanged.get("dispatch_status"):
+            return False
+        # `git diff` does not see an untracked file, so only a read that shows
+        # the file absent counts as "no options": the exact path raises when
+        # the read itself did not succeed.
+        try:
+            config = read_container_text(
+                self.docker_orchestrator,
+                posixpath.join(project_dir, ".mvn", "maven.config"),
+                exact_bytes=True,
+            )
+        except ContainerFileReadError:
+            return False
+        return config is None or not config.strip()
+
+    def _self_cleaned_root_maven_build(
+        self, project_dir: str, *, past_later_test_runs: bool = False
+    ) -> Optional[Dict[str, Any]]:
+        """The newest root Maven run, when it succeeded and then cleaned up.
+
+        Its own receipt is the evidence: a bound exact call that finished with
+        exit 0, an assessed expectation, every reactor module successful, and a
+        goal list that removed its own output after building. Any later Maven run in
+        the root, or any doubt about one of these, leaves the file checks as
+        they are.
+
+        With ``past_later_test_runs``, later root runs that stop before
+        packaging (``test``, ``clean test``, the harness's forced test action)
+        are passed over: they compile and test again and package nothing, so
+        they are not the build's authority and cannot answer for its output.
+        The answer then names them (``later_runs``), and is None when there
+        are none: the question is asked only for that case.
+        """
+
+        receipts = self._current_scoped_receipts(project_dir)
+        root_runs = [
+            receipt
+            for receipt in receipts or ()
+            if str(receipt.get("tool") or "").strip().lower() == "maven"
+            and posixpath.normpath(
+                str(receipt.get("actual_cwd") or receipt.get("working_directory") or "")
+            )
+            == posixpath.normpath(project_dir)
+        ]
+        if not root_runs:
+            return None
+        ordered = sorted(root_runs, key=self._receipt_sequence)
+        later: List[Dict[str, Any]] = []
+        if past_later_test_runs:
+            while len(ordered) > 1:
+                newest = ordered[-1]
+                argv = str(newest.get("argv") or "")
+                # A run that builds nothing (a plugin goal such as
+                # `dependency:tree`, `mvn -v`) neither makes nor removes the
+                # build's output, whatever its exit. A run that compiles and
+                # tests without packaging is passed over only when it finished
+                # with exit 0: one that failed or was stopped may have left
+                # the tree half rebuilt, and the file checks then stand.
+                stopped = _maven_run_builds_nothing(argv)
+                if stopped is None and _maven_receipt_finished_green(newest):
+                    stopped = _maven_run_stops_before_packaging(argv)
+                if stopped is None:
+                    break
+                later.insert(
+                    0, {"receipt_id": str(ordered[-1].get("receipt_id") or ""),
+                        "goals": list(stopped)}
+                )
+                ordered.pop()
+            if not later:
+                return None
+        latest = ordered[-1]
+        goals = self._maven_goals_ending_in_clean(latest, project_dir)
+        if goals is None or self._test_execution_contract(latest) is None:
+            return None
+        from sag.agent.evidence_assessments import (
+            EXPECTATION_MET,
+            receipt_assessment_bundle_complete,
+        )
+
+        assessments = self._read_live_evidence_assessments()
+        if (
+            assessments is None
+            or not receipt_assessment_bundle_complete(latest, assessments)
+            or not any(
+                item.get("receipt_id") == latest.get("receipt_id")
+                and item.get("typed_code") == EXPECTATION_MET
+                for item in assessments
+            )
+        ):
+            return None
+        reactor = self._proven_root_maven_reactor(latest, project_dir)
+        if reactor is None:
+            return None
+        return {**reactor, "goals": list(goals), "later_runs": later}
+
     @staticmethod
     def _test_argv_scope(tool: str, argv: str) -> Optional[tuple[str, ...]]:
         """Discard only a known launcher and the backend's outcome-reporting flag."""
@@ -2497,9 +2993,20 @@ class PhysicalValidator:
         if not isinstance(contract, Mapping) or contract_receipt_binding_problem(contract, receipt):
             return None
         if contract.get("execution_binding") == "argv_v1":
-            expected = self._test_argv_scope(receipt["tool"], contract.get("expected_argv", ""))
+            expected_argv = contract.get("expected_argv")
+            expected = (
+                self._test_argv_scope(receipt["tool"], expected_argv)
+                if isinstance(expected_argv, str)
+                else None
+            )
             actual = self._test_argv_scope(receipt["tool"], receipt.get("argv", ""))
-            if not expected or actual != expected:
+            # An empty argv is a real task: a bare `mvn` runs the project's
+            # default goal, and the contract admits "" only for a command with
+            # no arguments. It binds like any other argv, and so does one that
+            # carries only the reporting flag (`mvn -Dmaven.test.failure.ignore=true`
+            # is the same default goal). Only an argv that could not be read
+            # binds nothing.
+            if expected is None or actual != expected:
                 return None
         elif (
             contract.get("execution_binding") == "python_facade_v1"
@@ -2712,6 +3219,104 @@ class PhysicalValidator:
             "state": "completed",
             "reason": "bound test tasks completed with assessed runtime outcomes",
         }
+
+    def _survey_test_catalog(self) -> Optional[Dict[str, Any]]:
+        """The survey's test catalog summary (the trunk's ``test_catalog_summary``).
+
+        ``by_module`` names a module for tests under ``<dir>/src``; the tests of
+        the project's root module are counted in ``total_tests`` only, so a
+        single-module project has an empty map beside a positive total.
+        """
+
+        import json
+
+        listed = self._execute_command_with_logging(
+            f"ls {self.project_path}/.setup_agent/contexts/trunk_*.json 2>/dev/null | head -1",
+            "finding trunk context file",
+        )
+        path = str(listed.get("output") or "").strip() if listed.get("success") else ""
+        if not path:
+            return None
+        loaded = self._execute_command_with_logging(
+            f"cat {shlex.quote(path)}", "loading the survey's test catalog"
+        )
+        if not loaded.get("success"):
+            return None
+        try:
+            summary = (json.loads(loaded.get("output") or "").get("environment_summary") or {})
+        except (TypeError, ValueError, AttributeError):
+            return None
+        catalog = summary.get("test_catalog_summary")
+        if not isinstance(catalog, Mapping) or not isinstance(catalog.get("by_module"), Mapping):
+            return None
+        total = catalog.get("total_tests")
+        if not catalog["by_module"] and not (type(total) is int and total > 0):
+            return None
+        return {"by_module": dict(catalog["by_module"]), "total_tests": total}
+
+    @staticmethod
+    def _catalog_root_declared(by_module: Mapping[str, Any], total: Any) -> Optional[int]:
+        """The catalog's tests that no named module holds: the root module's."""
+
+        if type(total) is not int or total < 0:
+            return None
+        named = sum(count for count in by_module.values() if type(count) is int and count > 0)
+        return max(total - named, 0)
+
+    def _test_switched_off_decision(
+        self, project_dir: str, test_metrics: Mapping[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        """Which modules that declare tests the run's test commands switched off.
+
+        Over the same test receipts the execution summary reads (this run,
+        this project), beside the survey's test catalog; the catalog this
+        validator built in the same pass stands in when the survey's cannot
+        be read. In a run bound to a pinned task, the options of the task's own
+        commands are passed along, so the modules they switch off are listed
+        apart. See ``sag.agent.skipped_test_goals``.
+        """
+        from sag.agent.skipped_test_goals import pinned_task_options, switched_off_modules
+
+        try:
+            receipts = self._current_scoped_receipts(project_dir)
+        except Exception as exc:
+            logger.debug(f"test receipts for the switched-off check unavailable: {exc}")
+            return None
+        if not receipts:
+            return None
+        test_actions = {"test", "verify", "integration-test", "run_tests"}
+        tests = []
+        for receipt in sorted(receipts, key=self._receipt_sequence):
+            requested = str(receipt.get("requested_action") or "").strip().lower()
+            effective = str(receipt.get("effective_action") or "").strip().lower()
+            reported, _, _, _ = self._test_receipt_observations(receipt)
+            if requested in test_actions or effective in test_actions or reported:
+                tests.append(receipt)
+        if not tests:
+            return None
+        try:
+            catalog = self._survey_test_catalog()
+        except Exception as exc:
+            logger.debug(f"survey test catalog unavailable: {exc}")
+            catalog = None
+        if catalog is None and isinstance(test_metrics.get("catalog_by_module"), Mapping):
+            catalog = {
+                "by_module": dict(test_metrics["catalog_by_module"]),
+                "total_tests": test_metrics.get("catalog_test_count"),
+            }
+        return switched_off_modules(
+            tests,
+            catalog["by_module"] if catalog is not None else None,
+            root_declared=(
+                self._catalog_root_declared(catalog["by_module"], catalog.get("total_tests"))
+                if catalog is not None
+                else None
+            ),
+            project_root=project_dir,
+            pinned_options=pinned_task_options(
+                getattr(self.docker_orchestrator, "acceptance_task", None)
+            ),
+        )
 
     def _read_live_evidence_assessments(self) -> Optional[List[Dict[str, Any]]]:
         """Return the complete strict host-published assessment union."""
@@ -3383,19 +3988,17 @@ class PhysicalValidator:
                 # A production-only reactor member is not a missing test pool.
                 # Every declared pool still needs reports, including failsafe.
                 observed = {posixpath.normpath(p) for p in report_dirs}
-                for module, directories in scope.items():
-                    for directory in sorted(directories):
-                        path = posixpath.join(project_dir, directory)
-                        if path in observed:
-                            continue
-                        probe = self._execute_command_with_logging(
-                            f"find {shlex.quote(path)} -maxdepth 1 -type f -name '*.xml' -print -quit 2>/dev/null",
-                            f"checking declared test pool {directory}",
-                        )
-                        if not probe.get("success") or not probe.get("output", "").strip():
-                            modules_without_tests.append(module)
-                            break
-                return modules_without_tests
+                with self._probes_answered_together(
+                    [
+                        self._declared_pool_probe(posixpath.join(project_dir, directory))
+                        for directories in scope.values()
+                        for directory in sorted(directories)
+                        if posixpath.join(project_dir, directory) not in observed
+                    ]
+                ):
+                    return self._declared_pools_without_reports(
+                        scope, project_dir, observed, modules_without_tests
+                    )
             # Check if root pom.xml has <modules> section
             pom_check_cmd = f"test -f {project_dir}/pom.xml && echo 'EXISTS' || echo 'MISSING'"
             pom_result = self._execute_command_with_logging(
@@ -3424,6 +4027,72 @@ class PhysicalValidator:
             # Convert report_dirs to set for faster lookup
             report_dir_set = set(report_dirs)
 
+            # The modules with no known report directory are each asked one
+            # `find`; all of them in one container command.
+            with self._probes_answered_together(
+                [
+                    self._module_reports_probe(f"{project_dir}/{module}")
+                    for module in modules
+                    if not any(
+                        f"{project_dir}/{module}/{sub}" in report_dir_set
+                        for sub in (
+                            "target/surefire-reports",
+                            "target/failsafe-reports",
+                            "build/test-results",
+                        )
+                    )
+                ]
+            ):
+                return self._modules_without_reports(
+                    project_dir, modules, report_dir_set, modules_without_tests
+                )
+
+        except Exception as e:
+            logger.warning(f"Failed to check modules without tests: {e}")
+            return []
+
+    @staticmethod
+    def _declared_pool_probe(path: str) -> str:
+        return (
+            f"find {shlex.quote(path)} -maxdepth 1 -type f -name '*.xml' -print -quit 2>/dev/null"
+        )
+
+    @staticmethod
+    def _module_reports_probe(module_dir: str) -> str:
+        return (
+            f"find {module_dir} -path '*/target/surefire-reports/*.xml' -o -path "
+            "'*/target/failsafe-reports/*.xml' 2>/dev/null | head -1"
+        )
+
+    def _declared_pools_without_reports(
+        self,
+        scope: Mapping[str, Any],
+        project_dir: str,
+        observed: set,
+        modules_without_tests: List[str],
+    ) -> List[str]:
+        for module, directories in scope.items():
+            for directory in sorted(directories):
+                path = posixpath.join(project_dir, directory)
+                if path in observed:
+                    continue
+                probe = self._execute_command_with_logging(
+                    self._declared_pool_probe(path),
+                    f"checking declared test pool {directory}",
+                )
+                if not probe.get("success") or not probe.get("output", "").strip():
+                    modules_without_tests.append(module)
+                    break
+        return modules_without_tests
+
+    def _modules_without_reports(
+        self,
+        project_dir: str,
+        modules: List[str],
+        report_dir_set: set,
+        modules_without_tests: List[str],
+    ) -> List[str]:
+        try:
             # Check each module for test reports
             for module in modules:
                 module_dir = f"{project_dir}/{module}"
@@ -3441,7 +4110,7 @@ class PhysicalValidator:
 
                 if not has_reports:
                     # Double-check by looking for any XML test reports
-                    check_cmd = f"find {module_dir} -path '*/target/surefire-reports/*.xml' -o -path '*/target/failsafe-reports/*.xml' 2>/dev/null | head -1"
+                    check_cmd = self._module_reports_probe(module_dir)
                     check_result = self._execute_command_with_logging(
                         check_cmd, f"checking for test reports in {module}"
                     )
@@ -3854,6 +4523,7 @@ class PhysicalValidator:
         logger.warning(f"Could not extract any test data from {file_path}, returning zeros")
         return {"total": 0, "passed": 0, "failed": 0, "errors": 0, "skipped": 0, "testcases": []}
 
+    @in_overlay_stretch()
     def validate_build_status(self, project_name: str) -> Dict[str, any]:
         """
         Build status validation based on physical evidence hierarchy.
@@ -4321,7 +4991,58 @@ class PhysicalValidator:
         terminal_receipt_can_complete = terminal_reactor is not None and (
             not has_source_obligation or class_count > 0
         )
-        if terminal_receipt_can_complete:
+        self_cleaned = None
+        if build_system == "maven" and jvm_no_compiled_evidence:
+            self_cleaned = self._self_cleaned_root_maven_build(project_dir)
+        elif build_system == "maven" and not complete and terminal_reactor is None:
+            # The self-cleaned build stays the authority past later runs that
+            # compiled and tested again without packaging (a single-module
+            # project whose default goal cleans after verify, then the forced
+            # `test`: classes and no jar, and the file check judged the build
+            # against that run).
+            self_cleaned = self._self_cleaned_root_maven_build(
+                project_dir, past_later_test_runs=True
+            )
+        if self_cleaned is not None:
+            # No class files is what this build's own clean leaves behind,
+            # not a sign that nothing compiled. Its receipt says what ran.
+            evidence["authority"] = "self_cleaned_build_receipt"
+            evidence["self_cleaned_receipt_id"] = self_cleaned["receipt_id"]
+            evidence["self_cleaned_goals"] = self_cleaned["goals"]
+            # The receipt's reactor is the module count the finalizer seals,
+            # as for a terminal reactor receipt: the scans found nothing
+            # because the run cleaned, not because no module was built.
+            evidence["reactor_modules_succeeded"] = self_cleaned["modules_succeeded"]
+            evidence["reactor_modules_total"] = self_cleaned["modules_total"]
+            success, complete = True, True
+            later_runs = self_cleaned.get("later_runs") or []
+            if later_runs:
+                evidence["self_cleaned_later_runs"] = [run["receipt_id"] for run in later_runs]
+                named = ", ".join(
+                    f"{run['receipt_id']} ({' '.join(run['goals'])})" for run in later_runs
+                )
+                after = (
+                    " ran clean after the build, which removed its output; the later run"
+                    + ("s " if len(later_runs) > 1 else " ")
+                    + named
+                    + (" package" if len(later_runs) > 1 else " packages")
+                    + " nothing, so the filesystem class and module scans are "
+                    "diagnostic"
+                )
+            else:
+                after = (
+                    " ran clean after the build, which removed the class files, so "
+                    "the filesystem class and module scans are diagnostic"
+                )
+            reason = (
+                f"Root Maven receipt {self_cleaned['receipt_id']} finished with exit 0 and "
+                f"{self_cleaned['modules_succeeded']} of {self_cleaned['modules_total']} "
+                "reactor modules successful; its goal list ("
+                + " ".join(self_cleaned["goals"])
+                + ")"
+                + after
+            )
+        elif terminal_receipt_can_complete:
             evidence["authority"] = "terminal_reactor_receipt"
             success, complete = True, True
             reason = (
@@ -4365,14 +5086,15 @@ class PhysicalValidator:
         # channel, not only the evidence dict: the finalizer and the report kernel
         # cap on `result["conflicts"]`, and a disagreement that never reaches
         # there is a disagreement nothing downstream can act on.
-        if terminal_reactor is None:
+        receipt_authority = terminal_reactor is not None or self_cleaned is not None
+        if not receipt_authority:
             for code in denominator_refusals:
                 if code not in conflicts:
                     conflicts.append(code)
         if (
             isinstance(maven_reactor_snapshot, _MavenReactorSnapshot)
             and not maven_reactor_snapshot.complete
-            and terminal_reactor is None
+            and not receipt_authority
         ):
             conflicts.append("maven_reactor_unverified")
         if python_build is not None:
@@ -4401,6 +5123,11 @@ class PhysicalValidator:
         when it reproduces every surveyed Java fact; inherited or otherwise
         unresolved inputs keep their original uncertainty.
         """
+        from sag.tools.internal.java_versions import (
+            requirements_kept_open,
+            resolve_maven_java_requirements,
+        )
+
         requirements = manifest["java_requirements"]
         if not isinstance(requirements, Mapping) or not requirements.get("unresolved"):
             return requirements
@@ -4408,31 +5135,64 @@ class PhysicalValidator:
         root = survey.get("project_path")
         fingerprint = survey.get("config_fingerprint")
         if not root or not fingerprint or not survey.get("target_sha"):
-            return requirements
+            return requirements_kept_open(
+                requirements, "the survey recorded no configuration fingerprint or pinned commit"
+            )
         receipts = self._current_scoped_receipts(root)
-        candidates = [row for row in receipts or () if row.get("tool") == "maven"]
+        if receipts is None:
+            # Not the same as no build: the receipts, or the scope that binds
+            # them to this run and checkout, could not be read.
+            return requirements_kept_open(requirements, "the run's build receipts could not be read")
+        candidates = [row for row in receipts if row.get("tool") == "maven"]
         if not candidates:
-            return requirements
+            return requirements_kept_open(
+                requirements, "no Maven build of this run under the project root was recorded"
+            )
         latest = max(candidates, key=self._receipt_sequence)
-        if (
-            not _dispatch_terminated(latest)
-            or latest.get("config_fingerprint") != fingerprint
-            or latest.get("target_sha") != survey["target_sha"]
-        ):
-            return requirements
-        selection = self._recorded_maven_profile_selection(
-            root,
-            receipt_records=[
-                {
-                    "tool": "maven",
-                    "command": latest.get("argv"),
-                    "working_dir": latest.get("actual_cwd") or latest.get("working_directory"),
-                }
-            ],
+        if not _dispatch_terminated(latest):
+            return requirements_kept_open(requirements, "the last Maven build had not finished")
+        # The build may have been dispatched under an earlier survey of this
+        # commit that found the same POMs and `.mvn/` files (a build's own
+        # ignored output made the survey run again): it ran on the Maven
+        # inputs this survey read. A stamp without that record compares as before.
+        same_inputs = (
+            survey.get("same_maven_inputs_config_fingerprints") or []
+            if survey.get("maven_inputs_fingerprint")
+            else []
         )
+        if latest.get("config_fingerprint") != fingerprint and (
+            not latest.get("config_fingerprint")
+            or latest.get("config_fingerprint") not in same_inputs
+        ):
+            return requirements_kept_open(
+                requirements,
+                "the last Maven build ran on a build configuration other than the surveyed one",
+            )
+        if latest.get("target_sha") != survey["target_sha"]:
+            return requirements_kept_open(
+                requirements, "the last Maven build ran on a commit other than the surveyed one"
+            )
+        record = {
+            "tool": "maven",
+            "command": latest.get("argv"),
+            "working_dir": latest.get("actual_cwd") or latest.get("working_directory"),
+        }
+        selection = self._recorded_maven_profile_selection(root, receipt_records=[record])
         if selection.conflicts or selection.conservative:
-            return requirements
-        from sag.tools.internal.java_versions import resolve_maven_java_requirements
+            return requirements_kept_open(
+                requirements, "the profiles the last Maven build selected could not be read"
+            )
+        # The command's -D properties, and with them the claim that the
+        # command is known in full, only for a build of the root pom.xml: the
+        # selection above ignores the -P of any other build, so reading its -D
+        # as the whole command would decide a profile it selected as not.
+        binding, _tokens, _launcher = self._maven_receipt_binding(dict(record), root)
+        if binding is True:
+            properties, gap = self._maven_receipt_properties(latest.get("argv"))
+        else:
+            properties, gap = None, (
+                "the last Maven build did not build the root pom.xml from the project root"
+            )
 
         jdk = latest.get("effective_jdk") or {}
         dispatch_runtime = (jdk.get("provenance") or {}).get("dispatch_runtime") or {}
@@ -4446,7 +5206,60 @@ class PhysicalValidator:
             ),
             disabled_profiles=selection.disabled,
             enabled_profiles=selection.enabled,
+            command_properties=properties,
+            command_gap=gap,
+            launcher_dir=selection.working_dir,
+            executable=self._maven_receipt_executable(latest.get("argv")),
         )
+
+    @staticmethod
+    def _maven_receipt_executable(argv: Any) -> Optional[str]:
+        try:
+            tokens = shlex.split(str(argv or ""))
+        except ValueError:
+            return None
+        return tokens[0] if tokens and posixpath.basename(tokens[0]) in {"mvn", "mvnw"} else None
+
+    @staticmethod
+    def _maven_receipt_properties(argv: Any) -> Tuple[Optional[Dict[str, str]], str]:
+        """(The ``-D`` properties of one Maven receipt's command, "") or
+        (None, why the command is not one Maven invocation SAG can read in
+        full)."""
+        from sag.tools.internal.maven_profile_activation import (
+            maven_command_properties,
+            maven_settings_option,
+        )
+
+        unreadable = "the last Maven build's command could not be read in full"
+        try:
+            tokens = shlex.split(str(argv or ""))
+        except ValueError:
+            return None, unreadable
+        if any(token in {"&&", "||", ";", "|", "&"} for token in tokens):
+            return None, unreadable
+        executables = [
+            index
+            for index, token in enumerate(tokens)
+            if posixpath.basename(token) in {"mvn", "mvnw"}
+        ]
+        if len(executables) != 1:
+            return None, unreadable
+        if executables[0] != 0:
+            # An assignment (MAVEN_ARGS=-P...), `env` or another wrapper before
+            # Maven can add to what Maven reads.
+            return None, (
+                f"the last Maven build's command starts with '{tokens[0]}', which SAG does not read"
+            )
+        arguments = tokens[executables[0] + 1 :]
+        settings = maven_settings_option(arguments)
+        if settings:
+            return None, (
+                f"the last Maven build names the settings file '{settings}', which SAG does not read"
+            )
+        properties = maven_command_properties(arguments)
+        if properties is None:
+            return None, "the properties the last Maven build sets could not be read"
+        return properties, ""
 
     def _collect_env_conflicts(self) -> List[str]:
         """Runtime conflicts use the same declared constraints as preflight.
@@ -6057,6 +6870,7 @@ class PhysicalValidator:
         ]
         return relative[:limit]
 
+    @in_overlay_stretch()
     def validate_test_status(self, project_name: str) -> Dict[str, any]:
         """
         Validate test execution status with pass rate calculation.
@@ -6273,6 +7087,9 @@ class PhysicalValidator:
             "conflicts": list(dict.fromkeys(conflicts)),
             "evidence_refs": list(report_files) or [project_dir],
         }
+        switched_off = self._test_switched_off_decision(project_dir, test_metrics)
+        if switched_off is not None:
+            result["test_switched_off"] = switched_off
         if execution_summary.get("state") is not None:
             result["test_execution_state"] = execution_summary["state"]
             result["test_execution_reason"] = execution_summary.get("reason")
@@ -6315,6 +7132,7 @@ class PhysicalValidator:
 
         return result
 
+    @in_overlay_stretch()
     def validate_project_analysis_status(self, project_name: str = None) -> Dict[str, any]:
         """
         Validate whether project analysis has been performed.
@@ -6975,6 +7793,50 @@ class PhysicalValidator:
         if project_dir not in module_dirs:
             module_dirs = [project_dir] + module_dirs
 
+        # Every module's probes of one kind are asked together, in one
+        # container command per kind; the loop below takes each answer as its
+        # own command would have given it.
+        per_kind: List[List[str]] = [[], [], [], []]
+        for module_dir in module_dirs:
+            per_kind[0].append(
+                f"find '{module_dir}/{classes_glob}' -name '*.class' -type f 2>/dev/null | wc -l"
+            )
+            per_kind[1].append(
+                f"find '{module_dir}/{jars_glob}' -name '*.jar' -type f "
+                f"-not -path '*/gradle/wrapper/*' 2>/dev/null | wc -l"
+            )
+            per_kind[2].extend(
+                f"test -d {module_dir}/{sub} && echo EXISTS" for sub in report_subdirs
+            )
+            per_kind[3].append(f"test -d {module_dir}/src/test && echo EXISTS")
+        with ExitStack() as answered:
+            if len(module_dirs) > 1:
+                for kind in per_kind:
+                    answered.enter_context(self._probes_answered_together(kind))
+            return self._scan_module_records(
+                project_dir,
+                build_system,
+                module_dirs,
+                classes_glob=classes_glob,
+                jars_glob=jars_glob,
+                report_subdirs=report_subdirs,
+                sep=sep,
+                declared_count=declared_count,
+            )
+
+    def _scan_module_records(
+        self,
+        project_dir: str,
+        build_system: str,
+        module_dirs: List[str],
+        *,
+        classes_glob: str,
+        jars_glob: str,
+        report_subdirs: List[str],
+        sep: str,
+        declared_count: int,
+    ) -> List[Dict[str, any]]:
+        """The per-module records of ``scan_modules``, probe by probe."""
         modules: List[Dict[str, any]] = []
         for module_dir in module_dirs:
             rel = module_dir[len(project_dir) :].strip("/") or "."
@@ -7107,14 +7969,34 @@ class PhysicalValidator:
         Sums testsuite attributes across the module's XML files; failing names
         are testcases containing a <failure> or <error> child.
         """
-        if not self.docker_orchestrator or not report_dirs:
-            return {}
+        return self.parse_modules_test_reports([(module_dir, report_dirs)])[0]
 
-        import re as _re
+    def parse_modules_test_reports(
+        self, requests: Sequence[Tuple[str, List[str]]]
+    ) -> List[Dict[str, any]]:
+        """``parse_module_test_reports`` for several modules, their files read together.
 
-        totals = {"tests_total": 0, "tests_failed": 0, "tests_errors": 0, "tests_skipped": 0}
-        failing: List[str] = []
+        Each module's report files are listed as before; then the files of all
+        of them are read at once (``_report_file_outputs``), so a reactor
+        costs a few commands, not one per file, and a file unchanged since
+        this validator last read it is not read again.
+        """
+        if not self.docker_orchestrator:
+            return [{} for _ in requests]
+        listed = [
+            self._module_report_files(report_dirs) if report_dirs else None
+            for _module_dir, report_dirs in requests
+        ]
+        outputs = self._report_file_outputs(
+            [path for files in listed if files for path in files]
+        )
+        return [
+            self._module_report_totals(report_dirs, files, outputs) if files is not None else {}
+            for (_module_dir, report_dirs), files in zip(requests, listed)
+        ]
 
+    def _module_report_files(self, report_dirs: List[str]) -> List[str]:
+        """One module's report XML files, in order, each once."""
         # Collect XML file paths from ALL report dirs, then dedupe by absolute
         # path BEFORE parsing. Gradle's modern layout nests report dirs
         # (build/test-results/test lives inside build/test-results), and
@@ -7137,9 +8019,86 @@ class PhysicalValidator:
                 seen_files.add(f)
                 ordered_files.append(f)
 
+        return ordered_files
+
+    def _report_file_outputs(self, paths: Sequence[str]) -> Dict[str, str]:
+        """Each report file's output as its own ``cat '<path>'`` would have given it.
+
+        Files are read in batches through the bounded prefix reader, and the
+        bytes are turned into exactly the text ``execute_command`` returns for
+        that ``cat`` (decoded, stripped, and cut by the orchestrator's own
+        presentation rule). A file this validator read before is first asked
+        for its size and digest, all of them in one command; one whose identity
+        is unchanged is not read again. Anything the batch cannot answer
+        exactly (a file over the bound, an unreadable one, a name the ``cat``
+        command would quote differently, a batch that did not verify) is read
+        with today's ``cat``.
+        """
+        from sag.runtime.container_io import (
+            container_file_identities,
+            read_container_prefixes,
+        )
+
+        wanted = list(dict.fromkeys(paths))
+        outputs: Dict[str, str] = {}
+        present = getattr(self.docker_orchestrator, "present_command_output", None)
+        known: Dict[str, Tuple[int, str, str]] = getattr(self, "_report_reads", None) or {}
+        self._report_reads = known
+        batchable = [path for path in wanted if "'" not in path] if callable(present) else []
+
+        cached = [path for path in batchable if path in known]
+        if cached:
+            try:
+                identities = container_file_identities(self.docker_orchestrator, cached)
+            except Exception as exc:
+                logger.debug(f"report identity probe unavailable: {exc}")
+                identities = [None] * len(cached)
+            for path, identity in zip(cached, identities):
+                size, digest, output = known[path]
+                if identity is not None and identity == (size, digest):
+                    outputs[path] = output
+                else:
+                    known.pop(path, None)
+
+        to_read = [path for path in batchable if path not in outputs]
+        if to_read:
+            try:
+                answers = read_container_prefixes(
+                    self.docker_orchestrator,
+                    [(path, REPORT_READ_MAX_BYTES) for path in to_read],
+                    batch_bytes=REPORT_READ_MAX_BYTES,
+                )
+            except Exception as exc:
+                logger.debug(f"batched report reads unavailable: {exc}")
+                answers = [None] * len(to_read)
+            for path, answer in zip(to_read, answers):
+                if answer is None or answer[1]:
+                    continue
+                raw = answer[0]
+                command = f"cat '{path}'"
+                output = present(
+                    command, raw.decode("utf-8", errors="replace").strip(), True
+                )
+                outputs[path] = output
+                known[path] = (len(raw), hashlib.sha256(raw).hexdigest(), output)
+
+        for path in wanted:
+            if path not in outputs:
+                cat = self._execute_command_with_logging(f"cat '{path}'", f"reading {path}")
+                outputs[path] = cat.get("output") or ""
+        return outputs
+
+    def _module_report_totals(
+        self, report_dirs: List[str], ordered_files: List[str], outputs: Mapping[str, str]
+    ) -> Dict[str, any]:
+        """One module's counts and failing names from its files' read outputs."""
+        import re as _re
+
+        totals = {"tests_total": 0, "tests_failed": 0, "tests_errors": 0, "tests_skipped": 0}
+        failing: List[str] = []
+
         for xml_file in ordered_files:
-            cat = self._execute_command_with_logging(f"cat '{xml_file}'", f"reading {xml_file}")
-            content = cat.get("output") or ""
+            content = outputs.get(xml_file) or ""
             # Parse each <testsuite ...> open tag, reading attributes
             # independently. Surefire and Gradle emit them in different orders
             # (Gradle: name, tests, skipped, failures, errors), so a single
@@ -7267,13 +8226,21 @@ class PhysicalValidator:
     def _path_is_within(path: str, root: str) -> bool:
         return path == root or path.startswith(root.rstrip("/") + "/")
 
-    def _existing_container_realpath(self, path: str) -> Optional[str]:
-        """Return one normalized absolute realpath, or ``None`` when unproved."""
+    @staticmethod
+    def _realpath_probe(path: str) -> Optional[str]:
+        """The command ``_existing_container_realpath`` asks about ``path``, if any."""
         normalized = posixpath.normpath(str(path or "").strip())
         if not normalized.startswith("/") or any(char in normalized for char in "\x00\r\n"):
             return None
+        return f"realpath -e -- {shlex.quote(normalized)}"
+
+    def _existing_container_realpath(self, path: str) -> Optional[str]:
+        """Return one normalized absolute realpath, or ``None`` when unproved."""
+        command = self._realpath_probe(path)
+        if command is None:
+            return None
         result = self._execute_command_with_logging(
-            f"realpath -e -- {shlex.quote(normalized)}",
+            command,
             "resolving Maven reactor path",
         )
         if not result.get("success"):
@@ -7310,24 +8277,18 @@ class PhysicalValidator:
     def _parse_maven_profile_values(
         values: List[str],
     ) -> Optional[Tuple[frozenset[str], frozenset[str]]]:
+        from sag.tools.internal.maven_profile_activation import maven_profile_item
+
         enabled: set[str] = set()
         disabled: set[str] = set()
         for value in values:
             for raw_item in value.split(","):
-                item = raw_item.strip()
-                if not item:
+                # One reading for the command line and `.mvn/maven.config`:
+                # `+name` selects, `?name` and the unusual are not read.
+                parsed = maven_profile_item(raw_item)
+                if parsed is None:
                     return None
-                target = enabled
-                if item[0] in {"!", "-"}:
-                    target = disabled
-                    item = item[1:]
-                if (
-                    not item
-                    or item[0] in {"!", "-"}
-                    or any(char.isspace() or char in "\x00\r\n," for char in item)
-                ):
-                    return None
-                target.add(item)
+                (disabled if parsed[1] else enabled).add(parsed[0])
         if enabled & disabled:
             return None
         return frozenset(enabled), frozenset(disabled)
@@ -7931,19 +8892,41 @@ class PhysicalValidator:
                     graph_conflicts.add("maven_module_pom_invalid")
                     declarations = _MavenModuleDeclarations(())
                 graph_conflicts.update(declarations.conflicts)
-                for raw_module in declarations.modules:
-                    child_lexical = self._maven_module_lexical_path(module_real, raw_module)
-                    if child_lexical is None:
-                        logger.warning(f"Ignoring unresolved Maven module: {raw_module!r}")
-                        graph_conflicts.add("maven_module_unresolved")
-                        continue
-                    try:
-                        children.extend(walk(child_lexical, depth + 1))
-                    except _MavenReactorCycle as exc:
-                        graph_conflicts.add("maven_module_cycle")
-                        if module_real in exc.members:
-                            raise
-                        logger.warning("Ignoring cyclic Maven module branch")
+                # One level at a time: every child's real-path probe, and the
+                # one its pom.xml will be asked when the child is its own real
+                # path, in one container command. Each child takes the answer
+                # its own command would have given; a probe a child does not
+                # ask (it resolved elsewhere) is never read.
+                level = [
+                    self._maven_module_lexical_path(module_real, raw_module)
+                    for raw_module in declarations.modules
+                ]
+                with self._probes_answered_together(
+                    [
+                        command
+                        for lexical in level
+                        if lexical is not None and self._path_is_within(lexical, project_real)
+                        for command in (
+                            self._realpath_probe(lexical),
+                            self._realpath_probe(
+                                posixpath.join(posixpath.normpath(lexical), "pom.xml")
+                            ),
+                        )
+                        if command is not None
+                    ]
+                ):
+                    for raw_module, child_lexical in zip(declarations.modules, level):
+                        if child_lexical is None:
+                            logger.warning(f"Ignoring unresolved Maven module: {raw_module!r}")
+                            graph_conflicts.add("maven_module_unresolved")
+                            continue
+                        try:
+                            children.extend(walk(child_lexical, depth + 1))
+                        except _MavenReactorCycle as exc:
+                            graph_conflicts.add("maven_module_cycle")
+                            if module_real in exc.members:
+                                raise
+                            logger.warning("Ignoring cyclic Maven module branch")
             finally:
                 stack.pop()
 
@@ -8016,6 +8999,34 @@ class PhysicalValidator:
         snapshot = snapshot or self._bounded_maven_reactor(project_dir)
         expected: List[Dict[str, str]] = []
         artifact_conflicts = set(snapshot.conflicts)
+        leaves = [record for record in snapshot.records if not record.has_safe_children]
+        if len(leaves) > 1:
+            # The per-module probes the leaves may ask, each kind for all of
+            # them in one container command. A probe a leaf does not ask is
+            # never read; one it asks that the batch could not answer runs
+            # on its own.
+            with ExitStack() as answered:
+                for kind in (
+                    _POM_PROPERTIES_PROBE,
+                    _MAIN_SOURCES_PROBE,
+                    _MAIN_SOURCE_COUNT_PROBE,
+                ):
+                    answered.enter_context(
+                        self._probes_answered_together(
+                            [kind.format(record.module_dir) for record in leaves]
+                        )
+                    )
+                return self._collect_maven_expected_artifacts(
+                    snapshot, expected, artifact_conflicts
+                )
+        return self._collect_maven_expected_artifacts(snapshot, expected, artifact_conflicts)
+
+    def _collect_maven_expected_artifacts(
+        self,
+        snapshot: _MavenReactorSnapshot,
+        expected: List[Dict[str, str]],
+        artifact_conflicts: set,
+    ) -> List[Dict[str, str]]:
         for record in snapshot.records:
             # Preserve the historical rule: aggregator nodes with active modules
             # contribute no direct artifact expectation; their safe leaves do.
@@ -8161,7 +9172,7 @@ class PhysicalValidator:
 
         # Strategy 3: Read version from pom.properties if still missing
         if artifact_id and not version:
-            pom_props_cmd = f"cat {project_dir}/target/maven-archiver/pom.properties 2>/dev/null"
+            pom_props_cmd = _POM_PROPERTIES_PROBE.format(project_dir)
             pom_props_result = self._execute_command_with_logging(
                 pom_props_cmd, "reading pom.properties for version"
             )
@@ -8201,16 +9212,14 @@ class PhysicalValidator:
             return expected
 
         # Expected .class files
-        src_main_check = f"test -d {project_dir}/src/main/java && echo EXISTS"
+        src_main_check = _MAIN_SOURCES_PROBE.format(project_dir)
         src_main_result = self._execute_command_with_logging(
             src_main_check, "checking src/main/java"
         )
 
         if src_main_result["success"] and "EXISTS" in src_main_result.get("output", ""):
             # Count Java source files to expect corresponding class files.
-            java_count_cmd = (
-                f"find {project_dir}/src/main/java -name '*.java' " "-type f 2>/dev/null | wc -l"
-            )
+            java_count_cmd = _MAIN_SOURCE_COUNT_PROBE.format(project_dir)
             java_count_result = self._execute_command_with_logging(
                 java_count_cmd, "counting Java sources"
             )
@@ -8383,7 +9392,25 @@ class PhysicalValidator:
             "missing": [],
             "classes_expected": 0,
         }
+        # Every artifact's probe is known before the loop: they are asked in
+        # one container command, and each is taken as its own command's answer.
+        with self._probes_answered_together(
+            [self._expected_artifact_probe(expected) for expected in expected_artifacts]
+        ):
+            return self._verify_expected_artifacts_answered(expected_artifacts, result)
 
+    @staticmethod
+    def _expected_artifact_probe(expected: Dict[str, str]) -> str:
+        """The one command ``_verify_expected_artifacts`` asks about ``expected``."""
+        if expected["type"] == "classes":
+            return f"find {expected['path']} -name '*.class' -type f 2>/dev/null | wc -l"
+        if expected["path"].endswith("/build/libs") or expected["path"].endswith("/target"):
+            return f"find {expected['path']} -name '*.{expected['type']}' -type f 2>/dev/null"
+        return f"test -f {expected['path']} && echo EXISTS"
+
+    def _verify_expected_artifacts_answered(
+        self, expected_artifacts: List[Dict[str, str]], result: Dict[str, any]
+    ) -> Dict[str, any]:
         for expected in expected_artifacts:
             if expected["type"] == "classes":
                 min_expected = expected.get("min_count", 1)
@@ -8391,9 +9418,7 @@ class PhysicalValidator:
                 # A source-bearing output path is present when it contains real
                 # compiled output. Requiring one class per source is invalid for
                 # generated, package-only, inner-class, and mixed-language builds.
-                class_count_cmd = (
-                    f"find {expected['path']} -name '*.class' -type f 2>/dev/null | wc -l"
-                )
+                class_count_cmd = self._expected_artifact_probe(expected)
                 class_count_result = self._execute_command_with_logging(
                     class_count_cmd, f"counting classes in {expected['path']}"
                 )
@@ -8415,9 +9440,7 @@ class PhysicalValidator:
 
             elif expected["path"].endswith("/build/libs") or expected["path"].endswith("/target"):
                 # Directory-based check for JARs (removed head limit to check all)
-                check_cmd = (
-                    f"find {expected['path']} -name '*.{expected['type']}' -type f 2>/dev/null"
-                )
+                check_cmd = self._expected_artifact_probe(expected)
                 check_result = self._execute_command_with_logging(
                     check_cmd, f"checking {expected['artifact']}"
                 )
@@ -8430,7 +9453,7 @@ class PhysicalValidator:
 
             else:
                 # Specific file check (Maven style)
-                check_cmd = f"test -f {expected['path']} && echo EXISTS"
+                check_cmd = self._expected_artifact_probe(expected)
                 check_result = self._execute_command_with_logging(
                     check_cmd, f"checking {expected['artifact']}"
                 )

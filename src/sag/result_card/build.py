@@ -347,6 +347,7 @@ def _dimensions(snapshot: Any) -> tuple[Any, Any, Any, Any]:
             test_judgment=snapshot.test_stats.judgment,
             test_reason=(str(tests[-1].reason or "") or None) if tests else None,
             java_unresolved=(),
+            switched_off=getattr(snapshot.test_stats, "switched_off", None),
         )
     control = snapshot.run_control or run_control(
         conflicts=snapshot.conflicts,
@@ -359,9 +360,17 @@ def _dimensions(snapshot: Any) -> tuple[Any, Any, Any, Any]:
 
 
 def _notes(snapshot: Any) -> tuple[str, ...]:
+    from sag.agent.skipped_test_goals import data_notes
+
     seen: list[str] = []
     for conflict in getattr(snapshot, "conflicts", ()) or ():
         text = gloss(str(conflict))
+        if text not in seen:
+            seen.append(text)
+    # What the run's test commands switched off without a cause SAG could
+    # tie to the command, or that this could not be read: notes, no conflict.
+    tests = getattr(snapshot, "test_stats", None)
+    for text in data_notes(getattr(tests, "switched_off", None)):
         if text not in seen:
             seen.append(text)
     return tuple(seen)

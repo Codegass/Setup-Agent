@@ -988,6 +988,9 @@ def bound_container_fs(**kwargs):
 
 
 def test_write_claims_persists_each_claim_atomically():
+    """The claim-at-a-time path, which `write_claims` takes for every claim a
+    batch leaves unsettled: this fake answers the batch command with nothing.
+    The batch itself runs for real in tests/test_survey_claims_published_together.py."""
     execute = bound_container_fs()
     readme, workflow = conflicting_pair()
 

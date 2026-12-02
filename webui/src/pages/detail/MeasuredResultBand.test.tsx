@@ -155,6 +155,24 @@ describe("measured result card", () => {
     ])
   })
 
+  it("labels the check SAG adds when the test command switched tests off", () => {
+    const d = dimensions()
+    d.sagChecks.push({
+      check: "tests not switched off by the command",
+      confirmed: false,
+      reason:
+        "the test command's option `-Dshop.skip=true` switched off the tests of 1 module that declares tests: `server` (900 declared)",
+    })
+    render(<ResultBand card={card(d)} onOpenTab={vi.fn()} />)
+    expect(screen.getByText("1 not confirmed")).toBeVisible()
+    expect(screen.getByText("Tests switched off")).toBeVisible()
+    expect(
+      screen.getByText(
+        "the test command's option `-Dshop.skip=true` switched off the tests of 1 module that declares tests: `server` (900 declared)",
+      ),
+    ).toBeVisible()
+  })
+
   it("compares the intersection of module names, not all modules built", () => {
     const d = dimensions()
     d.officialCi.agentModulesBuilt = ["core", "extra", "extra"]
