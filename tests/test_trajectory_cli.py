@@ -58,6 +58,21 @@ def _clean_cli_state(monkeypatch, tmp_path):
     monkeypatch.chdir(tmp_path)
 
 
+def _runner() -> CliRunner:
+    """A runner whose stdout and stderr are read apart, on every click release.
+
+    Before click 8.2 the two are mixed unless `mix_stderr=False` is passed;
+    from 8.2 they are always kept apart and the argument no longer exists.
+    Every assertion below reads `stdout` or `stderr` by name, never `output`,
+    which from 8.2 is the two interleaved.
+    """
+
+    try:
+        return CliRunner(mix_stderr=False)
+    except TypeError:
+        return CliRunner()
+
+
 def _run(*args: str):
     """Invoke the JSON format with stdout and stderr kept apart, as a pipe would.
 
@@ -68,12 +83,12 @@ def _run(*args: str):
     default is the table a person reads; every contract below is about the
     document a program reads.
     """
-    return CliRunner(mix_stderr=False).invoke(cli, ["trajectory", "--format", "json", *args])
+    return _runner().invoke(cli, ["trajectory", "--format", "json", *args])
 
 
 def _table(*args: str):
     """Invoke the command as a person does, with no format asked for."""
-    return CliRunner(mix_stderr=False).invoke(cli, ["trajectory", *args])
+    return _runner().invoke(cli, ["trajectory", *args])
 
 
 def _session_with_store(tmp_path: Path) -> Path:
@@ -91,8 +106,8 @@ def _session_with_store(tmp_path: Path) -> Path:
 def test_a_snapshot_is_a_trajectory_on_stdout_and_nothing_else(tmp_path):
     result = _run(str(KAFKA))
 
-    assert result.exit_code == 0, result.output
-    snapshot = Trajectory.model_validate_json(result.output)
+    assert result.exit_code == 0, result.stdout
+    snapshot = Trajectory.model_validate_json(result.stdout)
     assert sum(1 for t in snapshot.turns if t.call is not None) == 24
     assert snapshot.schema_version == 1
     assert not (tmp_path / "logs").exists()  # a reader opens no session log
@@ -100,7 +115,7 @@ def test_a_snapshot_is_a_trajectory_on_stdout_and_nothing_else(tmp_path):
 
 def test_the_snapshot_carries_the_joins_the_builder_makes():
     result = _run(str(KAFKA))
-    snapshot = Trajectory.model_validate_json(result.output)
+    snapshot = Trajectory.model_validate_json(result.stdout)
 
     assert snapshot.session.run_id.endswith("b9b1b06dfff3")
     assert [t for t in snapshot.turns if t.tokens is not None][0].tokens.input == 4134
@@ -110,7 +125,7 @@ def test_the_snapshot_carries_the_joins_the_builder_makes():
 def test_the_summary_tier_names_refs_and_carries_no_bytes(tmp_path):
     result = _run(str(_session_with_store(tmp_path)))
 
-    snapshot = Trajectory.model_validate_json(result.output)
+    snapshot = Trajectory.model_validate_json(result.stdout)
     assert snapshot.outputs is None
     assert snapshot.turns[0].observation.ref == "output_6163859b019d"
 
@@ -118,8 +133,8 @@ def test_the_summary_tier_names_refs_and_carries_no_bytes(tmp_path):
 def test_the_full_tier_resolves_the_bytes_a_ref_names(tmp_path):
     result = _run(str(_session_with_store(tmp_path)), "--detail", "full")
 
-    assert result.exit_code == 0, result.output
-    snapshot = Trajectory.model_validate_json(result.output)
+    assert result.exit_code == 0, result.stdout
+    snapshot = Trajectory.model_validate_json(result.stdout)
     assert snapshot.outputs["output_6163859b019d"].startswith("✅ Repository cloned successfully!")
     unresolved = [w for w in snapshot.warnings if w.code == "unresolved_output_ref"]
     assert {w.detail for w in unresolved} and "output_6163859b019d" not in {
@@ -130,8 +145,8 @@ def test_the_full_tier_resolves_the_bytes_a_ref_names(tmp_path):
 def test_a_full_tier_run_with_no_store_says_so_instead_of_crashing():
     result = _run(str(KAFKA), "--detail", "full")
 
-    assert result.exit_code == 0, result.output
-    snapshot = Trajectory.model_validate_json(result.output)
+    assert result.exit_code == 0, result.stdout
+    snapshot = Trajectory.model_validate_json(result.stdout)
     assert snapshot.outputs == {}
     assert [w.code for w in snapshot.warnings if w.code == "missing_output_store"] == [
         "missing_output_store"
@@ -155,8 +170,8 @@ def test_follow_prints_one_json_delta_per_line_until_interrupted(monkeypatch):
     monkeypatch.setattr("sag.main.follow_trajectory", fake_follow)
     result = _run(str(KAFKA), "--follow")
 
-    assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
+    assert result.exit_code == 0, result.stdout
+    lines = result.stdout.splitlines()
     assert [TrajectoryDelta.model_validate_json(line) for line in lines] == deltas
     assert Path(seen["session_dir"]) == KAFKA and seen["detail"] == "summary"
 
@@ -181,8 +196,8 @@ def test_follow_prints_what_the_end_of_the_follow_had_left_to_say(tmp_path, monk
     monkeypatch.setattr("sag.main.follow_trajectory", lambda session_dir, **kwargs: _Stream())
     result = _run(str(KAFKA), "--follow")
 
-    assert result.exit_code == 0, result.output
-    lines = result.output.splitlines()
+    assert result.exit_code == 0, result.stdout
+    lines = result.stdout.splitlines()
     assert TrajectoryDelta.model_validate_json(lines[-1]) == torn
     assert len(lines) == 2
 
@@ -208,7 +223,7 @@ def test_a_detail_tier_that_does_not_exist_is_rejected_by_the_parser():
     result = _run(str(KAFKA), "--detail", "verbose")
 
     assert result.exit_code != 0
-    assert result.output == ""
+    assert result.stdout == ""
     assert "verbose" in result.stderr
 
 
@@ -218,7 +233,7 @@ def test_a_session_directory_that_is_not_there_fails_without_a_traceback(tmp_pat
     assert result.exit_code != 0
     assert result.exception is None or isinstance(result.exception, SystemExit)
     with pytest.raises(json.JSONDecodeError):
-        json.loads(result.output)
+        json.loads(result.stdout)
 
 
 def test_an_error_is_written_to_stderr_because_stdout_is_the_contract(tmp_path):

@@ -505,7 +505,8 @@ def test_the_web_tab_reads_the_documents_own_timestamp():
 
     from sag.web.session_registry import _report_document, _report_generated_at
 
-    document = render_setup_report(FIXTURE)
+    with _clock_of("America/New_York"):
+        document = render_setup_report(FIXTURE)
 
     assert _report_generated_at(document) == "2026-09-17 18:38:14"
     assert _report_generated_at("**Generated:** 2026-09-17 18:38:04\n") == "2026-09-17 18:38:04"

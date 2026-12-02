@@ -1,6 +1,7 @@
 """The model can recover omitted text through the public tools, without Docker."""
 
 import json
+import shutil
 import subprocess
 from io import StringIO
 from pathlib import Path
@@ -315,6 +316,7 @@ def test_unbound_tool_still_preserves_raw_output_for_engine_persistence(tmp_path
     assert storage.retrieve_output(result.output_ref) == text
 
 
+@pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep (rg) on PATH; CI installs it")
 def test_bash_rg_reads_real_matches_with_context(tmp_path):
     path = tmp_path / "source.log"
     path.write_text("before\nMIDDLE_SENTINEL\nafter\n")

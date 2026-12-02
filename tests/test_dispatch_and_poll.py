@@ -1496,11 +1496,14 @@ def test_completed_build_primary_ref_reaches_unabridged_middle_via_search_and_sh
     assert recovered.succeeded and "ORIGINAL_MIDDLE_SENTINEL" in recovered.output
     shell = BashTool(ShellTransport(tmp_path), BashToolConfig(add_sag_cli_marker=False))
     import shlex
+    import shutil
 
-    for command in (
-        f"rg -n ORIGINAL_MIDDLE_SENTINEL {shlex.quote(path)}",
-        f"sed -n '40001p' {shlex.quote(path)}",
-    ):
+    # The container image always has ripgrep; a developer's machine may not.
+    # CI installs it, so the `rg` reading is exercised there on every run.
+    commands = [f"sed -n '40001p' {shlex.quote(path)}"]
+    if shutil.which("rg") is not None:
+        commands.insert(0, f"rg -n ORIGINAL_MIDDLE_SENTINEL {shlex.quote(path)}")
+    for command in commands:
         fetched = shell.safe_execute(command=command, working_directory=str(tmp_path))
         assert fetched.succeeded and "ORIGINAL_MIDDLE_SENTINEL" in fetched.output
 
