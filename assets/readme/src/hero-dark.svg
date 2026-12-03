@@ -18,5 +18,5 @@
 <rect x="32.5" y="356.5" width="511" height="39" fill="#131c31" stroke="rgba(255,255,255,0.14)"/>
 <text class="mono cmd" x="48" y="380.5" xml:space="preserve"><tspan class="dollar">$</tspan> sag project https://github.com/apache/commons-cli.git</text>
 <rect x="576" y="68" width="384" height="360" fill="#2563eb"/>
-<image href="first-step.png" x="576" y="68" width="384" height="360" preserveAspectRatio="xMidYMid slice" clip-path="url(#panel)"/>
+<svg x="576" y="68" width="384" height="360" viewBox="400 20 863 809" preserveAspectRatio="xMidYMid slice"><image href="../../../website/assets/banner2.webp" x="0" y="0" width="2000" height="849"/></svg>
 </svg>

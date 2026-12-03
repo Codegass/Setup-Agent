@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-dark.webp">
-    <img src="assets/readme/hero-light.webp" width="100%" alt="Setup Agent. Automating the first step: an LLM agent that sets up a repository in a Docker container, builds it and runs its tests. Every phase it claims is checked against the evidence the run left behind. Beside the headline, an engraving of a boot making the first step on the Moon.">
+    <img src="assets/readme/hero-light.webp" width="100%" alt="Setup Agent. Automating the first step: an LLM agent that sets up a repository in a Docker container, builds it and runs its tests. Every phase it claims is checked against the evidence the run left behind. Beside the headline, the picture from the project website: an astronaut's boot making the first step on the Moon.">
   </picture>
 </p>
 

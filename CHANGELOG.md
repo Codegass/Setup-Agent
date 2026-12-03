@@ -20,8 +20,8 @@ three cannot describe the same run differently.
   rather than a message.
 - **Three figures, drawn in the website's language.** A banner, "One run,
   five phases" and "One record, three views", each in a light and a dark
-  variant. Their sources and the script that builds them are in
-  `assets/readme/src/`. GitHub shows a README image without loading web
+  variant; the banner carries the website's own first-step picture. Their
+  sources and the script that builds them are in `assets/readme/src/`. GitHub shows a README image without loading web
   fonts, so the diagrams are built with every glyph as an outline.
 - **`.env.example` lists the settings that exist.** The thinking-model
   section and the settings with no effect are gone.
