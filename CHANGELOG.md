@@ -18,11 +18,18 @@ three cannot describe the same run differently.
   `sag result CONTAINER` cannot print a card on its own, `sag run` exits 0
   after two kinds of error, and an unreadable setting ends in a Python error
   rather than a message.
-- **Three figures, drawn in the website's language.** A banner, "One run,
-  five phases" and "One record, three views", each in a light and a dark
-  variant; the banner carries the website's own first-step picture. Their
-  sources and the script that builds them are in `assets/readme/src/`. GitHub shows a README image without loading web
-  fonts, so the diagrams are built with every glyph as an outline.
+- **The README is short, and the reference is in guides.** The README
+  holds the problem SAG solves, a quick start and how a run works. The
+  rest (commands, configuration, the record, reading a result, pinned
+  tasks, development) is in ten guides under `docs/guide/`, which the
+  README lists.
+- **A logo and two figures, drawn in the website's language.** The logo
+  is the website's first step, an astronaut's boot drawn in characters.
+  The figures are "One run, five phases" and "One record, three views".
+  Each comes in a light and a dark variant. Their sources and the script
+  that builds them are in `assets/readme/src/`. GitHub shows a README
+  image without loading web fonts, so the diagrams are built with every
+  glyph as an outline.
 - **`.env.example` lists the settings that exist.** The thinking-model
   section and the settings with no effect are gone.
 - **Python 3.11 is the oldest supported version.** `pyproject.toml` said
