@@ -45,6 +45,17 @@ three cannot describe the same run differently.
   time zone. Two tests ran `rg` through a real shell, which the CI machine
   did not have; CI now installs it, and a machine without it skips that
   reading.
+- **Three failures that only Linux showed.** With the above fixed, three
+  tests still failed on CI and passed on macOS. Two were real defects.
+  The validator sent its container probes in batches cut by count alone,
+  so a batch of long commands could exceed the 128 KiB that Linux allows
+  for one argument and the whole batch failed to start; a batch now also
+  ends before its script passes 64 KiB. The Workbench terminal closed its
+  exec socket through a worker thread, and when the connection's task was
+  already cancelled the close never ran and the socket stayed open; it is
+  now closed directly. The third was a test double that always rewrote
+  `base64 -w 0` to the macOS form, which on Linux wraps its output; it now
+  rewrites only where the host's `base64` needs it.
 
 ### Fewer container commands, after review (2026-11-21)
 

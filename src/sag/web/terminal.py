@@ -107,10 +107,15 @@ async def send_socket(socket: Any, data: bytes) -> None:
 
 
 async def close_socket(socket: Any) -> None:
+    # Closing runs in cleanup, where the calling task may already be cancelled.
+    # A cancelled asyncio.to_thread call drops work the pool has not started,
+    # which left the socket open, so close() is called here. On a local or TCP
+    # socket it returns at once; over an SSH transport it can wait briefly,
+    # which is accepted so that the close always happens.
     target = _socket_target(socket)
     close = getattr(target, "close", None)
     if close is not None:
-        await asyncio.to_thread(close)
+        close()
 
 
 __all__ = [

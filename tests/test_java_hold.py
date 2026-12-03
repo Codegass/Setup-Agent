@@ -480,11 +480,28 @@ def test_the_hold_line_says_which_jdks_are_kept_when_a_range_is_declared():
     )
 
 
+_GNU_BASE64 = "base64 -w 0 --"
+
+
+def _host_base64_takes_gnu_flags() -> bool:
+    """Whether the host's base64 runs the read transport as the product sends it.
+
+    GNU's does (a Linux container, CI). macOS's rejects `-w`; its `-i FILE` is
+    the same read there. On GNU `-i` means --ignore-garbage and the output is
+    wrapped at 76 columns, which the product's strict decoder refuses.
+    """
+    import subprocess
+
+    probe = subprocess.run(["/bin/sh", "-c", f"{_GNU_BASE64} /dev/null"], capture_output=True)
+    return probe.returncode == 0
+
+
 class _ControlOnly:
     """Only what the Docker orchestrator offers for files: a shell.
 
     No read_file, write_file or files map. The container paths are mapped to
-    a host directory, and GNU base64's flags to the host's.
+    a host directory, and GNU base64's flags to the host's where the host's
+    base64 is not GNU's.
     """
 
     def __init__(self, root, fail=False):
@@ -498,11 +515,11 @@ class _ControlOnly:
         self.commands.append(command)
         if self.fail:
             return {"success": False, "exit_code": 255, "output": "transport down"}
-        local = command.replace("/workspace/.setup_agent", str(self.root)).replace(
-            "base64 -w 0 --", "base64 -i"
-        )
+        local = command.replace("/workspace/.setup_agent", str(self.root))
+        if _GNU_BASE64 in local and not _host_base64_takes_gnu_flags():
+            local = local.replace(_GNU_BASE64, "base64 -i")
         done = subprocess.run(["/bin/sh", "-c", local], capture_output=True, text=True)
-        # GNU `base64 -w 0` prints no newline; the host's base64 does.
+        # GNU `base64 -w 0` prints no newline; macOS's base64 does.
         output = (
             done.stdout.strip()
             if kwargs.get("truncate_output", True)

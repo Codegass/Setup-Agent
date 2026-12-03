@@ -495,7 +495,23 @@ def test_more_than_one_batch_of_files_identities_and_probes_is_the_same(tmp_path
     with validator._probes_answered_together(commands):
         together = [validator._execute_command_with_logging(c) for c in commands]
     assert together == alone
-    # Two batches, and no probe asked on its own.
+    # Three batches, cut by the script bound before the count (a command is
+    # one argv string, and Linux refuses one of 128 KiB), and no probe asked
+    # on its own.
+    assert sum("SAG_PROBES_END_V1" in c for c in container.commands) == 3
+    assert len(_project_commands(container)) == 3
+    bound = physical_validator.PROBE_BATCH_SCRIPT_BYTES
+    assert max(len(c) for c in container.commands) > bound - 1024
+    assert all(len(c) < bound + 4096 for c in container.commands)
+
+    # Short probes are cut by the count: two batches, and none on its own.
+    commands = [f"test -f '{PROJECT}/missing-{i}' && echo EXISTS" for i in range(5, 210)]
+    assert len(commands) > physical_validator.PROBE_BATCH_SIZE
+    alone = [validator._execute_command_with_logging(c) for c in commands]
+    container.commands.clear()
+    with validator._probes_answered_together(commands):
+        together = [validator._execute_command_with_logging(c) for c in commands]
+    assert together == alone
     assert sum("SAG_PROBES_END_V1" in c for c in container.commands) == 2
     assert len(_project_commands(container)) == 2
 

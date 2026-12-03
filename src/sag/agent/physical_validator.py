@@ -1408,8 +1408,11 @@ def decide_test_evidence(
     )
 
 
-#: How many probe commands one batched container command asks.
+#: How many probe commands one batched container command asks, and how many
+#: bytes its script may take. The script is a single argv string, and Linux
+#: refuses to start a command with one of 128 KiB or more (MAX_ARG_STRLEN).
 PROBE_BATCH_SIZE = 200
+PROBE_BATCH_SCRIPT_BYTES = 64 * 1024
 _PROBE_MARK = "SAG_PROBE_V1"
 _PROBE_END = "SAG_PROBES_END_V1"
 
@@ -1636,17 +1639,29 @@ class PhysicalValidator:
             return {}
         wanted = list(dict.fromkeys(command for command in commands if command))
         answers: Dict[str, Dict[str, Any]] = {}
-        for start in range(0, len(wanted), PROBE_BATCH_SIZE):
-            batch = wanted[start : start + PROBE_BATCH_SIZE]
+        position = 0
+        while position < len(wanted):
+            # A batch ends at PROBE_BATCH_SIZE commands or before the command
+            # that would take its script past PROBE_BATCH_SCRIPT_BYTES; a
+            # command longer than that on its own is a batch of one.
+            batch: List[str] = []
             lines = ['t="$(mktemp -d)" || exit 97']
-            for index, command in enumerate(batch):
-                lines.append(
+            last = f"rm -rf -- \"$t\"; printf '{_PROBE_END}\\n'"
+            script_bytes = len(lines[0]) + 1 + len(last)
+            for index, command in enumerate(wanted[position : position + PROBE_BATCH_SIZE]):
+                line = (
                     f'/bin/bash -c {shlex.quote(command)} >"$t/o" 2>"$t/e"; s=$?; '
                     f"printf '{_PROBE_MARK}\\t{index}\\t%s\\t' \"$s\"; "
                     'base64 -w 0 <"$t/o" || exit 98; printf \'\\t\'; '
                     'base64 -w 0 <"$t/e" || exit 98; printf \'\\n\''
                 )
-            lines.append(f"rm -rf -- \"$t\"; printf '{_PROBE_END}\\n'")
+                script_bytes += len(line.encode("utf-8")) + 1
+                if batch and script_bytes > PROBE_BATCH_SCRIPT_BYTES:
+                    break
+                lines.append(line)
+                batch.append(command)
+            position += len(batch)
+            lines.append(last)
             script = "\n".join(lines)
             try:
                 result = orchestrator.execute_command(script, truncate_output=False)
