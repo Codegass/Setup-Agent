@@ -24,9 +24,10 @@ three cannot describe the same run differently.
   tasks, development) is in ten guides under `docs/guide/`, which the
   README lists.
 - **A logo and two figures, drawn in the website's language.** The logo
-  is the website's first step, an astronaut's boot drawn in characters.
-  The figures are "One run, five phases" and "One record, three views".
-  Each comes in a light and a dark variant. Their sources and the script
+  is the website's first step on the Moon, drawn in characters: a boot
+  coming down beside a boot print, the Earth above the horizon. The
+  figures are "One run, five phases" and "One record, three views", each
+  in a light and a dark variant. Their sources and the script
   that builds them are in `assets/readme/src/`. GitHub shows a README
   image without loading web fonts, so the diagrams are built with every
   glyph as an outline.

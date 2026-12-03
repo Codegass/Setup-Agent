@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/readme/logo-dark.png">
-    <img src="assets/readme/logo-light.png" width="180" alt="The Setup Agent logo: an astronaut's boot taking a step, drawn in characters.">
-  </picture>
+  <img src="assets/readme/logo.png" width="200" alt="The Setup Agent logo: the first step on the Moon, drawn in characters. An astronaut's boot comes down on the lunar surface beside a fresh boot print, with the Earth above the horizon.">
 </p>
 
 <h1 align="center">Setup Agent (SAG)</h1>

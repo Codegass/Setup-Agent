@@ -9,9 +9,9 @@ Two kinds of source:
     (<name>-light.svg, <name>-dark.svg). GitHub shows a README image without
     loading web fonts, so the text cannot stay text: each one is written to
     assets/readme/<name>-<theme>.svg with every glyph turned into an outline.
-  * The logo is logo.png, the boot drawn in characters in two inks on white.
-    It is written to assets/readme/logo-light.png and logo-dark.png on a
-    transparent background, the dark one in inks that read on a dark page.
+  * The logo is logo.png, the first step on the Moon drawn in characters, a
+    round picture on a white square. It is written to assets/readme/logo.png
+    cut to the circle, with a transparent background.
 
 <dir> holds the three open-licence families the project website uses, as
 downloaded from Google Fonts: PlayfairDisplay-{400,700,900}.ttf,
@@ -24,16 +24,13 @@ import re
 import subprocess
 import tempfile
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = HERE.parent
 CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 FACES = [("Playfair Display", 400), ("Playfair Display", 700), ("Playfair Display", 900),
          ("Space Mono", 400), ("Space Mono", 700), ("Inter", 400), ("Inter", 500)]
-# The logo's two inks as drawn, and what each becomes on a light and on a dark page.
-LOGO_INKS = [(26, 26, 46), (37, 99, 235)]
-LOGO_THEMES = {"light": [(26, 26, 46), (37, 99, 235)], "dark": [(226, 232, 240), (96, 165, 250)]}
 LOGO_SIZE = 512
 
 
@@ -69,39 +66,23 @@ def diagram(source: pathlib.Path, fonts: pathlib.Path) -> pathlib.Path:
 
 
 def logo() -> list[pathlib.Path]:
-    """Lift each ink off the white ground: a pixel is one ink at some opacity."""
+    """Cut the round picture out of its white square, so it sits on any page colour."""
     source = Image.open(HERE / "logo.png").convert("RGB")
-    width, height = source.size
-    ink_of, alpha = bytearray(width * height), bytearray(width * height)
-    spans = [tuple(255 - channel for channel in ink) for ink in LOGO_INKS]
-    for index, pixel in enumerate(source.get_flattened_data()):
-        gone = tuple(255 - channel for channel in pixel)
-        best = None
-        for ink, span in enumerate(spans):
-            share = sum(g * s for g, s in zip(gone, span)) / sum(s * s for s in span)
-            share = min(1.0, max(0.0, share))
-            miss = sum((g - share * s) ** 2 for g, s in zip(gone, span))
-            if best is None or miss < best[0]:
-                best = (miss, ink, share)
-        ink_of[index], alpha[index] = best[1], round(best[2] * 255)
-    mask = Image.frombytes("L", (width, height), bytes(alpha))
-    left, top, right, bottom = mask.point(lambda a: 255 if a > 24 else 0).getbbox()
-    side = round(max(right - left, bottom - top) * 1.12)
-    targets = []
-    for theme, inks in LOGO_THEMES.items():
-        flat = bytearray()
-        for ink, opacity in zip(ink_of, alpha):
-            flat += bytes(inks[ink]) + bytes([opacity])
-        drawn = Image.frombytes("RGBA", (width, height), bytes(flat)).crop((left, top, right, bottom))
-        square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
-        square.paste(drawn, ((side - drawn.width) // 2, (side - drawn.height) // 2))
-        target = OUT / f"logo-{theme}.png"
-        small = square.resize((LOGO_SIZE, LOGO_SIZE), Image.LANCZOS)
-        # The characters are thin once scaled down; extra opacity keeps them readable at logo size.
-        small.putalpha(small.getchannel("A").point(lambda a: round((a / 255) ** 0.6 * 255)))
-        small.quantize(colors=64, method=Image.Quantize.FASTOCTREE).save(target, optimize=True)
-        targets.append(target)
-    return targets
+    left, top, right, bottom = source.convert("L").point(lambda v: 255 if v < 235 else 0).getbbox()
+    centre_x, centre_y = (left + right) / 2, (top + bottom) / 2
+    radius = min(right - left, bottom - top) / 2 - 6  # inside the drawn edge, which is not quite round
+    scale = 3  # cut at three times the size, then scale down, for a smooth edge
+    large = source.resize((source.width * scale, source.height * scale), Image.LANCZOS)
+    mask = Image.new("L", large.size, 0)
+    box = [round((c - radius) * scale) for c in (centre_x, centre_y)] + \
+          [round((c + radius) * scale) for c in (centre_x, centre_y)]
+    ImageDraw.Draw(mask).ellipse(box, fill=255)
+    cut = Image.new("RGBA", large.size, (0, 0, 0, 0))
+    cut.paste(large, (0, 0), mask)
+    target = OUT / "logo.png"
+    small = cut.crop(box).resize((LOGO_SIZE, LOGO_SIZE), Image.LANCZOS)
+    small.quantize(colors=128, method=Image.Quantize.FASTOCTREE).save(target, optimize=True)
+    return [target]
 
 
 def main() -> None:
