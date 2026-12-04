@@ -2,23 +2,6 @@
  * SAG Website — Main JavaScript
  */
 
-// Architecture tab switching
-function showTab(event, name) {
-  document.querySelectorAll('.arch-panel').forEach(function(p) {
-    p.classList.remove('active');
-  });
-  document.querySelectorAll('.arch-tab').forEach(function(t) {
-    t.classList.remove('active');
-  });
-  document.getElementById('p-' + name).classList.add('active');
-  if (event && event.currentTarget) {
-    event.currentTarget.classList.add('active');
-  } else {
-    var btn = document.querySelector('.arch-tab[data-tab="' + name + '"]');
-    if (btn) btn.classList.add('active');
-  }
-}
-
 // Copy-to-clipboard for command blocks and bibtex
 document.addEventListener('DOMContentLoaded', function() {
   document.querySelectorAll('.cp').forEach(function(btn) {
