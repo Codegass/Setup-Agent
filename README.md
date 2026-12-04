@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/moonstep/digital/readme-dark.png">
+  <img src="assets/brand/moonstep/digital/readme-light.png" alt="SAG — Setup Agent. Automating the first step." width="100%">
+</picture>
+
 <p align="center">
   <img src="assets/readme/logo.png" width="200" alt="The Setup Agent logo: the first step on the Moon, drawn in characters. An astronaut's boot comes down on the lunar surface beside a fresh boot print, with the Earth above the horizon.">
 </p>

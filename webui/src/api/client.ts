@@ -12,6 +12,7 @@ import type {
   TrajectoryDocument,
   TrajectoryEnvelope,
 } from "./types"
+import { mockEnabled, mockSystem, nextMockDashboard } from "@/dev/mockDashboard"
 
 /**
  * What went wrong, in the server's own words when it wrote any.
@@ -45,10 +46,12 @@ async function getJson<T>(path: string): Promise<T> {
 }
 
 export function fetchDashboard(): Promise<DashboardResponse> {
+  if (import.meta.env.DEV && mockEnabled()) return Promise.resolve(nextMockDashboard())
   return getJson<DashboardResponse>("/api/workspaces")
 }
 
 export function fetchSystem(): Promise<SystemSummary> {
+  if (import.meta.env.DEV && mockEnabled()) return Promise.resolve(mockSystem())
   return getJson<SystemSummary>("/api/system")
 }
 
