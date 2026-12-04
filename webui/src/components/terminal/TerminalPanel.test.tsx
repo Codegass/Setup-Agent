@@ -3,10 +3,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
 import { TerminalPanel } from "./TerminalPanel"
 
+interface TerminalOptions {
+  fontFamily?: string
+  theme?: { background?: string; foreground?: string; cursor?: string; selectionBackground?: string }
+}
+
 const terminalState = vi.hoisted(() => ({
   dataHandler: null as ((data: string) => void) | null,
   fitCalls: 0,
-  instances: [] as Array<{ writes: unknown[]; disposed: boolean }>,
+  instances: [] as Array<{ writes: unknown[]; disposed: boolean; options: TerminalOptions }>,
 }))
 
 vi.mock("@xterm/xterm", () => ({
@@ -14,7 +19,7 @@ vi.mock("@xterm/xterm", () => ({
     writes: unknown[] = []
     disposed = false
 
-    constructor() {
+    constructor(public options: TerminalOptions) {
       terminalState.instances.push(this)
     }
 
@@ -139,4 +144,37 @@ describe("TerminalPanel", () => {
     expect(FakeWebSocket.instances).toHaveLength(0)
   })
 
+
+  it("takes the brand code colours and the bundled mono face", () => {
+    const root = document.documentElement.style
+    root.setProperty("--code-surface", "oklch(0.2 0.032 300)")
+    root.setProperty("--code-foreground", "oklch(0.88 0.012 85)")
+    root.setProperty("--brand-iris", "#544083")
+    try {
+      render(<TerminalPanel workspaceId="sag-demo" />)
+      const { fontFamily, theme } = terminalState.instances[0].options
+      expect(fontFamily?.startsWith('"Source Code Pro Variable"')).toBe(true)
+      expect(theme).toEqual({
+        background: "oklch(0.2 0.032 300)",
+        foreground: "oklch(0.88 0.012 85)",
+        cursor: "oklch(0.88 0.012 85)",
+        selectionBackground: "#544083",
+      })
+    } finally {
+      root.removeProperty("--code-surface")
+      root.removeProperty("--code-foreground")
+      root.removeProperty("--brand-iris")
+    }
+  })
+
+  it("falls back to fixed dark colours where the tokens are missing", () => {
+    render(<TerminalPanel workspaceId="sag-demo" />)
+    expect(terminalState.instances[0].options.theme?.background).toBe("#0d1117")
+    expect(terminalState.instances[0].options.theme?.foreground).toBe("#d1d5db")
+  })
+
+  it("keeps the window dots in the header", () => {
+    const { container } = render(<TerminalPanel workspaceId="sag-demo" />)
+    expect(container.querySelectorAll("span.rounded-full")).toHaveLength(3)
+  })
 })

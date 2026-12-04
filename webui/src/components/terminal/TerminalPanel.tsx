@@ -5,6 +5,15 @@ import { useEffect, useRef, useState } from "react"
 
 type ConnectionStatus = "connecting" | "connected" | "closed" | "error"
 
+const TERMINAL_FONT_FAMILY =
+  '"Source Code Pro Variable", "SFMono-Regular", Consolas, "Liberation Mono", monospace'
+
+/** A design token's value on the root element, or `fallback` where none is set (jsdom). */
+function cssToken(name: string, fallback: string): string {
+  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
+  return value || fallback
+}
+
 interface TerminalPanelProps {
   workspaceId: string
 }
@@ -23,17 +32,19 @@ export function TerminalPanel({ workspaceId }: TerminalPanelProps) {
     setStatus("connecting")
     setError(null)
 
+    const surface = cssToken("--code-surface", "#0d1117")
+    const foreground = cssToken("--code-foreground", "#d1d5db")
     const term = new Terminal({
       cursorBlink: true,
       convertEol: true,
-      fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
+      fontFamily: TERMINAL_FONT_FAMILY,
       fontSize: 12,
       lineHeight: 1.35,
       theme: {
-        background: "#0d1117",
-        foreground: "#d1d5db",
-        cursor: "#e5e7eb",
-        selectionBackground: "#334155",
+        background: surface,
+        foreground,
+        cursor: foreground,
+        selectionBackground: cssToken("--brand-iris", "#334155"),
       },
     })
     const fitAddon = new FitAddon()
