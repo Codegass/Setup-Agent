@@ -1,6 +1,8 @@
 import { Moon, Sun } from "lucide-react"
 
 import type { SystemSummary } from "@/api/types"
+import { BrandMark } from "@/components/brand/BrandMark"
+import { CraterStrip } from "@/components/brand/CraterStrip"
 import { Tooltip } from "@/components/ui/tooltip"
 
 /** Top nav bar: launch entry point + live host/docker resource readouts. */
@@ -26,10 +28,12 @@ function Readout({ label, value, hint }: { label: string; value: string; hint: s
 
 export function NavBar({
   dark,
+  running,
   onToggleTheme,
   system,
 }: {
   dark: boolean
+  running: boolean
   onToggleTheme: () => void
   system: SystemSummary | null
 }) {
@@ -43,9 +47,10 @@ export function NavBar({
 
   return (
     <div className="flex items-center justify-between gap-3 border-b border-border bg-background px-5 py-2 sm:px-6">
-      <span className="font-mono text-[11px] uppercase tracking-[0.14em] text-muted-foreground">
-        SAG Workbench
-      </span>
+      <div className="flex min-w-0 items-center gap-4">
+        <BrandMark dark={dark} />
+        <CraterStrip active={running} />
+      </div>
 
       <div className="flex items-center gap-4">
         <div className="hidden items-center gap-4 sm:flex">

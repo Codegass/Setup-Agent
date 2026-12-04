@@ -10,6 +10,7 @@ describe("NavBar", () => {
     render(
       <NavBar
         dark={false}
+        running={false}
         onToggleTheme={() => {}}
         system={{
           dockerDiskUsed: 2 * (1 << 30),
@@ -25,7 +26,28 @@ describe("NavBar", () => {
   })
 
   it("omits stats that are unavailable", () => {
-    render(<NavBar dark={false} onToggleTheme={() => {}} system={null} />)
+    render(<NavBar dark={false} running={false} onToggleTheme={() => {}} system={null} />)
     expect(screen.queryByText(/GB/)).not.toBeInTheDocument()
+  })
+
+  it("shows the SAG mark and WORKBENCH, not the old title", () => {
+    render(<NavBar dark={false} running={false} onToggleTheme={() => {}} system={null} />)
+    expect(screen.getByAltText("SAG")).toBeInTheDocument()
+    expect(screen.getByText("WORKBENCH")).toBeInTheDocument()
+    expect(screen.queryByText("SAG Workbench")).not.toBeInTheDocument()
+  })
+
+  it("uses the reverse wordmark in dark mode", () => {
+    render(<NavBar dark running={false} onToggleTheme={() => {}} system={null} />)
+    expect(screen.getByAltText("SAG").getAttribute("src")).toContain("wordmark-reverse")
+  })
+
+  it("shows the crater strip only while a run is live", () => {
+    const { container, rerender } = render(
+      <NavBar dark={false} running onToggleTheme={() => {}} system={null} />,
+    )
+    expect(container.querySelector("[data-crater-strip]")).not.toBeNull()
+    rerender(<NavBar dark={false} running={false} onToggleTheme={() => {}} system={null} />)
+    expect(container.querySelector("[data-crater-strip]")).toBeNull()
   })
 })

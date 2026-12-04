@@ -155,6 +155,7 @@ export function App() {
     dashboard?.workspaces.find((w) => w.id === selectedWorkspaceId) ?? null
   const sessionId = selectedSessionId ?? selectedWorkspace?.latestSession ?? undefined
   const dashboardReady = dashboard !== null
+  const running = dashboard?.workspaces.some((w) => Boolean(w.activeSession)) ?? false
   const selectedSessionStatus = sessionId ? sessionDetails[sessionId]?.status : undefined
 
   // Auto-select the first attention-first workspace once the dashboard loads.
@@ -353,7 +354,7 @@ export function App() {
           </span>
         </div>
 
-        <NavBar dark={dark} onToggleTheme={() => setDark((v) => !v)} system={system} />
+        <NavBar dark={dark} running={running} onToggleTheme={() => setDark((v) => !v)} system={system} />
 
         <div className="min-h-0 flex-1 overflow-hidden">
         {!dashboard && !loading && dashboardError ? (
