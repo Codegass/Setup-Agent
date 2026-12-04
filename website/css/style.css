@@ -617,22 +617,276 @@ header.g {
 
 @keyframes blink { 50% { opacity: 0; } }
 
-/* Ink block with the crater study drawn in lilac: the SVG is used as a
-   mask so its glyphs take the lilac background colour. */
+/* Ink block holding a small Workbench: the same run as the Web UI shows it,
+   in the Workbench's dark palette (webui/src/styles.css `.dark`, converted
+   from oklch). Ratios are against the surface each colour sits on. */
 .demo-side {
   background: var(--ink);
   position: relative;
   min-height: 400px;
   border-left: none !important;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0; /* the strip's long line must not widen the grid column */
+  padding: 32px 32px 56px;
 }
 
-.demo-side::before {
-  content: '';
-  position: absolute;
-  inset: 32px;
-  background-color: var(--lilac);
-  -webkit-mask: url('../assets/brand/crater-ascii.svg') center / contain no-repeat;
-  mask: url('../assets/brand/crater-ascii.svg') center / contain no-repeat;
+.mwb {
+  --mwb-bg: #181224;           /* Workbench background */
+  --mwb-card: var(--ink);      /* Workbench card */
+  --mwb-fg: var(--paper);      /* 16.35 on bg, 14.37 on card */
+  --mwb-muted: #B3AEBF;        /*  8.45 on bg,  7.42 on card */
+  --mwb-border: rgba(247, 242, 232, 0.12);
+  --mwb-track: #312941;
+  --mwb-idle: #B2AFBA;         /*  8.46 on bg,  6.34 on idle-soft */
+  --mwb-idle-soft: #2F2C37;
+  --mwb-running: #8FB0F8;      /*  8.46 on bg,  6.33 on running-soft */
+  --mwb-running-soft: #1F2D4C;
+  --mwb-success: #79C685;      /*  8.89 on bg,  7.81 on card, 6.75 on success-soft */
+  --mwb-success-soft: #19321D;
+  --mwb-success-border: #2E5C36;
+  width: 100%;
+  max-width: 520px;
+  margin: 0 auto;
+  background: var(--mwb-bg);
+  border: 1px solid var(--mwb-border);
+  border-radius: 8px;
+  overflow: hidden;
+  color: var(--mwb-fg);
+  font-family: var(--sans);
+}
+
+.mwb-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--mwb-border);
+}
+
+.mwb-wordmark {
+  flex: none;
+  width: auto;
+  height: 14px;
+}
+
+.mwb-divider {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  background: var(--mwb-border);
+}
+
+.mwb-title {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--mwb-muted);
+}
+
+/* The crater-character strip: drifts while the run is live (main.js). */
+.mwb-strip {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 200px;
+  overflow: hidden;
+  white-space: pre;
+  font-family: var(--mono);
+  font-size: 8px;
+  line-height: 1;
+  color: var(--mwb-muted);
+  user-select: none;
+}
+
+.mwb-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--mwb-border);
+}
+
+.mwb-dot {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--mwb-success);
+}
+
+.mwb-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mwb-row-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mwb-project,
+.mwb-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mwb-project {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.mwb-meta {
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  color: var(--mwb-muted);
+}
+
+.mwb-status,
+.mwb-result,
+.mwb-count {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--mwb-success);
+}
+
+.mwb-card {
+  margin: 12px 14px 14px;
+  padding: 10px 12px;
+  background: var(--mwb-card);
+  border: 1px solid var(--mwb-success-border);
+  border-radius: 6px;
+}
+
+.mwb-card-title {
+  display: block;
+  margin-bottom: 4px;
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--mwb-muted);
+}
+
+.mwb-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+}
+
+.mwb-label {
+  flex: none;
+  width: 92px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.mwb-chip {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  background: var(--mwb-success-soft);
+  color: var(--mwb-success);
+}
+
+.mwb-testbar {
+  flex: 1 1 auto;
+  min-width: 24px;
+  max-width: 120px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--mwb-track);
+  overflow: hidden;
+}
+
+.mwb-testbar-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--mwb-success);
+}
+
+/* States before the finish, set by main.js as the terminal plays. */
+.mwb[data-status="running"] .mwb-dot { background: var(--mwb-running); }
+.mwb[data-status="idle"] .mwb-dot { background: var(--mwb-idle); }
+.mwb[data-status="running"] .mwb-status { color: var(--mwb-running); }
+.mwb[data-status="idle"] .mwb-status { color: var(--mwb-idle); }
+.mwb:not([data-status="success"]) .mwb-result,
+.mwb:not([data-tests="passed"]) .mwb-count { color: var(--mwb-muted); }
+.mwb:not([data-status="success"]) .mwb-card { border-color: var(--mwb-border); }
+
+.mwb[data-deps="waiting"] .mwb-chip-deps,
+.mwb[data-build="waiting"] .mwb-chip-build,
+.mwb[data-tests="waiting"] .mwb-chip-tests {
+  background: var(--mwb-idle-soft);
+  color: var(--mwb-idle);
+}
+
+.mwb[data-deps="running"] .mwb-chip-deps,
+.mwb[data-build="running"] .mwb-chip-build,
+.mwb[data-tests="running"] .mwb-chip-tests {
+  background: var(--mwb-running-soft);
+  color: var(--mwb-running);
+}
+
+/* Motion: the row and card fade in when the command starts, the live dot
+   pings, the test bar grows, and a finished run gets one amber sweep
+   (decoration only, as in the Workbench). */
+@media screen and (prefers-reduced-motion: no-preference) {
+  .js .mwb-row,
+  .js .mwb-card {
+    transition: opacity 300ms ease;
+  }
+
+  .js .mwb[data-status="idle"] .mwb-row,
+  .js .mwb[data-status="idle"] .mwb-card {
+    opacity: 0;
+  }
+
+  .js .mwb-testbar-fill {
+    transition: width 600ms ease-out;
+  }
+
+  .js .mwb[data-status="running"] .mwb-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: inherit;
+    animation: mwb-ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+
+  .js .mwb-landing {
+    background-image: linear-gradient(100deg, transparent 30%, rgba(244, 164, 88, 0.45) 50%, transparent 70%);
+    background-repeat: no-repeat;
+    background-size: 200% 100%;
+    animation: mwb-sweep 800ms ease-out 1 both;
+  }
+}
+
+@keyframes mwb-ping {
+  75%, 100% { transform: scale(2.5); opacity: 0; }
+}
+
+@keyframes mwb-sweep {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
 }
 
 .demo-label {
@@ -1580,6 +1834,8 @@ header.g {
   .g {
     grid-template-columns: 1fr !important;
   }
+
+  .demo-side { padding: 24px 16px 48px; }
 
   .feat-grid {
     grid-template-columns: 1fr;
