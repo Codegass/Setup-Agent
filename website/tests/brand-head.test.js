@@ -8,7 +8,7 @@ const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'css', 'style.css'), 'utf8');
 
 const BRAND_FILES = [
-  'favicon.svg', 'favicon.ico', 'app-180.png', 'share-card.png',
+  'favicon.ico', 'favicon-16.png', 'favicon-32.png', 'app-180.png', 'share-card.png',
   'wordmark.svg', 'wordmark-reverse.svg',
   'figure-560.webp', 'figure-1120.webp', 'figure-mobile-780.webp',
   'crater-ascii.svg', 'cli-figure.txt',
@@ -22,7 +22,12 @@ function metaContent(attr, name) {
 }
 
 test('head links the moonstep icons', () => {
-  assert.match(html, /<link[^>]*rel="icon"[^>]*href="assets\/brand\/favicon\.svg"/);
+  // The full-detail mark SVG is ~515 KB, so the tab icon uses the small PNGs and the ICO.
+  assert.match(html, /<link[^>]*rel="icon"[^>]*href="assets\/brand\/favicon-32\.png"/);
+  assert.match(html, /<link[^>]*rel="icon"[^>]*href="assets\/brand\/favicon-16\.png"/);
+  assert.match(html, /<link[^>]*rel="icon"[^>]*href="assets\/brand\/favicon\.ico"/);
+  assert.ok(!html.includes('favicon.svg'), 'the 515 KB favicon.svg must not be linked');
+  assert.ok(!fs.existsSync(path.join(root, 'assets', 'brand', 'favicon.svg')), 'favicon.svg is not shipped');
   assert.match(html, /<link[^>]*rel="apple-touch-icon"[^>]*href="assets\/brand\/app-180\.png"/);
 });
 
