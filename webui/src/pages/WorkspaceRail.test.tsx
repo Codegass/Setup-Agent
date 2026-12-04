@@ -136,6 +136,16 @@ describe("WorkspaceRail", () => {
     expect(screen.getByRole("button", { name: /owner\/broken/ })).toHaveAttribute("aria-current", "false")
   })
 
+  it("heads the rail with the small SAG mark, not the old lettered tile", () => {
+    const { container } = render(<WorkspaceRail {...props} />)
+    const mark = container.querySelector("[data-rail-mark]")
+    expect(mark).toHaveAttribute("src", "/brand/mark-small.svg")
+    expect(mark).toHaveAttribute("alt", "")
+    expect(mark).toHaveClass("h-6", "w-6", "shrink-0")
+    expect(screen.queryByText("S")).not.toBeInTheDocument()
+    expect(screen.getByText("SAG Workbench")).toBeInTheDocument()
+  })
+
   it("summarises the fleet in one line, not three cards", () => {
     render(
       <WorkspaceRail

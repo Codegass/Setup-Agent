@@ -1,11 +1,11 @@
 /** Moonstep mark, SAG wordmark and the Workbench label for the nav bar. */
 export function BrandMark({ dark }: { dark: boolean }) {
   return (
-    <div className="flex items-center gap-2">
-      <img alt="" className="h-6 w-6" height={24} src="/brand/mark-small.svg" width={24} />
+    <div className="flex shrink-0 items-center gap-2">
+      <img alt="" className="h-6 w-6 shrink-0" height={24} src="/brand/mark-small.svg" width={24} />
       <img
         alt="SAG"
-        className="h-4 w-auto"
+        className="h-4 w-auto shrink-0"
         height={16}
         src={dark ? "/brand/wordmark-reverse.svg" : "/brand/wordmark.svg"}
       />

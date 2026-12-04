@@ -411,7 +411,7 @@ export function WorkspaceRail({
       />
       <div className="border-b border-border px-4 pb-3 pt-4">
         <div className="flex items-center gap-2">
-          <span className="flex h-6 w-6 items-center justify-center rounded bg-primary font-mono text-[11px] font-bold text-primary-foreground">S</span>
+          <img alt="" className="h-6 w-6 shrink-0" data-rail-mark="" height={24} src="/brand/mark-small.svg" width={24} />
           <div className="min-w-0">
             <div className="text-[13px] font-semibold tracking-tight text-foreground">SAG Workbench</div>
             <div className="flex items-center gap-1 font-mono text-[11px] uppercase tracking-[0.14em] text-muted-foreground">

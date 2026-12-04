@@ -20,7 +20,7 @@ function Readout({ label, value, hint }: { label: string; value: string; hint: s
         <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-muted-foreground">
           {label}
         </span>
-        <span className="font-mono text-[12px] font-semibold text-foreground">{value}</span>
+        <span className="whitespace-nowrap font-mono text-[12px] font-semibold text-foreground">{value}</span>
       </div>
     </Tooltip>
   )

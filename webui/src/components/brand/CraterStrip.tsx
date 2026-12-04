@@ -21,7 +21,7 @@ export function CraterStrip({ active }: { active: boolean }) {
     <span
       aria-hidden="true"
       data-crater-strip=""
-      className="block max-w-[160px] select-none overflow-hidden whitespace-pre font-mono text-[8px] leading-none text-muted-foreground"
+      className="hidden min-w-0 max-w-[160px] select-none overflow-hidden whitespace-pre font-mono text-[8px] leading-none text-muted-foreground md:block"
     >
       {animate ? shiftDensity(CRATER_ROW, phase) : CRATER_ROW}
     </span>
