@@ -30,11 +30,13 @@ import { RailSkeleton } from "@/pages/RailSkeleton"
 import { WorkspaceRail } from "@/pages/WorkspaceRail"
 import { sortByAttentionFirst } from "@/pages/dashboardAttention"
 import { DetailPane } from "@/pages/detail/DetailPane"
+import { detectLandings } from "@/lib/landing"
 import { DASHBOARD_POLL_MS, SESSION_DETAIL_POLL_MS } from "@/lib/polling"
 import { readStored, writeStored } from "@/lib/safeStorage"
 import { cn } from "@/lib/utils"
 
 const LAUNCH_HIGHLIGHT_MS = 8000
+const LANDING_MS = 1000
 
 export function App() {
   const [dashboard, setDashboard] = useState<DashboardResponse | null>(null)
@@ -48,6 +50,8 @@ export function App() {
   const [launchDialogOpen, setLaunchDialogOpen] = useState(false)
   const [launchNotice, setLaunchNotice] = useState<string | null>(null)
   const [highlightedWorkspaces, setHighlightedWorkspaces] = useState<string[]>([])
+  const [landedWorkspaces, setLandedWorkspaces] = useState<string[]>([])
+  const seenLive = useRef<ReadonlySet<string>>(new Set())
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null)
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null)
   const [selectedSessionId, setSelectedSessionIdState] = useState<string | undefined>(undefined)
@@ -104,6 +108,16 @@ export function App() {
     try {
       const nextDashboard = await fetchDashboard()
       setDashboard(nextDashboard)
+      const landings = detectLandings(nextDashboard, seenLive.current)
+      seenLive.current = landings.seenLive
+      if (landings.landed.length) {
+        const ids = landings.landed
+        setLandedWorkspaces((current) => [...new Set([...current, ...ids])])
+        const timer = window.setTimeout(() => {
+          setLandedWorkspaces((current) => current.filter((id) => !ids.includes(id)))
+        }, LANDING_MS)
+        highlightTimers.current.push(timer)
+      }
       setLastUpdatedAt(Date.now())
     } catch (err) {
       setDashboardError(String(err))
@@ -324,6 +338,7 @@ export function App() {
           data={dashboard}
           deletingIds={deletingIds}
           highlightedWorkspaces={highlightedWorkspaces}
+          landedWorkspaces={landedWorkspaces}
           lastUpdatedAt={lastUpdatedAt}
           launchQueue={launchQueue}
           onAfterSelect={() => setRailOpen(false)}
@@ -375,6 +390,7 @@ export function App() {
           <DetailPane
             key={sessionId}
             detail={sessionDetails[sessionId]}
+            landing={landedWorkspaces.includes(selectedWorkspace.id)}
             initialFacet={selectedFacet}
             onDelete={deleteWorkspaceFromDetail}
             onSession={selectSession}

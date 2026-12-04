@@ -77,6 +77,7 @@ export function DetailPane({
   onSession,
   onSubmitTask,
   onDelete,
+  landing = false,
 }: {
   workspace: WorkspaceSummary
   detail: ExecutionSessionDetail
@@ -85,6 +86,8 @@ export function DetailPane({
   onSession: (sessionId: string) => void
   onSubmitTask: (workspaceId: string, task: string, sourceSession?: string) => Promise<SubmitTaskResponse>
   onDelete: (workspaceId: string) => Promise<void>
+  /** The run just finished green while watched: sweep the result band once. */
+  landing?: boolean
 }) {
   const tabs = useMemo(() => buildDetailTabs(detail), [detail])
   const tabIds = useMemo(() => tabs.map((tab) => tab.id), [tabs])
@@ -128,7 +131,7 @@ export function DetailPane({
 
       <div className="min-h-0 flex-1 overflow-y-auto" key={sessionId}>
         <div className="bg-card px-5 pb-5 pt-5 sm:px-7">
-          <div className="mx-auto max-w-[1000px]">
+          <div className={cn("mx-auto max-w-[1000px]", landing && "landing-sweep")}>
             <ResultBand
               availableTabs={tabIds}
               card={detail.resultCard}

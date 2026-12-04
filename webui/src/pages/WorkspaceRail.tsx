@@ -137,6 +137,7 @@ function RailRow({
   workspace,
   selected,
   highlighted,
+  landing = false,
   deleting = false,
   selectMode = false,
   checked = false,
@@ -146,6 +147,7 @@ function RailRow({
   workspace: WorkspaceSummary
   selected: boolean
   highlighted: boolean
+  landing?: boolean
   deleting?: boolean
   selectMode?: boolean
   checked?: boolean
@@ -227,6 +229,7 @@ function RailRow({
               ? "bg-status-failed-soft/40 hover:bg-status-failed-soft/60"
               : "hover:bg-accent",
         highlighted && !selected && !deleting ? "bg-status-running-soft" : "",
+        landing && !deleting ? "landing-sweep" : "",
       )}
       disabled={deleting}
       onClick={() => onSelect(workspace.id)}
@@ -300,6 +303,7 @@ export function WorkspaceRail({
   onDeleteMany,
   deletingIds,
   highlightedWorkspaces = [],
+  landedWorkspaces = [],
   lastUpdatedAt = null,
   pollFailed = false,
   className,
@@ -314,6 +318,7 @@ export function WorkspaceRail({
   onDeleteMany?: (ids: string[]) => Promise<void>
   deletingIds?: Set<string>
   highlightedWorkspaces?: string[]
+  landedWorkspaces?: string[]
   lastUpdatedAt?: number | null
   pollFailed?: boolean
   className?: string
@@ -507,6 +512,7 @@ export function WorkspaceRail({
                 checked={picked.has(w.id)}
                 deleting={deleting.has(w.id)}
                 highlighted={highlightedWorkspaces.includes(w.id)}
+                landing={landedWorkspaces.includes(w.id)}
                 onSelect={handleSelect}
                 onToggleCheck={togglePicked}
                 selectMode={selectMode}

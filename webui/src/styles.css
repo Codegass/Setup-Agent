@@ -189,6 +189,29 @@
   }
 }
 
+/* Success landing: a run watched live that finishes green gets one amber band
+   sweeping left to right across its rail row and result band. Decoration only. */
+@keyframes landing-sweep {
+  from {
+    background-position: 150% 0;
+  }
+  to {
+    background-position: -50% 0;
+  }
+}
+
+.landing-sweep {
+  background-image: linear-gradient(
+    100deg,
+    transparent 30%,
+    color-mix(in srgb, var(--brand-amber) 45%, transparent) 50%,
+    transparent 70%
+  );
+  background-repeat: no-repeat;
+  background-size: 200% 100%;
+  animation: landing-sweep 800ms ease-out 1 both;
+}
+
 /* Reduced-motion: collapse every transition and animation to a near-instant
    crossfade. Progress indicators (the refresh spinner, status-dot ping) keep a
    single slow loop so "in progress" still reads, without the strobing pulse. */

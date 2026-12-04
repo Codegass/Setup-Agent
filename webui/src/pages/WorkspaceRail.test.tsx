@@ -406,4 +406,10 @@ describe("WorkspaceRail", () => {
     expect(screen.getByRole("button", { name: /retry dashboard/i })).toBeInTheDocument()
     expect(screen.queryByText(/no workspaces yet/i)).not.toBeInTheDocument()
   })
+
+  it("sweeps only the rows that just landed", () => {
+    render(<WorkspaceRail {...props} landedWorkspaces={["sag-healthy"]} />)
+    expect(screen.getByRole("button", { name: /owner\/healthy/ })).toHaveClass("landing-sweep")
+    expect(screen.getByRole("button", { name: /owner\/broken/ })).not.toHaveClass("landing-sweep")
+  })
 })
