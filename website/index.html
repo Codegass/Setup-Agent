@@ -13,7 +13,7 @@
   })(document.documentElement);
 </script>
 <title>SAG — Setup Agent | Autonomous Java Project Configuration</title>
-<meta name="description" content="An open-source LLM agent that sets up Java and Python projects end to end: one model with an advisor, checked against evidence in Docker. ICSE-NIER '26.">
+<meta name="description" content="An open-source LLM agent that sets up Java projects end to end: one model with an advisor, checked against evidence in Docker. ICSE-NIER '26.">
 <link rel="icon" type="image/png" sizes="32x32" href="assets/brand/favicon-32.png">
 <link rel="icon" type="image/png" sizes="16x16" href="assets/brand/favicon-16.png">
 <link rel="icon" type="image/x-icon" href="assets/brand/favicon.ico" sizes="16x16 24x24 32x32 48x48">
@@ -21,7 +21,7 @@
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="SAG — Setup Agent">
 <meta property="og:title" content="SAG — Setup Agent | Autonomous Java Project Configuration">
-<meta property="og:description" content="An open-source LLM agent that sets up Java and Python projects end to end: one model with an advisor, checked against evidence in Docker. ICSE-NIER '26.">
+<meta property="og:description" content="An open-source LLM agent that sets up Java projects end to end: one model with an advisor, checked against evidence in Docker. ICSE-NIER '26.">
 <meta property="og:url" content="https://www.setupagent.work/">
 <meta property="og:image" content="https://www.setupagent.work/assets/brand/share-card.png">
 <meta property="og:image:width" content="1200">
@@ -29,7 +29,7 @@
 <meta property="og:image:alt" content="SAG, Setup Agent: a robed figure climbing a lunar crater with a staff">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="SAG — Setup Agent | Autonomous Java Project Configuration">
-<meta name="twitter:description" content="An open-source LLM agent that sets up Java and Python projects end to end: one model with an advisor, checked against evidence in Docker. ICSE-NIER '26.">
+<meta name="twitter:description" content="An open-source LLM agent that sets up Java projects end to end: one model with an advisor, checked against evidence in Docker. ICSE-NIER '26.">
 <meta name="twitter:image" content="https://www.setupagent.work/assets/brand/share-card.png">
 <meta name="twitter:image:alt" content="SAG, Setup Agent: a robed figure climbing a lunar crater with a staff">
 <meta name="theme-color" content="#F7F2E8">
@@ -81,7 +81,7 @@
   <div class="gc get-started">
     <div class="get-started-intro">
       <h2 class="get-started-title">Get started</h2>
-      <p class="hero-sub v-040">One model does the work, and an advisor gives it a second opinion. Give SAG a repository URL and it clones the project into a fresh Docker container, installs the toolchain it needs, builds it, runs its tests and writes a report, checking every &ldquo;done&rdquo; against evidence in the container before moving on.</p>
+      <p class="hero-sub v-040">One model does the work, and an optional advisor, on by default, gives it a second opinion. Give SAG a repository URL and it clones the project into a fresh Docker container, installs the toolchain it needs, builds it, runs its tests and writes a report, checking every &ldquo;done&rdquo; against evidence in the container before moving on.</p>
       <p class="hero-sub v-030">Not a Dockerfile generator. An autonomous dual-model agent that reasons, acts, and verifies inside isolated Docker containers — turning hours of Java project setup into minutes of autonomous execution.</p>
     </div>
 
@@ -223,8 +223,14 @@
         </div>
       </div>
       <div class="feat-item">
-        <small class="feat-title">Container-Native Isolation</small>
-        <p>SAG operates entirely within Docker containers — not generating Dockerfiles, but interactively exploring and configuring inside them. Zero host pollution, fully reproducible.</p>
+        <div class="v-040">
+          <small class="feat-title">Every Command in Docker</small>
+          <p>Every project command runs inside a fresh Docker container, through docker exec, while SAG itself runs on your machine. No directory is mounted from the host, and the project stays built in its container afterwards, so you can open a shell straight into it.</p>
+        </div>
+        <div class="v-030">
+          <small class="feat-title">Container-Native Isolation</small>
+          <p>SAG operates entirely within Docker containers — not generating Dockerfiles, but interactively exploring and configuring inside them. Zero host pollution, fully reproducible.</p>
+        </div>
       </div>
       <div class="feat-item">
         <small class="feat-title">Evidence-Based Validation</small>
@@ -235,8 +241,14 @@
         <p>A project setup runs as an engine-driven sequence — provision, analyze, build, test, report. The agent works inside one phase at a time with a clean context window, and the engine advances only on real build evidence.</p>
       </div>
       <div class="feat-item">
-        <small class="feat-title">Focused Tool Set</small>
-        <p>Six intent-driven tools — build, project, search, bash, files, report — behind verb-based actions. Long build output becomes a retrievable reference instead of flooding the agent's context window.</p>
+        <div class="v-040">
+          <small class="feat-title">Eight Native Tools</small>
+          <p>The model works through eight native tools: project, build, bash, file_io, search, advisor, phase and report. Large tool output is stored in full and can be read back through search, so the model is not limited to the excerpt it was shown.</p>
+        </div>
+        <div class="v-030">
+          <small class="feat-title">Focused Tool Set</small>
+          <p>Six intent-driven tools — build, project, search, bash, files, report — behind verb-based actions. Long build output becomes a retrievable reference instead of flooding the agent's context window.</p>
+        </div>
       </div>
       <div class="feat-item">
         <small class="feat-title">Reliability Guards</small>
@@ -257,31 +269,24 @@
   <div class="gc col-full arch-content">
     <span class="arch-title">How SAG Works.</span>
 
-    <!-- Version switch. CSS only: the radios sit before both views, so
-         `#ver-030:checked ~ .v-030` switches the views here, and
-         `body:has(#ver-030:checked)` switches the Get started intro and the
-         first Features card too. 0.4.0 is checked in the markup. -->
-    <input class="vh-radio" type="radio" name="sag-version" id="ver-040" checked>
-    <input class="vh-radio" type="radio" name="sag-version" id="ver-030">
-    <div class="ver-switch">
-      <span class="ver-caption">Version</span>
-      <label class="ver-opt" for="ver-040">0.4.0</label>
-      <label class="ver-opt" for="ver-030">0.3.0 &middot; paper</label>
+    <!-- Version switch. CSS only: `body:has(#ver-030:checked)` switches
+         these views, the Get started intro and the design Features cards.
+         0.4.0 is checked in the markup. -->
+    <div class="ver-switch" role="radiogroup" aria-labelledby="ver-caption">
+      <span class="ver-caption" id="ver-caption">Version</span>
+      <input class="vh-radio" type="radio" name="sag-version" id="ver-040" checked><label class="ver-opt" for="ver-040">0.4.0</label>
+      <input class="vh-radio" type="radio" name="sag-version" id="ver-030"><label class="ver-opt" for="ver-030">0.3.0 &middot; paper</label>
     </div>
 
     <div class="arch-view v-040">
       <p class="ver-note">0.4.0 is the code on main. It is not released yet: the changelog lists it as Unreleased.</p>
       <p class="ver-note paper-note">The ICSE-NIER '26 paper describes the earlier design, which used a separate thinking model. The 0.3.0 &middot; paper view shows it.</p>
 
-      <input class="vh-radio" type="radio" name="arch-040" id="a4-overview" checked>
-      <input class="vh-radio" type="radio" name="arch-040" id="a4-advisor">
-      <input class="vh-radio" type="radio" name="arch-040" id="a4-docker">
-      <input class="vh-radio" type="radio" name="arch-040" id="a4-record">
-      <div class="arch-tabs">
-        <label class="arch-tab" for="a4-overview">Overview</label>
-        <label class="arch-tab" for="a4-advisor">Model &amp; Advisor</label>
-        <label class="arch-tab" for="a4-docker">Docker &amp; Receipts</label>
-        <label class="arch-tab" for="a4-record">One Record</label>
+      <div class="arch-tabs" role="radiogroup" aria-label="0.4.0 diagrams">
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-overview" checked><label class="arch-tab" for="a4-overview">Overview</label>
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-advisor"><label class="arch-tab" for="a4-advisor">Model &amp; Advisor</label>
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-docker"><label class="arch-tab" for="a4-docker">Docker &amp; Receipts</label>
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-record"><label class="arch-tab" for="a4-record">One Record</label>
       </div>
 
       <!-- Overview: one run, five phases -->
@@ -368,9 +373,9 @@
               <div class="meta">Tools: project &middot; build &middot; bash &middot; file_io &middot; search &middot; advisor &middot; phase &middot; report</div>
             </div>
             <div class="dia-bidi dia-bidi-wrap">
-              <div class="dia-bidi-item">asks, with an optional question &rarr;</div>
+              <div class="dia-bidi-item">asks, with an optional question <span class="dir-h">&rarr;</span><span class="dir-v">&darr;</span></div>
               <div class="dia-bidi-item dia-bidi-mid">second opinion</div>
-              <div class="dia-bidi-item">&larr; text</div>
+              <div class="dia-bidi-item"><span class="dir-h">&larr;</span><span class="dir-v">&uarr;</span> text</div>
             </div>
             <div class="dia-box c-amber dia-grow">
               <h5>The advisor</h5>
@@ -422,9 +427,9 @@
               <div class="meta">SAG itself runs on your machine.</div>
             </div>
             <div class="dia-bidi dia-bidi-wrap">
-              <div class="dia-bidi-item">tool calls &rarr;</div>
+              <div class="dia-bidi-item">tool calls <span class="dir-h">&rarr;</span><span class="dir-v">&darr;</span></div>
               <div class="dia-bidi-item dia-bidi-mid">docker exec</div>
-              <div class="dia-bidi-item">&larr; receipts &middot; artifacts &middot; test reports</div>
+              <div class="dia-bidi-item"><span class="dir-h">&larr;</span><span class="dir-v">&uarr;</span> receipts &middot; artifacts &middot; test reports</div>
             </div>
             <div class="dia-section dia-grow">
               <div class="dia-section-header c-red">Docker container &middot; sag-&lt;project&gt;</div>
@@ -439,14 +444,14 @@
                 <div class="dia-box c-iris">
                   <h5>Toolchain</h5>
                   <ul>
-                    <li>JDK, Maven, Gradle or Python</li>
+                    <li>JDK, Maven, Gradle</li>
                     <li>Installed by the run</li>
                   </ul>
                 </div>
                 <div class="dia-box c-amber">
                   <h5>Project commands</h5>
                   <ul>
-                    <li>mvn &middot; gradle &middot; pytest &middot; bash</li>
+                    <li>mvn &middot; gradle &middot; bash</li>
                     <li>Every project command runs here</li>
                   </ul>
                 </div>
@@ -463,7 +468,7 @@
           </div>
         </div>
         <div class="dia-callout">
-          <p>Every Maven, Gradle and pytest command that goes through the build runner writes one <strong>receipt</strong> in the container: the command, its working directory, its exit code, the test report files it wrote or changed, each with a hash of its content, the commit, and the toolchain it ran on. <strong>A receipt is written once and never edited.</strong></p>
+          <p>Every Maven and Gradle command that goes through the build runner writes one <strong>receipt</strong> in the container: the command, its working directory, its exit code, the test report files it wrote or changed, each with a hash of its content, the commit, and the toolchain it ran on. <strong>A receipt is written once and never edited.</strong></p>
           <div class="tag">Every project command runs in Docker &middot; SAG runs on the host</div>
         </div>
       </div>
@@ -552,15 +557,11 @@
     <div class="arch-view v-030">
       <p class="ver-note">The design described in the ICSE-NIER '26 paper.</p>
 
-      <input class="vh-radio" type="radio" name="arch-030" id="a3-overview" checked>
-      <input class="vh-radio" type="radio" name="arch-030" id="a3-dual">
-      <input class="vh-radio" type="radio" name="arch-030" id="a3-docker">
-      <input class="vh-radio" type="radio" name="arch-030" id="a3-verify">
-      <div class="arch-tabs">
-        <label class="arch-tab" for="a3-overview">Overview</label>
-        <label class="arch-tab" for="a3-dual">Dual-Model</label>
-        <label class="arch-tab" for="a3-docker">Docker</label>
-        <label class="arch-tab" for="a3-verify">Validation</label>
+      <div class="arch-tabs" role="radiogroup" aria-label="0.3.0 paper diagrams">
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-overview" checked><label class="arch-tab" for="a3-overview">Overview</label>
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-dual"><label class="arch-tab" for="a3-dual">Dual-Model</label>
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-docker"><label class="arch-tab" for="a3-docker">Docker</label>
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-verify"><label class="arch-tab" for="a3-verify">Validation</label>
       </div>
 
     <!-- Overview -->
