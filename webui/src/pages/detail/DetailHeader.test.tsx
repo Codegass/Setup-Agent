@@ -71,6 +71,11 @@ describe("DetailHeader", () => {
     expect(screen.getByText("setup")).toBeInTheDocument()
   })
 
+  it("sets the project name in the display face", () => {
+    render(<DetailHeader workspace={workspace} detail={makeDetail()} sessionId="CC-1" {...noopHandlers} />)
+    expect(screen.getByRole("heading", { name: "acme-platform" })).toHaveClass("font-display")
+  })
+
   it("names the two models the card names, and the steps", () => {
     render(
       <DetailHeader

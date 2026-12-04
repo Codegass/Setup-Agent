@@ -29,7 +29,7 @@ export function ReportDoc({ doc }: { doc?: ReportDocument | null }) {
         sub={`Generated ${doc.generated}`}
         title={doc.title}
       />
-      <div className="px-6 py-5">
+      <div className="bg-reading px-6 py-5">
         <div className="mx-auto max-w-[68ch] space-y-3">
           {doc.blocks.map((block, index) => (
             <ReportBlock block={block} key={index} />
@@ -58,12 +58,12 @@ function ReportBlock({ block }: { block: Record<string, unknown> }) {
   }
 
   if (type === "h1") {
-    return <h1 className="text-[20px] font-semibold tracking-tight text-foreground">{text}</h1>
+    return <h1 className="font-display text-[20px] font-semibold tracking-tight text-foreground">{text}</h1>
   }
 
   if (type === "h2") {
     return (
-      <h2 className="!mt-6 border-b border-border pb-1.5 text-[15px] font-semibold text-foreground">
+      <h2 className="!mt-6 border-b border-border pb-1.5 font-display text-[15px] font-semibold text-foreground">
         {text}
       </h2>
     )

@@ -393,13 +393,28 @@ export function App() {
             </Card>
           </div>
         ) : dashboard && selectedWorkspace ? (
-          <div className="p-6 font-mono text-[13px] text-muted-foreground">
-            {sessionId ? `Loading session ${sessionId}…` : "This workspace has no execution session yet."}
-          </div>
+          sessionId ? (
+            <div className="p-6 font-mono text-[13px] text-muted-foreground">
+              {`Loading session ${sessionId}…`}
+            </div>
+          ) : (
+            <div className="flex h-full items-center justify-center p-6 text-center">
+              <div className="font-display text-[17px] text-foreground">This workspace has no execution session yet.</div>
+            </div>
+          )
         ) : dashboard ? (
           <div className="flex h-full items-center justify-center p-6 text-center">
-            <div>
-              <div className="text-[15px] font-semibold text-foreground">Select a workspace</div>
+            <div className="flex flex-col items-center">
+              <img
+                alt=""
+                className="mb-4 w-[160px]"
+                height={160}
+                loading="lazy"
+                src="/brand/figure-320.webp"
+                srcSet="/brand/figure-320.webp 1x, /brand/figure-640.webp 2x"
+                width={160}
+              />
+              <div className="font-display text-[17px] text-foreground">Select a workspace</div>
               <p className="mt-1 text-[13px] text-muted-foreground">Pick a workspace from the rail, or launch a new setup.</p>
             </div>
           </div>

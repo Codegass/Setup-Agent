@@ -123,7 +123,7 @@ export function DetailHeader({
       <div className="flex items-start gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2.5">
-            <h2 className="truncate text-[19px] font-bold leading-tight tracking-[-0.02em] text-foreground">
+            <h2 className="truncate font-display text-[19px] font-bold leading-tight tracking-[-0.02em] text-foreground">
               {workspace.project}
             </h2>
             {entry ? (

@@ -55,4 +55,22 @@ describe("ReportDoc", () => {
     expect(screen.getByText("PARTIAL")).toHaveClass("text-status-attention")
     expect(screen.getByText("UNKNOWN")).toHaveClass("text-status-attention")
   })
+
+  it("reads in the display face on a reading surface at a 68ch measure", () => {
+    const { container } = render(<ReportDoc doc={{
+      title: "Setup report",
+      generated: "now",
+      blocks: [
+        { type: "h1", text: "Big title" },
+        { type: "h2", text: "Section" },
+        { type: "p", text: "Body." },
+      ],
+    }} />)
+
+    expect(screen.getByRole("heading", { level: 1, name: "Big title" })).toHaveClass("font-display")
+    expect(screen.getByRole("heading", { level: 2, name: "Section" })).toHaveClass("font-display")
+    const column = container.querySelector(".max-w-\\[68ch\\]")
+    expect(column).not.toBeNull()
+    expect(column?.parentElement).toHaveClass("bg-reading")
+  })
 })

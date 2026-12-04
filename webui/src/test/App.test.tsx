@@ -639,6 +639,35 @@ describe("App", () => {
     expect(screen.queryByLabelText("Workspace terminal")).not.toBeInTheDocument()
   })
 
+  it("draws the empty states in the display face; only the select prompt carries the figure", async () => {
+    const mockWith = (payload: unknown) =>
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const url = String(input)
+        if (url === "/api/project-launches") return Promise.resolve(jsonResponse(emptyLaunchQueue))
+        return Promise.resolve(jsonResponse(payload))
+      })
+
+    mockWith({ ...dashboard, workspaces: [] })
+    const first = render(<App />)
+    const title = await screen.findByText("Select a workspace")
+    expect(title).toHaveClass("font-display")
+    expect(screen.getByText("Pick a workspace from the rail, or launch a new setup.")).toBeInTheDocument()
+    const figure = first.container.querySelector('img[src*="figure-"]')
+    expect(figure).not.toBeNull()
+    expect(figure).toHaveAttribute("alt", "")
+    expect(figure?.getAttribute("srcset")).toContain("figure-320.webp 1x, ")
+    expect(figure?.getAttribute("srcset")).toContain("figure-640.webp 2x")
+    cleanup()
+    vi.restoreAllMocks()
+
+    const { latestSession: _l, activeSession: _a, ...bare } = dashboard.workspaces[0]
+    mockWith({ ...dashboard, workspaces: [bare] })
+    const second = render(<App />)
+    const none = await screen.findByText("This workspace has no execution session yet.")
+    expect(none).toHaveClass("font-display")
+    expect(second.container.querySelector('img[src*="figure-"]')).toBeNull()
+  })
+
   it("deletes a workspace from the detail pane and refetches", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
       const url = String(input)
