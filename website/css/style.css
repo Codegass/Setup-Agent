@@ -24,6 +24,12 @@
   --accent-bg: #ECE4EE;
   --border: rgba(38, 29, 53, 0.14);
   --border-light: rgba(38, 29, 53, 0.07);
+  --ink-deep: #1A1424; /* terminal well inside the ink demo block */
+  /* Diagram status colours (warn / fail / ok), dark enough for AA on paper
+     and robe: 5.61, 5.80 and 6.39 on paper. */
+  --status-warn: #9A4A00;
+  --status-fail: #B91C1C;
+  --status-ok: #166534;
   --mono: 'Source Code Pro', ui-monospace, monospace;
   --display: 'STIX Two Text', Georgia, serif;
   --sans: 'Inter', system-ui, sans-serif;
@@ -81,6 +87,34 @@ main {
 /* Full-width cell (forces span all columns) */
 .gc.col-full {
   grid-column: 1 / -1;
+}
+
+/* Section tones. Below Get started the rows alternate paper (the default),
+   ink and iris, never the same colour twice in a row. A tone row resets the
+   theme variables, so text, links and grid lines inside it follow; every
+   pair below meets WCAG AA (ratios against the tone's background). */
+.g.tone-ink {
+  background: var(--ink);
+  color: var(--paper);
+  --fg: var(--paper);          /* 14.37 */
+  --fg-dim: #DCD3E6;           /* 11.08 */
+  --fg-faint: #A99BBE;         /*  6.20 */
+  --accent: var(--lilac);      /*  8.31 */
+  --bg-subtle: #31263F;
+  --border: rgba(247, 242, 232, 0.16);
+  --border-light: rgba(247, 242, 232, 0.08);
+}
+
+.g.tone-iris {
+  background: var(--iris);
+  color: var(--paper);
+  --fg: var(--paper);          /*  7.72 */
+  --fg-dim: #E3DAEC;           /*  6.36 */
+  --fg-faint: #D6CAE3;         /*  5.50 */
+  --accent: #DDD0EA;           /*  5.86 */
+  --bg-subtle: #4B3976;        /* hover: paper 8.77, faint 6.25 */
+  --border: rgba(247, 242, 232, 0.18);
+  --border-light: rgba(247, 242, 232, 0.09);
 }
 
 /* ============================================================
@@ -480,8 +514,12 @@ header.g {
   font-style: italic;
   line-height: 1.6;
   margin-bottom: 12px;
+  padding-left: 20px;
+  border-left: 2px solid var(--amber);
   color: var(--fg);
 }
+
+.finding-attr { padding-left: 22px; }
 
 .finding-attr {
   font-family: var(--mono);
@@ -500,7 +538,7 @@ header.g {
 }
 
 .demo-terminal {
-  background: #1e293b;
+  background: var(--ink-deep);
   padding: 0 !important;
   display: flex;
   flex-direction: column;
@@ -514,7 +552,7 @@ header.g {
   display: flex;
   align-items: center;
   gap: 12px;
-  border-bottom: 1px solid rgba(255,255,255,0.08);
+  border-bottom: 1px solid rgba(247, 242, 232, 0.08);
   padding: 10px 16px;
   flex: 0 0 auto;
 }
@@ -531,7 +569,7 @@ header.g {
 }
 
 .dot-red { background: #ef4444; }
-.dot-amber { background: #f5a623; }
+.dot-amber { background: var(--amber); }
 .dot-green { background: #22c55e; }
 
 .term-title {
@@ -539,14 +577,14 @@ header.g {
   font-size: 0.625rem;
   letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: rgba(255,255,255,0.35);
+  color: #8F82A3; /* 5.04 on --ink-deep */
 }
 
 #demo-pre {
   font-family: var(--mono);
   font-size: 0.6875rem;
   line-height: 1.9;
-  color: #cbd5e1;
+  color: var(--lilac); /* 9.31 on --ink-deep */
   white-space: pre-wrap;
   height: auto;
   min-height: 0;
@@ -560,33 +598,38 @@ header.g {
   min-height: 1.30625rem;
 }
 
-#demo-pre .p { color: #f8fafc; font-weight: 700; }
-#demo-pre .g { color: #4ade80; font-weight: 700; }
-#demo-pre .d { color: #64748b; }
+#demo-pre .p { color: var(--paper); font-weight: 700; } /* 16.09 */
+/* The output class .g shares its name with the grid row; undo the row. */
+#demo-pre .g { display: inline; border: 0; color: #4ade80; font-weight: 700; } /* 10.31 */
+#demo-pre .d { color: #8F82A3; } /* 5.04 */
 
 #demo-pre .cursor {
   display: inline-block;
   width: 7px;
   height: 14px;
-  background: #94a3b8;
+  background: var(--amber);
   vertical-align: text-bottom;
   animation: blink 1s step-end infinite;
 }
 
 @keyframes blink { 50% { opacity: 0; } }
 
+/* Ink block with the crater study drawn in lilac: the SVG is used as a
+   mask so its glyphs take the lilac background colour. */
 .demo-side {
-  background: url('../assets/banner2.webp') center/cover no-repeat;
+  background: var(--ink);
   position: relative;
   min-height: 400px;
   border-left: none !important;
 }
 
-.demo-side::after {
+.demo-side::before {
   content: '';
   position: absolute;
-  inset: 0;
-  background: linear-gradient(135deg, rgba(37,99,235,0.12), rgba(37,99,235,0.04));
+  inset: 32px;
+  background-color: var(--lilac);
+  -webkit-mask: url('../assets/brand/crater-ascii.svg') center / contain no-repeat;
+  mask: url('../assets/brand/crater-ascii.svg') center / contain no-repeat;
 }
 
 .demo-label {
@@ -599,9 +642,7 @@ header.g {
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
-  color: #fff;
-  opacity: 0.7;
-  text-shadow: 0 1px 4px rgba(0,0,0,0.3);
+  color: var(--lilac); /* 8.31 on ink */
 }
 
 /* ============================================================
@@ -772,14 +813,14 @@ header.g {
 }
 
 /* Color accents via left border */
-.dia-box.c-amber  { border-left: 3px solid #d97706; }
-.dia-box.c-amber h5  { color: #d97706; }
-.dia-box.c-blue   { border-left: 3px solid var(--accent); }
-.dia-box.c-blue h5   { color: var(--accent); }
-.dia-box.c-red    { border-left: 3px solid #dc2626; }
-.dia-box.c-red h5    { color: #dc2626; }
-.dia-box.c-green  { border-left: 3px solid #16a34a; }
-.dia-box.c-green h5  { color: #16a34a; }
+.dia-box.c-amber  { border-left: 3px solid var(--status-warn); }
+.dia-box.c-amber h5  { color: var(--status-warn); }
+.dia-box.c-iris   { border-left: 3px solid var(--iris); }
+.dia-box.c-iris h5   { color: var(--iris); }
+.dia-box.c-red    { border-left: 3px solid var(--status-fail); }
+.dia-box.c-red h5    { color: var(--status-fail); }
+.dia-box.c-green  { border-left: 3px solid var(--status-ok); }
+.dia-box.c-green h5  { color: var(--status-ok); }
 .dia-box.c-dark   { border-left: 3px solid var(--fg); }
 .dia-box.c-dark h5   { color: var(--fg); }
 
@@ -847,9 +888,9 @@ header.g {
   border-bottom: 1px solid var(--border-light);
 }
 
-.dia-section-header.c-amber  { color: #d97706; }
-.dia-section-header.c-red    { color: #dc2626; }
-.dia-section-header.c-green  { color: #16a34a; }
+.dia-section-header.c-amber  { color: var(--status-warn); }
+.dia-section-header.c-red    { color: var(--status-fail); }
+.dia-section-header.c-green  { color: var(--status-ok); }
 .dia-section-header.c-dark   { color: var(--fg); }
 
 .dia-varrow {
@@ -956,9 +997,9 @@ header.g {
 }
 
 /* Dashed outer box for SAG Agent + Validation grouping vibe */
-.ag-react  { border-top: 2px solid #d97706; }
-.ag-valid  { border-top: 2px solid #d97706; }
-.ag-docker { border-top: 2px solid #dc2626; }
+.ag-react  { border-top: 2px solid var(--status-warn); }
+.ag-valid  { border-top: 2px solid var(--status-warn); }
+.ag-docker { border-top: 2px solid var(--status-fail); }
 
 .ag-section-header {
   font-family: var(--mono);
@@ -970,8 +1011,8 @@ header.g {
   border-bottom: 1px solid var(--border-light);
 }
 
-.ag-section-header.c-amber { color: #d97706; }
-.ag-section-header.c-red   { color: #dc2626; }
+.ag-section-header.c-amber { color: var(--status-warn); }
+.ag-section-header.c-red   { color: var(--status-fail); }
 
 /* Compact dia-box inside arch grid — smaller padding, smaller list gaps */
 .arch-grid .dia-box {
@@ -1048,8 +1089,8 @@ header.g {
   margin-right: 2px;
   border-radius: 2px;
 }
-.tag-yes { color: #16a34a; background: rgba(22, 163, 74, 0.14); }
-.tag-no  { color: #dc2626; background: rgba(220, 38, 38, 0.14); }
+.tag-yes { color: var(--status-ok); background: rgba(22, 101, 52, 0.14); }
+.tag-no  { color: var(--status-fail); background: rgba(185, 28, 28, 0.14); }
 
 .obs-feedback {
   color: var(--accent);
@@ -1073,7 +1114,7 @@ header.g {
 }
 
 .bridge-slot-valid .ag-bridge-row .arr,
-.bridge-slot-valid .ag-bridge-row .lbl { color: #d97706; }
+.bridge-slot-valid .ag-bridge-row .lbl { color: var(--status-warn); }
 
 .ag-bridge-row {
   display: flex;
@@ -1109,7 +1150,7 @@ header.g {
   font-size: 0.5rem;
   letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: #d97706;
+  color: var(--status-warn);
   display: flex;
   align-items: center;
   gap: 4px;
@@ -1192,7 +1233,7 @@ header.g {
     grid-auto-flow: dense;
   }
   .ag-bridge { display: none; }
-  .ag-valid { border-top: 2px solid #d97706; }
+  .ag-valid { border-top: 2px solid var(--status-warn); }
 }
 
 /* Phone: vertical single-column stack with explicit connector strips */
@@ -1269,8 +1310,8 @@ header.g {
 
   .ag-react::before  { content: "↓  from User Input"; }
   .ag-docker::before { content: "↓ use tool  /  ↑ tool output"; color: var(--fg-dim); }
-  .ag-valid::before  { content: "↑ checks memory & files  (Docker)"; color: #d97706; }
-  .ag-report::before { content: "↓ when all tasks finished  (ReAct → Report)"; color: #16a34a; }
+  .ag-valid::before  { content: "↑ checks memory & files  (Docker)"; color: var(--status-warn); }
+  .ag-report::before { content: "↓ when all tasks finished  (ReAct → Report)"; color: var(--status-ok); }
 
   /* Validation's highlighted feedback strip stays on top */
   .ag-valid .ag-feedback-top {
@@ -1402,6 +1443,7 @@ header.g {
   color: var(--fg-dim);
   line-height: 1.8;
   position: relative;
+  padding-right: 72px; /* keep the text clear of the COPY button */
 }
 
 .bibtex .cp {
@@ -1533,6 +1575,17 @@ header.g {
 
   .feat-item { border-right: none !important; }
   .feat-item:last-child { border-bottom: none; }
+
+  /* Compact nav: wordmark and version on one row, the four links two by
+     two, so the hero's figure block (and its intro) reaches the first
+     screen on a phone instead of starting below a six-row nav. */
+  header.g {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  .nav-brand { grid-column: 1; grid-row: 1; }
+  .nav-end { grid-column: 2; grid-row: 1; }
+  .nav-link { min-height: 44px; }
 
   /* Hero stacks: text on paper above, the iris block with the figure below. */
   .hero {
