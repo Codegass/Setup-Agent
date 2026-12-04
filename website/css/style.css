@@ -98,12 +98,10 @@ header.g {
   padding: 12px 16px;
 }
 
-.nav-brand h2 {
-  font-family: var(--display);
-  font-size: 1.6rem;
-  font-weight: 900;
-  line-height: 0.95;
-  letter-spacing: -0.01em;
+.nav-wordmark {
+  display: block;
+  height: 30px;
+  width: auto;
 }
 
 .nav-link {
@@ -140,38 +138,157 @@ header.g {
    HERO
    ============================================================ */
 
-.hero {
-  padding: 48px 32px;
-  text-align: center;
-  display: flex;
-  justify-content: center;
+/* Two columns after the moonstep key visual (web-hero.svg, 1600x700):
+   paper on the left, an iris block on the right, about 58:42. */
+.g.hero-row:has(> .gc:nth-child(2)) {
+  grid-template-columns: minmax(0, 58fr) minmax(0, 42fr);
 }
 
-.hero-inner {
-  max-width: 600px;
+.hero {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
+  justify-content: center;
+  padding: 56px clamp(24px, 4.5vw, 64px) 64px;
+  min-height: clamp(520px, 46vw, 640px);
+}
+
+.hero-brand {
+  display: flex;
   align-items: center;
-  gap: 24px;
-  padding: 32px 0;
+  gap: 14px;
+}
+
+.hero-wordmark {
+  display: block;
+  height: 40px;
+  width: auto;
+}
+
+.hero-brand-label {
+  padding-left: 14px;
+  border-left: 1px solid var(--ink);
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  line-height: 1.6;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--fg);
 }
 
 .hero-badge {
+  margin-top: auto;
+  padding-top: 40px;
   font-family: var(--mono);
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  color: var(--accent);
-  opacity: 0.8;
+  color: var(--fg-dim);
 }
 
 .hero-title {
+  margin-top: 16px;
   font-family: var(--display);
-  font-size: 3.5rem;
-  font-weight: 900;
-  line-height: 1.06;
-  letter-spacing: 0.01em;
+  font-weight: 400;
+  font-size: clamp(2.75rem, 7.5vw, 7.5rem);
+  font-size: clamp(2.5rem, 17.5cqi, 7.5rem);
+  line-height: 0.98;
+  letter-spacing: -0.015em;
   color: var(--fg);
+}
+
+.hero-title .roman,
+.hero-title .italic {
+  display: block;
+}
+
+.hero-title .italic {
+  font-style: italic;
+}
+
+.hero-rule {
+  margin: 40px 0 28px;
+  border: none;
+  border-top: 1px solid var(--fg-faint);
+}
+
+.hero-cmd-line {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: auto;
+}
+
+.hero-prompt {
+  flex: none;
+  width: 10px;
+  height: 14px;
+  background: var(--amber);
+}
+
+.hero-cmd-line code {
+  font-family: var(--mono);
+  font-size: 0.9375rem;
+  letter-spacing: 0.04em;
+  color: var(--fg);
+  overflow-wrap: anywhere;
+}
+
+/* Right column: the iris block with the figure. */
+.hero-art {
+  background: var(--iris);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px clamp(16px, 3vw, 40px);
+}
+
+.hero-stage {
+  position: relative;
+  width: 100%;
+  max-width: 560px;
+}
+
+#hero-figure,
+#hero-figure img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+/* Task 3 fills this and lays it over the figure. */
+.hero-ascii {
+  position: absolute;
+  inset: 0;
+  margin: 0;
+  overflow: hidden;
+  pointer-events: none;
+  font-family: var(--mono);
+  color: var(--robe);
+}
+
+.hero-ascii[hidden] { display: none; }
+
+/* ============================================================
+   GET STARTED
+   ============================================================ */
+
+.get-started {
+  display: grid;
+  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  gap: 32px clamp(32px, 5vw, 80px);
+  align-items: start;
+  padding: 56px clamp(24px, 4.5vw, 64px);
+  background: var(--paper);
+}
+
+.get-started-title {
+  font-family: var(--display);
+  font-weight: 400;
+  font-size: clamp(2rem, 3.4vw, 2.75rem);
+  line-height: 1.1;
+  color: var(--fg);
+  margin-bottom: 16px;
 }
 
 .hero-sub {
@@ -185,7 +302,6 @@ header.g {
 /* Install commands */
 .install {
   width: 100%;
-  max-width: 520px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1306,8 +1422,8 @@ header.g {
     min-height: 200px;
   }
 
-  .hero-title {
-    font-size: 2.5rem;
+  .get-started {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -1323,8 +1439,26 @@ header.g {
   .feat-item { border-right: none !important; }
   .feat-item:last-child { border-bottom: none; }
 
-  .hero-title {
-    font-size: 2rem;
+  /* Hero stacks: text on paper above, the iris block with the figure below. */
+  .hero {
+    min-height: 0;
+    padding: 40px 24px 36px;
+  }
+
+  .hero-wordmark { height: 32px; }
+
+  .hero-badge { padding-top: 32px; }
+
+  .hero-rule { margin: 28px 0 20px; }
+
+  .hero-cmd-line code { font-size: 0.8125rem; }
+
+  .hero-art { padding: 24px 16px 0; }
+
+  .hero-stage { max-width: 480px; }
+
+  .get-started {
+    padding: 40px 24px;
   }
 
   .stat-num {
