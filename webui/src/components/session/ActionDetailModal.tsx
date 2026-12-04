@@ -76,7 +76,7 @@ export function ActionDetailModal({
         }}
       >
         <DialogHeader className="flex-row items-center gap-2.5 space-y-0 border-b border-border py-[15px] pl-[18px] pr-12">
-          <DialogTitle className={cn("min-w-0 truncate rounded-md px-2.5 py-1 font-mono text-[12px] font-semibold", action.toolName === "advisor" ? "bg-advisor-soft text-advisor" : "bg-primary text-primary-foreground")}>
+          <DialogTitle className={cn("min-w-0 truncate rounded-md px-2.5 py-1 font-mono text-[12px] font-semibold", action.toolName === "advisor" ? "bg-advisor-soft text-advisor" : "bg-secondary text-foreground")}>
             {action.toolName}
           </DialogTitle>
           <span

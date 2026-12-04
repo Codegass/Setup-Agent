@@ -327,7 +327,7 @@ export function TurnRow({
             {controller ? "engine" : turn.actor}
           </span> : null}
           {turn.call ? (
-            <span className={cn("shrink-0 font-mono text-[12px]", advisor ? "font-semibold text-advisor" : "text-primary")}>
+            <span className={cn("shrink-0 font-mono text-[12px]", advisor ? "font-semibold text-advisor" : "text-foreground")}>
               {turn.call.tool}
             </span>
           ) : (
@@ -436,7 +436,7 @@ export function TurnRow({
           <span className="font-mono text-[10.5px] text-foreground">
             {formatSeq(turn.control_seq)}
           </span></> : null}
-          {sourceAction && onOpenAction ? <button type="button" aria-label={`${sourceAction.toolName} · ${sourceAction.success === true ? "success" : sourceAction.success === false ? "failed" : "not recorded"} · details`} className={cn("rounded-sm text-[11px] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring", advisor ? "text-advisor" : "text-primary")} onClick={e => onOpenAction(sourceAction, e.currentTarget)}>Output</button> : null}
+          {sourceAction && onOpenAction ? <button type="button" aria-label={`${sourceAction.toolName} · ${sourceAction.success === true ? "success" : sourceAction.success === false ? "failed" : "not recorded"} · details`} className={cn("rounded-sm text-[11px] underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring", advisor ? "text-advisor" : "text-foreground")} onClick={e => onOpenAction(sourceAction, e.currentTarget)}>Output</button> : null}
         </div>
       </div>
       {advisor ? <div className="mt-1.5 flex flex-wrap gap-x-2 font-mono text-[11px] text-advisor">

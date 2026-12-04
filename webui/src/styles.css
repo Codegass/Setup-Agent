@@ -45,60 +45,75 @@
   --color-overlay: var(--overlay);
   --color-code-surface: var(--code-surface);
   --color-code-foreground: var(--code-foreground);
+  --color-brand-amber: var(--brand-amber);
+  --color-reading: var(--reading);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
 }
 
+/* Moonstep brand palette (assets/brand/moonstep/system/palette.css). The same
+   in both modes; the semantic tokens below are built from it. Amber is
+   decoration only: no --status-* token may equal or approach it. */
 :root {
-  --background: oklch(0.985 0.003 247);
-  --foreground: oklch(0.208 0.04 265);
-  --card: oklch(1 0 0);
+  --brand-paper: #F7F2E8;
+  --brand-ink: #261D35;
+  --brand-iris: #544083;
+  --brand-lilac: #C5B4D7;
+  --brand-amber: #F4A458;
+  --brand-robe: #FFF6E7;
+
+  --background: var(--brand-paper);
+  --foreground: var(--brand-ink);
+  --card: oklch(0.99 0.007 85);               /* warm white, a step above paper */
   --card-foreground: var(--foreground);
-  --popover: oklch(1 0 0);
+  --popover: oklch(0.99 0.007 85);
   --popover-foreground: var(--foreground);
-  --primary: oklch(0.546 0.215 263);
-  --primary-foreground: oklch(0.985 0.003 247);
+  --primary: var(--brand-iris);
+  --primary-foreground: var(--brand-paper);
   /* Role identity, independent of success/failure state. */
-  --advisor: oklch(0.49 0.18 305);
-  --advisor-soft: oklch(0.96 0.025 305);
-  --secondary: oklch(0.955 0.008 247);
-  --secondary-foreground: oklch(0.24 0.04 265);
-  --muted: oklch(0.952 0.006 247);
-  --muted-foreground: oklch(0.47 0.035 263);
-  --accent: oklch(0.94 0.018 247);
-  --accent-foreground: oklch(0.24 0.04 265);
-  --destructive: oklch(0.59 0.22 29);
-  --destructive-foreground: oklch(0.985 0.003 247);
-  --border: oklch(0.89 0.012 247);
-  --input: oklch(0.89 0.012 247);
-  --ring: oklch(0.546 0.215 263);
+  --advisor: var(--brand-iris);
+  --advisor-soft: oklch(0.945 0.025 300);
+  /* Quiet fills between paper and lilac. */
+  --secondary: oklch(0.935 0.014 305);
+  --secondary-foreground: var(--foreground);
+  --muted: oklch(0.94 0.01 300);
+  --muted-foreground: oklch(0.48 0.03 300);   /* ink, lifted */
+  --accent: oklch(0.92 0.018 303);
+  --accent-foreground: var(--foreground);
+  --destructive: oklch(0.5 0.15 33);
+  --destructive-foreground: var(--brand-paper);
+  --border: oklch(0.2534 0.0457 300.45 / 12%); /* ink at 12% */
+  --input: oklch(0.2534 0.0457 300.45 / 16%);
+  --ring: var(--brand-iris);
   --radius: 0.5rem;
+  /* Long-form reading surface (the report). */
+  --reading: var(--brand-robe);
 
   /* Semantic state palette (one vocabulary for badges, nav, callouts).
      status.ts maps statuses -> these tones. */
-  --status-idle: oklch(0.45 0.03 264);        /* neutral text */
-  --status-idle-soft: oklch(0.968 0.005 247); /* neutral bg */
-  --status-idle-border: oklch(0.9 0.012 247);
-  --status-running: oklch(0.5 0.18 258);
-  --status-running-soft: oklch(0.97 0.03 255);
-  --status-running-border: oklch(0.9 0.06 255);
-  --status-success: oklch(0.52 0.13 158);
-  --status-success-soft: oklch(0.97 0.04 158);
-  --status-success-border: oklch(0.9 0.07 158);
-  --status-failed: oklch(0.55 0.2 27);
-  --status-failed-soft: oklch(0.97 0.03 27);
-  --status-failed-border: oklch(0.9 0.06 27);
-  --status-attention: oklch(0.54 0.13 70);
-  --status-attention-soft: oklch(0.97 0.05 85);
-  --status-attention-border: oklch(0.9 0.08 85);
+  --status-idle: oklch(0.47 0.014 300);       /* warm grey: ink, desaturated */
+  --status-idle-soft: oklch(0.94 0.008 80);
+  --status-idle-border: oklch(0.86 0.012 80);
+  --status-running: oklch(0.47 0.14 265);     /* indigo, ~30deg off iris */
+  --status-running-soft: oklch(0.95 0.025 265);
+  --status-running-border: oklch(0.86 0.055 265);
+  --status-success: oklch(0.49 0.12 148);
+  --status-success-soft: oklch(0.95 0.035 145);
+  --status-success-border: oklch(0.86 0.07 145);
+  --status-failed: oklch(0.5 0.15 33);        /* brick */
+  --status-failed-soft: oklch(0.95 0.025 35);
+  --status-failed-border: oklch(0.86 0.06 35);
+  --status-attention: oklch(0.52 0.11 75);    /* deep ochre, far below amber */
+  --status-attention-soft: oklch(0.95 0.04 85);
+  --status-attention-border: oklch(0.86 0.075 82);
 
   /* Modal/scrim backdrop. */
-  --overlay: oklch(0.2 0.03 265 / 55%);
-  /* Log/terminal code blocks are intentionally dark in BOTH modes. */
-  --code-surface: oklch(0.17 0.02 255);
-  --code-foreground: oklch(0.85 0.01 250);
+  --overlay: oklch(0.2534 0.0457 300.45 / 55%);
+  /* Log/terminal code blocks are deep ink in BOTH modes. */
+  --code-surface: oklch(0.2 0.032 300);
+  --code-foreground: oklch(0.88 0.012 85);
 
   /* Semantic z-index scale (low -> high). */
   --z-sticky: 30;     /* app bar, sticky section-nav */
@@ -109,47 +124,51 @@
 }
 
 .dark {
-  /* Slate-dark ramp with explicit elevation: background < card < muted < accent. */
-  --background: oklch(0.16 0.03 265);
-  --foreground: oklch(0.96 0.006 247);
-  --card: oklch(0.21 0.032 265);
+  /* Ink ramp with explicit elevation: background < card < muted < accent. */
+  --background: oklch(0.2 0.035 300);
+  --foreground: var(--brand-paper);
+  --card: var(--brand-ink);
   --card-foreground: var(--foreground);
-  --popover: oklch(0.23 0.034 265);
+  --popover: oklch(0.285 0.045 300);
   --popover-foreground: var(--foreground);
-  --primary: oklch(0.72 0.16 252);
-  --primary-foreground: oklch(0.16 0.032 265);
-  --advisor: oklch(0.79 0.13 305);
-  --advisor-soft: oklch(0.28 0.055 305);
-  --secondary: oklch(0.26 0.032 265);
+  /* Iris is too dark on ink; lilac carries the brand here. */
+  --primary: var(--brand-lilac);
+  --primary-foreground: var(--brand-ink);
+  --advisor: var(--brand-lilac);
+  --advisor-soft: oklch(0.32 0.06 302);
+  --secondary: oklch(0.3 0.045 300);
   --secondary-foreground: var(--foreground);
-  --muted: oklch(0.26 0.032 265);
-  --muted-foreground: oklch(0.72 0.025 263);
-  --accent: oklch(0.3 0.035 265);
+  --muted: oklch(0.3 0.045 300);
+  --muted-foreground: oklch(0.76 0.025 300);
+  --accent: oklch(0.34 0.05 300);
   --accent-foreground: var(--foreground);
-  --destructive: oklch(0.72 0.18 29);
-  --destructive-foreground: oklch(0.16 0.032 265);
-  --border: oklch(1 0 0 / 12%);
-  --input: oklch(1 0 0 / 16%);
-  --ring: oklch(0.72 0.16 252);
-  --overlay: oklch(0 0 0 / 65%);
+  --destructive: oklch(0.68 0.14 33);
+  --destructive-foreground: oklch(0.2 0.035 300);
+  --border: oklch(0.9623 0.0143 84.58 / 12%); /* paper at 12% */
+  --input: oklch(0.9623 0.0143 84.58 / 16%);
+  --ring: var(--brand-lilac);
+  --overlay: oklch(0.13 0.03 300 / 65%);
+  /* No light panel inside the dark UI: the report follows the card. */
+  --reading: var(--card);
 
-  /* Dark status palette: the light soft tints are near-white (oklch ~0.97) and
-     unreadable as row/badge backgrounds under dark-mode light text. */
-  --status-idle: oklch(0.75 0.02 264);
-  --status-idle-soft: oklch(0.27 0.03 265);
-  --status-idle-border: oklch(0.4 0.03 265);
-  --status-running: oklch(0.75 0.13 252);
-  --status-running-soft: oklch(0.3 0.06 255);
-  --status-running-border: oklch(0.45 0.09 255);
-  --status-success: oklch(0.75 0.12 158);
-  --status-success-soft: oklch(0.28 0.05 158);
-  --status-success-border: oklch(0.42 0.08 158);
-  --status-failed: oklch(0.74 0.15 27);
-  --status-failed-soft: oklch(0.29 0.06 27);
-  --status-failed-border: oklch(0.44 0.09 27);
-  --status-attention: oklch(0.78 0.12 80);
-  --status-attention-soft: oklch(0.3 0.05 85);
-  --status-attention-border: oklch(0.45 0.08 85);
+  /* Dark status palette: the light soft tints are near-white (oklch ~0.95) and
+     unreadable as row/badge backgrounds under dark-mode light text.
+     Attention stays a deep ochre (L 0.632) so it is never read as amber. */
+  --status-idle: oklch(0.76 0.016 300);
+  --status-idle-soft: oklch(0.3 0.02 300);
+  --status-idle-border: oklch(0.42 0.025 300);
+  --status-running: oklch(0.76 0.11 265);
+  --status-running-soft: oklch(0.3 0.06 265);
+  --status-running-border: oklch(0.45 0.09 265);
+  --status-success: oklch(0.76 0.12 148);
+  --status-success-soft: oklch(0.29 0.05 148);
+  --status-success-border: oklch(0.43 0.08 148);
+  --status-failed: oklch(0.72 0.13 33);
+  --status-failed-soft: oklch(0.3 0.06 33);
+  --status-failed-border: oklch(0.45 0.09 33);
+  --status-attention: oklch(0.632 0.12 78);
+  --status-attention-soft: oklch(0.24 0.035 75);
+  --status-attention-border: oklch(0.42 0.07 78);
 }
 
 
