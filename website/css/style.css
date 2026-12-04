@@ -1005,11 +1005,124 @@ header.g {
   bottom: -1px;
 }
 
-.arch-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
-.arch-tab:hover:not(.active) { color: var(--fg-dim); }
+.arch-tab:hover { color: var(--fg-dim); }
+
+/* The version switch and the panel tabs are radio inputs, hidden but
+   focusable, with their labels as the visible controls. Each group's first
+   radio is checked in the markup, so the page needs no JavaScript. */
+.vh-radio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Page-wide version alternates (.v-040 / .v-030): the Architecture views,
+   the Get started intro and the first Features card. The plain rule keeps
+   0.3.0 hidden in a browser without :has, so it shows the 0.4.0 copy only.
+   Each reveal is its own rule: an unsupported :has would void a list. */
+.v-030 { display: none; }
+#ver-030:checked ~ .v-030 { display: block; }
+#ver-030:checked ~ .v-040 { display: none; }
+body:has(#ver-030:checked) .v-030 { display: block; }
+body:has(#ver-030:checked) .v-040 { display: none; }
+
+.ver-switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
+.ver-caption {
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--fg-faint);
+  margin-right: 12px;
+}
+
+.ver-opt {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 16px;
+  font-family: var(--mono);
+  font-size: 0.75rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: color 0.2s, background 0.2s;
+}
+
+.ver-opt + .ver-opt { border-left: none; }
+.ver-opt:hover { color: var(--fg); }
+
+#ver-040:checked ~ .ver-switch label[for="ver-040"],
+#ver-030:checked ~ .ver-switch label[for="ver-030"] {
+  color: var(--paper);
+  background: var(--iris);
+  border-color: var(--iris);
+}
+
+#ver-040:focus-visible ~ .ver-switch label[for="ver-040"],
+#ver-030:focus-visible ~ .ver-switch label[for="ver-030"] {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+.ver-note {
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--fg-dim);
+  font-weight: 300;
+  max-width: 700px;
+}
+
+.arch-view .arch-tabs { margin-top: 20px; }
+
+#a4-overview:checked ~ .arch-tabs label[for="a4-overview"],
+#a4-advisor:checked ~ .arch-tabs label[for="a4-advisor"],
+#a4-docker:checked ~ .arch-tabs label[for="a4-docker"],
+#a4-record:checked ~ .arch-tabs label[for="a4-record"],
+#a3-overview:checked ~ .arch-tabs label[for="a3-overview"],
+#a3-dual:checked ~ .arch-tabs label[for="a3-dual"],
+#a3-docker:checked ~ .arch-tabs label[for="a3-docker"],
+#a3-verify:checked ~ .arch-tabs label[for="a3-verify"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+#a4-overview:focus-visible ~ .arch-tabs label[for="a4-overview"],
+#a4-advisor:focus-visible ~ .arch-tabs label[for="a4-advisor"],
+#a4-docker:focus-visible ~ .arch-tabs label[for="a4-docker"],
+#a4-record:focus-visible ~ .arch-tabs label[for="a4-record"],
+#a3-overview:focus-visible ~ .arch-tabs label[for="a3-overview"],
+#a3-dual:focus-visible ~ .arch-tabs label[for="a3-dual"],
+#a3-docker:focus-visible ~ .arch-tabs label[for="a3-docker"],
+#a3-verify:focus-visible ~ .arch-tabs label[for="a3-verify"] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
 
 .arch-panel { display: none; padding: 32px 0; animation: fadeUp 0.3s ease; }
-.arch-panel.active { display: block; }
+
+#a4-overview:checked ~ #p4-overview,
+#a4-advisor:checked ~ #p4-advisor,
+#a4-docker:checked ~ #p4-docker,
+#a4-record:checked ~ #p4-record,
+#a3-overview:checked ~ #p-overview,
+#a3-dual:checked ~ #p-dual,
+#a3-docker:checked ~ #p-docker,
+#a3-verify:checked ~ #p-verify { display: block; }
 
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(8px); }
@@ -1203,6 +1316,119 @@ header.g {
 }
 
 .explain strong { color: var(--fg); font-weight: 500; }
+
+.dia-box code,
+.explain code {
+  font-family: var(--mono);
+  font-size: 0.95em;
+}
+
+/* ── 0.4.0 diagrams ── */
+.dia-grow { flex: 1; min-width: 0; }
+.dia-box h5.dia-file { text-transform: none; letter-spacing: 0.04em; }
+.dia-bidi-mid { margin: 16px 0; }
+
+.dia-bidi-wrap .dia-bidi-item {
+  max-width: 150px;
+  justify-content: center;
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* Overview: host roles above, the five phases in a row below */
+.run-roles > .dia-box { flex: 1; min-width: 0; }
+
+.run-phases {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 24px;
+  margin: 18px 0 0;
+  padding: 0;
+}
+
+.run-phase { min-width: 0; }
+
+.run-phase + .run-phase::before {
+  content: "\2192";
+  content: "\2192" / "";
+  position: absolute;
+  left: -19px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 14px;
+  line-height: 1;
+  color: var(--fg-faint);
+}
+
+.run-phase .meta {
+  font-size: 0.5625rem;
+  color: var(--status-ok);
+}
+
+.run-rules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin-top: 16px;
+  font-family: var(--mono);
+  font-size: 0.5625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+
+.run-rules .tag-yes,
+.run-rules .tag-no {
+  font-size: inherit;
+  padding: 1px 5px;
+}
+
+.adv-limits { margin-top: 14px; }
+
+.dock-host { flex: 0 0 200px; }
+
+.dock-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.rec-row > .dia-section { min-width: 0; }
+
+@media (max-width: 900px) {
+  .run-phases {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+  .run-phase + .run-phase::before {
+    content: "\2193";
+    content: "\2193" / "";
+    left: 50%;
+    top: -18px;
+    transform: translateX(-50%);
+  }
+  .rec-row { flex-direction: column; }
+  .rec-row .dia-arrow { flex-direction: row; padding: 4px 0; }
+  .rec-row .dia-arrow .arr { transform: rotate(90deg); }
+}
+
+@media (max-width: 640px) {
+  .dock-host { flex: 1 1 auto; }
+  .dia-bidi-wrap {
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px 14px;
+    padding: 4px 0;
+  }
+  .dia-bidi-wrap .dia-bidi-item { max-width: none; }
+  .dia-bidi-wrap .dia-bidi-mid { margin: 0; }
+}
+
+@media (max-width: 440px) {
+  .dock-grid { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* ── Architecture Overview · single-screen 2x2 grid ── */
 .arch-overview .diagram,
@@ -1520,7 +1746,14 @@ header.g {
     line-height: 1.3;
     word-break: break-word;
   }
-  .arch-tab.active {
+  #a4-overview:checked ~ .arch-tabs label[for="a4-overview"],
+  #a4-advisor:checked ~ .arch-tabs label[for="a4-advisor"],
+  #a4-docker:checked ~ .arch-tabs label[for="a4-docker"],
+  #a4-record:checked ~ .arch-tabs label[for="a4-record"],
+  #a3-overview:checked ~ .arch-tabs label[for="a3-overview"],
+  #a3-dual:checked ~ .arch-tabs label[for="a3-dual"],
+  #a3-docker:checked ~ .arch-tabs label[for="a3-docker"],
+  #a3-verify:checked ~ .arch-tabs label[for="a3-verify"] {
     border-bottom-width: 2px;
   }
   /* Reduce outer horizontal padding on phone so content uses more width */

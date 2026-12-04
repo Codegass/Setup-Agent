@@ -70,7 +70,7 @@ test('get started keeps the three install steps', () => {
   const gs = segment('GET STARTED');
   assert.ok(html.indexOf('<!-- GET STARTED -->') > html.indexOf('<!-- HERO -->'));
   assert.match(gs, />Get started</);
-  assert.match(gs, /class="hero-sub"/);
+  assert.match(gs, /class="hero-sub\b/);
 
   const steps = gs.split(/<div class="install-step">/).slice(1);
   assert.equal(steps.length, 3);
