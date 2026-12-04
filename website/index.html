@@ -30,7 +30,7 @@
 <!-- NAV -->
 <header class="g">
   <a class="gc nav-brand" href="#">
-    <h2>Setup<br>Agent</h2>
+    <img class="nav-wordmark" src="assets/brand/wordmark.svg" alt="SAG — Setup Agent" width="284" height="116">
   </a>
   <a class="gc nav-link" href="#architecture">Architecture</a>
   <a class="gc nav-link" href="#results">Results</a>
@@ -42,37 +42,59 @@
 </header>
 
 <!-- HERO -->
-<div class="g">
+<div class="g hero-row">
   <div class="gc hero">
-    <div class="hero-inner">
-      <small class="hero-badge">Open Source &middot; ICSE-NIER '26 &middot; Rio de Janeiro</small>
-      <span class="hero-title">Automating<br>The First Step.</span>
-      <p class="hero-sub">Not a Dockerfile generator. An autonomous dual-model agent that reasons, acts, and verifies inside isolated Docker containers — turning hours of Java project setup into minutes of autonomous execution.</p>
+    <div class="hero-brand">
+      <img class="hero-wordmark" src="assets/brand/wordmark.svg" alt="SAG" width="284" height="116">
+      <span class="hero-brand-label">Setup Agent</span>
+    </div>
+    <small class="hero-badge">Open Source &middot; ICSE-NIER '26 &middot; Rio de Janeiro</small>
+    <h1 class="hero-title"><span class="roman">Automating</span> <span class="italic">the first step.</span></h1>
+    <hr class="hero-rule">
+    <p class="hero-cmd-line"><span class="hero-prompt" aria-hidden="true"></span><code id="hero-cmd">uv run sag project &lt;repo-url&gt;</code></p>
+  </div>
+  <div class="gc hero-art">
+    <div class="hero-stage">
+      <picture id="hero-figure">
+        <source media="(max-width: 640px)" srcset="assets/brand/figure-mobile-780.webp" width="780" height="780">
+        <img src="assets/brand/figure-560.webp" srcset="assets/brand/figure-560.webp 560w, assets/brand/figure-1120.webp 1120w" sizes="(max-width: 900px) 40vw, 560px" alt="A young climber with a staff stepping over a moon crater" width="560" height="560" fetchpriority="high">
+      </picture>
+      <pre id="hero-ascii" class="hero-ascii" aria-hidden="true" hidden></pre>
+    </div>
+  </div>
+</div>
 
-      <div class="install">
-        <div class="install-step">
-          <div class="install-head">
-            <small>1. Install</small>
-            <button class="cp">COPY</button>
-          </div>
-          <div class="cmd"><code><span>git clone https://github.com/Codegass/Setup-Agent.git && cd Setup-Agent && uv sync</span></code></div>
+<!-- GET STARTED -->
+<div id="get-started" class="g">
+  <div class="gc get-started">
+    <div class="get-started-intro">
+      <h2 class="get-started-title">Get started</h2>
+      <p class="hero-sub">Not a Dockerfile generator. An autonomous dual-model agent that reasons, acts, and verifies inside isolated Docker containers — turning hours of Java project setup into minutes of autonomous execution.</p>
+    </div>
+
+    <div class="install">
+      <div class="install-step">
+        <div class="install-head">
+          <small>1. Install</small>
+          <button class="cp">COPY</button>
         </div>
-        <div class="install-step">
-          <div class="install-head">
-            <small>2. Setup a Project</small>
-            <button class="cp">COPY</button>
-          </div>
-          <div class="cmd"><code><span>sag project https://github.com/apache/commons-cli.git</span></code></div>
-        </div>
-        <div class="install-step">
-          <div class="install-head">
-            <small>3. Open the Web UI</small>
-            <button class="cp">COPY</button>
-          </div>
-          <div class="cmd"><code><span>sag ui --port 8765</span></code></div>
-        </div>
-        <p class="install-note">Now you can enjoy the Web UI with one command. Easier to use.</p>
+        <div class="cmd"><code><span>git clone https://github.com/Codegass/Setup-Agent.git &amp;&amp; cd Setup-Agent &amp;&amp; uv sync</span></code></div>
       </div>
+      <div class="install-step">
+        <div class="install-head">
+          <small>2. Setup a Project</small>
+          <button class="cp">COPY</button>
+        </div>
+        <div class="cmd"><code><span>uv run sag project https://github.com/apache/commons-cli.git</span></code></div>
+      </div>
+      <div class="install-step">
+        <div class="install-head">
+          <small>3. Open the Web UI</small>
+          <button class="cp">COPY</button>
+        </div>
+        <div class="cmd"><code><span>uv run sag ui --port 8765</span></code></div>
+      </div>
+      <p class="install-note">Now you can enjoy the Web UI with one command. Easier to use.</p>
     </div>
   </div>
 </div>
