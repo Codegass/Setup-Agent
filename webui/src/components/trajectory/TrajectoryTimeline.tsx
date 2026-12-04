@@ -176,7 +176,7 @@ export function TrajectoryTimeline({
                 onOpenAction={onOpenAction}
               />
                 ))}
-                {onOpenAction && entry?.actions.filter(a => ![...linked.values()].includes(a)).map((action, i) => <button key={i} type="button" className="text-[12px] text-primary underline" onClick={e => onOpenAction(action, e.currentTarget)}>Archived output · {action.toolName}</button>)}
+                {onOpenAction && entry?.actions.filter(a => ![...linked.values()].includes(a)).map((action, i) => <button key={i} type="button" className="text-[12px] text-foreground underline" onClick={e => onOpenAction(action, e.currentTarget)}>Archived output · {action.toolName}</button>)}
               </div>
             })}
           </div>

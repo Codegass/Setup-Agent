@@ -128,6 +128,29 @@ describe("FlowTab", () => {
     expect(screen.getByText("project.clone")).toBeInTheDocument()
   })
 
+  it("keeps an ordinary action chip neutral and gives the brand colour to Advisor only", () => {
+    render(<FlowTab detail={makeDetail()} />)
+    const chip = screen.getByText("project.clone")
+    expect(chip).toHaveClass("bg-card", "text-foreground")
+    expect(chip).not.toHaveClass("bg-primary")
+    cleanup()
+    const detail = makeDetail()
+    detail.context!.phases[0].tasks[0].iterations[0].actions[0].toolName = "advisor"
+    render(<FlowTab detail={detail} />)
+    expect(screen.getByText("advisor")).toHaveClass("bg-advisor/15", "text-advisor")
+  })
+
+  it("styles an archived-output link on an ordinary action in foreground, not primary", () => {
+    const trajectory = ledger({
+      phases: [{ name: "provision", termination: "advance", gates: [] }],
+      turns: [{ turn_id: 1, phase: "provision", iteration: 1, actor: "model", call: { tool: "phase" }, control_seq: [1] }],
+    })
+    render(<FlowTab detail={makeDetail()} trajectory={trajectory} />)
+    const link = screen.getByRole("button", { name: "Archived output · project.clone" })
+    expect(link).toHaveClass("text-foreground")
+    expect(link).not.toHaveClass("text-primary")
+  })
+
   it("opens the action detail modal when an action row is clicked", () => {
     render(<FlowTab detail={makeDetail()} />)
     expect(screen.queryByText(/raw tool result/i)).not.toBeInTheDocument()

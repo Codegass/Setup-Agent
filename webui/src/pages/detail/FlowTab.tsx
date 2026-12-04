@@ -107,7 +107,7 @@ function ActionRow({ action, turn, onOpen }: { action: PhaseAction; turn?: Traje
       className={cn("mt-1.5 w-full rounded-lg border px-3 py-2.5 text-left transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring", advisor ? "border-advisor/25 bg-advisor-soft hover:border-advisor/60" : "border-border bg-muted hover:bg-accent")}
     >
       <div className="flex items-center gap-2">
-        <span className={cn("min-w-0 truncate rounded-md px-2.5 py-0.5 font-mono text-[11px] font-semibold", advisor ? "bg-advisor/15 text-advisor" : "bg-primary text-primary-foreground")}>
+        <span className={cn("min-w-0 truncate rounded-md px-2.5 py-0.5 font-mono text-[11px] font-semibold", advisor ? "bg-advisor/15 text-advisor" : "bg-card text-foreground")}>
           {action.toolName}
         </span>
         <span
