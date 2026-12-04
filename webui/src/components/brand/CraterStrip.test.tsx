@@ -1,6 +1,8 @@
 import { act, cleanup, render } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { restoreTestMatchMedia } from "@/test/setup"
+
 import { CraterStrip } from "./CraterStrip"
 
 function mockReducedMotion(matches: boolean) {
@@ -13,12 +15,14 @@ function mockReducedMotion(matches: boolean) {
 }
 
 describe("CraterStrip", () => {
-  beforeEach(() => vi.useFakeTimers())
+  beforeEach(() => {
+    vi.useFakeTimers()
+    mockReducedMotion(false)
+  })
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
-    // @ts-expect-error restore jsdom default (no matchMedia)
-    delete window.matchMedia
+    restoreTestMatchMedia()
   })
 
   it("moves while active", () => {

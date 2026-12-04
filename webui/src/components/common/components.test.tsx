@@ -23,12 +23,12 @@ describe("common components", () => {
     expect(screen.getByText("—")).toBeInTheDocument()
   })
 
-  it("renders pass, fail, and total counts for a populated test bar", async () => {
+  it("renders pass, fail, and total counts for a populated test bar", () => {
     render(<TestBar pass={7} fail={2} total={10} />)
 
-    expect(await screen.findByText("7")).toBeInTheDocument()
-    expect(await screen.findByText("/ 2")).toBeInTheDocument()
-    expect(await screen.findByText("· 10")).toBeInTheDocument()
+    expect(screen.getByText("7")).toBeInTheDocument()
+    expect(screen.getByText("/ 2")).toBeInTheDocument()
+    expect(screen.getByText("· 10")).toBeInTheDocument()
   })
 
   it("labels a test bar with its final values from the first render", () => {

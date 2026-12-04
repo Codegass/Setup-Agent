@@ -1,6 +1,8 @@
 import { act, renderHook } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { restoreTestMatchMedia } from "@/test/setup"
+
 import { useCountUp } from "./motion"
 
 function mockReducedMotion(matches: boolean) {
@@ -15,11 +17,11 @@ function mockReducedMotion(matches: boolean) {
 describe("useCountUp", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"] })
+    mockReducedMotion(false)
   })
   afterEach(() => {
     vi.useRealTimers()
-    // @ts-expect-error restore jsdom's lack of matchMedia
-    delete window.matchMedia
+    restoreTestMatchMedia()
   })
 
   it("count-up reaches the target", () => {
@@ -56,5 +58,17 @@ describe("useCountUp", () => {
     })
     expect(result.current).toBe(20)
     expect(seen.every((v) => v >= 10 && v <= 20)).toBe(true)
+  })
+})
+
+describe("test setup", () => {
+  it("answers reduced motion and nothing else", () => {
+    expect(window.matchMedia("(prefers-reduced-motion: reduce)").matches).toBe(true)
+    expect(window.matchMedia("(prefers-color-scheme: dark)").matches).toBe(false)
+  })
+
+  it("shows a count-up's final value on the first render", () => {
+    const { result } = renderHook(() => useCountUp(120))
+    expect(result.current).toBe(120)
   })
 })

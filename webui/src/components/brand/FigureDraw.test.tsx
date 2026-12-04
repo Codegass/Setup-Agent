@@ -1,6 +1,8 @@
 import { act, cleanup, render } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 
+import { restoreTestMatchMedia } from "@/test/setup"
+
 import { FigureDraw } from "./FigureDraw"
 
 const LINES = Array.from({ length: 40 }, (_, i) => `line ${i + 1} ####`)
@@ -20,12 +22,14 @@ function mockReducedMotion(matches: boolean) {
 }
 
 describe("FigureDraw", () => {
-  beforeEach(() => vi.useFakeTimers())
+  beforeEach(() => {
+    vi.useFakeTimers()
+    mockReducedMotion(false)
+  })
   afterEach(() => {
     cleanup()
     vi.useRealTimers()
-    // @ts-expect-error restore jsdom default (no matchMedia)
-    delete window.matchMedia
+    restoreTestMatchMedia()
   })
 
   it("is about half drawn at 600ms", () => {

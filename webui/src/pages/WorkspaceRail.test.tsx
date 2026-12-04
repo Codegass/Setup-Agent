@@ -162,13 +162,13 @@ describe("WorkspaceRail", () => {
     expect(screen.getByRole("button", { name: /owner\/failing/ })).toBeInTheDocument()
   })
 
-  it("shows each row's four results", async () => {
+  it("shows each row's four results", () => {
     render(<WorkspaceRail {...props} data={{ ...data, workspaces: [healthy()] }} />)
     expect(screen.getByText("success")).toBeInTheDocument()
     // The card's first line takes the required-task cell when the card has one.
     expect(screen.getByTitle("Task verification: 1 of 1 steps passed")).toHaveTextContent("passed")
     expect(screen.queryByText("1/1")).not.toBeInTheDocument()
-    expect(await screen.findByText("933/994")).toBeInTheDocument()
+    expect(screen.getByText("933/994")).toBeInTheDocument()
     expect(screen.getByText("compared")).toBeInTheDocument()
   })
 
