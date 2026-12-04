@@ -8,6 +8,8 @@ empty root as the build coordinate.
 
 import re
 
+import pytest
+
 from sag.tools.internal.project_analyzer import ProjectAnalyzerTool
 
 
@@ -105,6 +107,35 @@ def test_aggregator_with_no_source_modules_but_gradle_detects_gradle():
     assert "goal" not in rec
 
 
+def test_empty_mixed_aggregator_uses_gradle_without_ci():
+    p = "/workspace/p"
+    analyzer = ProjectAnalyzerTool(
+        docker_orchestrator=FakeOrchestrator({f"{p}/pom.xml", f"{p}/build.gradle"}, packaging="pom")
+    )
+    rec = analyzer._recommend_build_approach(p, {"build_system": "maven"})
+    analyzer._recommend_test_approach(p, rec)
+
+    assert (rec["build_root"], rec["build_system"]) == (p, "gradle")
+    assert (rec["test_root"], rec["test_system"]) == (p, "gradle")
+    assert rec["test_system_basis"] == "marker-priority"
+
+
+def test_empty_mixed_aggregator_uses_maven_when_ci_only_runs_maven():
+    from sag.tools.internal.ci_test_commands import read_ci_test_commands
+
+    p = "/workspace/p"
+    ci_commands = read_ci_test_commands(
+        {".github/workflows/check.yml": "jobs: {test: {steps: [{run: mvn test}]}}"}
+    )
+    rec = _rec(
+        {f"{p}/pom.xml", f"{p}/build.gradle"},
+        {"build_system": "maven", "ci_test_commands": ci_commands},
+        packaging="pom",
+    )
+    assert (rec["build_root"], rec["build_system"]) == (p, "maven")
+    assert rec["test_system_basis"] == "ci-workflow"
+
+
 def test_pure_aggregator_meta_project_is_flagged_blocked():
     rec = _rec(
         {"/workspace/p/pom.xml"},
@@ -124,6 +155,17 @@ def test_gradle_only_project_has_gradle_build_coordinates():
     assert rec["build_system"] == "gradle"
     assert rec["build_root"] == "/workspace/p"
     assert "goal" not in rec
+
+
+def test_settings_kts_only_root_keeps_the_detected_gradle_label():
+    p = "/workspace/p"
+    orch = FakeOrchestrator({f"{p}/settings.gradle.kts"}, test_dirs=[f"{p}/src/test/java"])
+    analyzer = ProjectAnalyzerTool(docker_orchestrator=orch)
+    rec = analyzer._recommend_build_approach(p, {"build_system": "Gradle"})
+    analyzer._recommend_test_approach(p, rec)
+
+    assert (rec["build_root"], rec["build_system"]) == (p, "Gradle")
+    assert (rec["test_root"], rec["test_system"]) == (p, "Gradle")
 
 
 def _test_rec(build_rec, test_dirs, paths, path="/workspace/bigtop"):
@@ -174,3 +216,57 @@ def test_test_approach_no_tests_falls_back_to_build_target():
     )
     assert rec["test_root"] == "/workspace/p/mod"
     assert rec["test_system"] == "maven"
+
+
+@pytest.mark.parametrize("marker", ["build.gradle", "build.gradle.kts", "settings.gradle.kts"])
+@pytest.mark.parametrize(
+    ("commands", "system", "basis"),
+    [
+        (("./gradlew test",), "gradle", "ci-workflow"),
+        (("mvn test",), "maven", "ci-workflow"),
+        (("./mvnw test",), "maven", "ci-workflow"),
+        ((), "maven", "marker-priority"),
+        (("mvn test", "gradle test"), "maven", "marker-priority"),
+    ],
+)
+def test_mixed_root_uses_unambiguous_root_ci_launcher(marker, commands, system, basis):
+    p = "/workspace/p"
+    steps = [{"commands": [{"command": command}]} for command in commands]
+    steps.append({"commands": [{"command": "gradle test", "in": "sub"}]})
+    analysis = {
+        "build_system": "Maven",
+        "ci_test_commands": {
+            "workflows": [{"state": "recorded", "jobs": [{"steps": steps}]}]
+        },
+    }
+    orch = FakeOrchestrator(
+        {f"{p}/pom.xml", f"{p}/{marker}", f"{p}/src/main/java"},
+        test_dirs=[f"{p}/src/test/java"],
+    )
+    analyzer = ProjectAnalyzerTool(docker_orchestrator=orch)
+    rec = analyzer._recommend_build_approach(p, analysis)
+    analyzer._recommend_test_approach(p, rec)
+    assert rec["build_system"] == rec["test_system"] == system
+    assert rec["test_root"] == rec["build_root"] == p
+    assert rec["test_system_basis"] == basis
+
+
+def test_mixed_root_normalizes_the_ci_project_directory_before_lookup():
+    from sag.tools.internal.ci_test_commands import read_ci_test_commands
+
+    p = "/workspace/p/sub"
+    ci_commands = read_ci_test_commands(
+        {
+            ".github/workflows/check.yml": (
+                "jobs: {test: {steps: [{run: gradle test, working-directory: sub}]}}"
+            )
+        }
+    )
+    ci_commands["project_directory"] = "./sub/."
+    rec = _rec(
+        {f"{p}/pom.xml", f"{p}/build.gradle", f"{p}/src/main/java"},
+        {"build_system": "maven", "ci_test_commands": ci_commands},
+        path=p,
+    )
+    assert rec["build_system"] == "gradle"
+    assert rec["test_system_basis"] == "ci-workflow"

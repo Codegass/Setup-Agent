@@ -188,6 +188,7 @@ assert DELTA_PER_FILE_ROW_CAP <= TESTCASE_TAG_CAP, "per-file row caps must stay 
 assert (
     ROW_SECTION_MAX_CANONICAL_BYTES * ROW_SECTION_BUDGET_SHARE < RECEIPT_MAX_CANONICAL_BYTES
 ), "the bounded rows section must stay far below the receipt's canonical budget"
+REPORT_DELTA_BUCKETS = ("new", "changed", "cached")
 _GRADLE_SUITE_COUNT_FIELDS = ("tests", "failures", "errors", "skipped")
 _GRADLE_SUITE_FIELDS = frozenset({"module", "task", "xml_files", *_GRADLE_SUITE_COUNT_FIELDS})
 _GRADLE_RED_OUTCOMES = frozenset({"failed", "error"})
@@ -1766,7 +1767,7 @@ def _validate_report_delta(value: Any) -> set[tuple[str, str]]:
     if set(value) - {"new", "changed", "cached"}:
         raise ValueError("receipt report_delta contains unknown buckets")
     claims: set[tuple[str, str]] = set()
-    for bucket in ("new", "changed", "cached"):
+    for bucket in REPORT_DELTA_BUCKETS:
         entries = value.get(bucket, [])
         if not isinstance(entries, list):
             raise ValueError(f"receipt report_delta.{bucket} must be a list")
@@ -2379,7 +2380,7 @@ def _validate_receipt_reconciliation(receipt: Mapping[str, Any]) -> None:
     delta = receipt.get("report_delta")
     claimed_reports = 0
     if isinstance(delta, Mapping):
-        for bucket in ("new", "changed", "cached"):
+        for bucket in REPORT_DELTA_BUCKETS:
             entries = delta.get(bucket)
             if isinstance(entries, list):
                 claimed_reports += len(entries)

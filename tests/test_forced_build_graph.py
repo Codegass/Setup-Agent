@@ -1126,3 +1126,23 @@ def test_attempt_policy_refuses_unsafe_graph_and_allows_safe_maven_island():
     assert safe.status == "available"
     assert requirement is not None
     assert requirement.required_action["params"]["working_directory"] == island
+
+
+@pytest.mark.parametrize("declared", ["maven", "gradle"])
+def test_mixed_root_probe_verifies_the_declared_backend(declared):
+    from sag.agent.forced_build_graph import probe_forced_build_backend
+
+    p = "/workspace/p"
+    orch = GraphOrchestrator({f"{p}/pom.xml": _pom(), f"{p}/build.gradle.kts": ""})
+    assert probe_forced_build_backend(orch, p) == "maven"
+    assert probe_forced_build_backend(orch, p, declared=declared) == declared
+
+
+def test_mixed_root_is_safe_for_the_declared_gradle_test_candidate():
+    p = "/workspace/p"
+    orch = ManifestOrchestrator()
+    orch.manifest = complete_build_requirements_v1(project_root=p, build_system="gradle")
+    orch.files = {f"{p}/pom.xml": _pom(), f"{p}/build.gradle": ""}
+    resolution = resolve_survey_test_candidates(orch)
+    assert resolution.status == "available"
+    assert resolution.candidates[0].system == "gradle"

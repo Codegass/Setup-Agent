@@ -10,9 +10,11 @@ none of these show the CI's commands as commands to run. Synthetic fixtures.
 from __future__ import annotations
 
 import json
+import shlex
 import textwrap
 from types import SimpleNamespace
 
+import pytest
 from test_advisor_test_entry_facts import _engine, _facts
 from test_java_choice_sites import POM_RELEASE_8, DockerLikeOrch, HostShellOrch
 from test_provision_from_task import _task
@@ -157,4 +159,51 @@ def test_with_a_pinned_task_no_ci_command_is_shown_as_a_command_to_run(tmp_path)
 def test_the_survey_version_is_bumped_so_an_older_record_is_surveyed_again():
     # v18 records hold no CI commands; reusing one would leave the test entry
     # without them, so a v18 stamp is not current.
-    assert SURVEY_FACTS_VERSION == 19
+    assert SURVEY_FACTS_VERSION >= 19
+
+
+@pytest.mark.parametrize("through_symlink", [False, True])
+@pytest.mark.parametrize(
+    ("run", "directory"),
+    [
+        ("./gradlew test", "./sub"),
+        ("./gradlew test", "./sub/"),
+        ("./gradlew test", "sub/."),
+        ("cd sub/ && ./gradlew test", None),
+    ],
+)
+def test_mixed_project_uses_ci_commands_for_its_checkout_subdirectory(
+    tmp_path, through_symlink, run, directory
+):
+    repo = _checkout(tmp_path)
+    if through_symlink:
+        link = tmp_path / "link"
+        link.symlink_to(repo, target_is_directory=True)
+        repo = link
+    project = repo / "sub"
+    project.mkdir()
+    (project / "pom.xml").write_text(POM_RELEASE_8)
+    (project / "build.gradle").touch()
+    (project / "src" / "main" / "java").mkdir(parents=True)
+    workflow = f"jobs:\n  test:\n    steps:\n      - run: {run}\n"
+    if directory is not None:
+        workflow += f"        working-directory: {directory}\n"
+    (repo / ".github" / "workflows" / "gradle.yml").write_text(workflow)
+
+    class NestedCheckoutOrch(HostShellOrch):
+        def execute_command(self, command, **kwargs):
+            command = command.replace(
+                "git -c safe.directory='*' rev-parse --show-toplevel",
+                f"printf '%s' {shlex.quote(str(repo))}",
+            )
+            return super().execute_command(command, **kwargs)
+
+    from sag.tools.internal.project_analyzer import ProjectAnalyzerTool
+
+    orch = NestedCheckoutOrch()
+    config = analyze_build_configuration(orch, str(project), "Java")
+    assert config["ci_test_commands"]["project_directory"] == "sub"
+    analyzer = ProjectAnalyzerTool(docker_orchestrator=orch)
+    rec = analyzer._recommend_build_approach(str(project), config)
+    assert rec["build_system"] == "gradle"
+    assert rec["test_system_basis"] == "ci-workflow"

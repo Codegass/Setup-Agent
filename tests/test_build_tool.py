@@ -16,8 +16,9 @@ from container_evidence_fakes import ContainerFS, add_published_mutable_json
 
 from sag.agent.evidence_publications import BUILD_REQUIREMENTS_LOGICAL_ARTIFACT_ID
 from sag.tools.base import ToolResult
+from sag.tools.build.backends import MavenBackend
 from sag.tools.build.build_tool import BuildTool
-from sag.tools.internal.build_preflight import REQUIREMENTS_PATH
+from sag.tools.internal.build_preflight import REQUIREMENTS_PATH, survey_facts_fingerprint
 
 pytestmark = pytest.mark.usefixtures("facade_contract_authority", "exact_build_facade_authority")
 
@@ -511,3 +512,35 @@ def test_pathological_island_promotion_never_replaces_test():
     assert gradle.calls[0]["tasks"] == "test"
     assert result.facts["requested_action"] == "test"
     assert result.facts["effective_action"] == "test"
+
+
+def test_maven_declared_mixed_root_dispatches_mvn_clean_test():
+    p = "/workspace/p"
+    manifest = complete_build_requirements_v1(project_root=p, build_system="maven")
+    orch = MarkerOrchestrator(
+        {"pom.xml", "build.gradle"}, files={REQUIREMENTS_PATH: json.dumps(manifest)}
+    )
+    maven, gradle = FakeBackendTool(), FakeBackendTool()
+    result = BuildTool(orch, maven_tool=maven, gradle_tool=gradle).execute(
+        command="mvn clean test", working_directory=p
+    )
+    assert result.succeeded
+    assert MavenBackend.expected_argv(maven.calls[0]) == "clean test"
+    assert gradle.calls == []
+
+
+def test_mixed_root_refusal_names_declared_system_and_basis():
+    p = "/workspace/p"
+    manifest = complete_build_requirements_v1(project_root=p, build_system="gradle")
+    manifest["test_system_basis"] = "ci-workflow"
+    manifest["survey"]["survey_fingerprint"] = survey_facts_fingerprint(manifest)
+    orch = MarkerOrchestrator(
+        {"pom.xml", "build.gradle"}, files={REQUIREMENTS_PATH: json.dumps(manifest)}
+    )
+    result = BuildTool(orch, maven_tool=FakeBackendTool(), gradle_tool=FakeBackendTool()).execute(
+        command="mvn clean test", working_directory=p
+    )
+    assert result.error_code == "BUILD_PARAMETER_INVALID"
+    assert "test_system=gradle" in result.error
+    assert "ci-workflow" in result.error
+    assert "submit action=test without an explicit executor" in result.error

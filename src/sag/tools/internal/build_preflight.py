@@ -173,6 +173,7 @@ _OPTIONAL_KEYS = (
             "java_version_basis",
             "ci_java_versions",
             "ci_java_version_files",
+            "test_system_basis",
         }
     )
     | _PYTHON_KEYS
@@ -1039,6 +1040,12 @@ def validate_build_requirements_v1(
         body["test_root"], "test_root", project_root=project_root, nullable=True
     )
     _text(body["test_system"], "test_system", nullable=True, choices=_BUILD_SYSTEMS)
+    if "test_system_basis" in body:
+        _text(
+            body["test_system_basis"],
+            "test_system_basis",
+            choices=frozenset({"ci-workflow", "marker-priority"}),
+        )
     test_fail_at_end = _boolean(body["test_fail_at_end"], "test_fail_at_end")
     expected_shape = (
         "healthy_reactor"

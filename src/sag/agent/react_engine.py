@@ -3977,9 +3977,14 @@ class ReActEngine:
                 )
                 return f"Test coordinates ({island_label}): {coords}."
             test_root = rec.get("test_root")
-            if not test_root or test_root == rec.get("build_root"):
+            test_system = rec.get("test_system")
+            build_system = rec.get("build_system")
+            if not test_root or (
+                test_root == rec.get("build_root")
+                and (test_system == build_system or str(build_system).strip().lower() == "python")
+            ):
                 return None
-            return f"Test coordinates: {rec.get('test_system')} at {test_root}."
+            return f"Test coordinates: {test_system} at {test_root}."
         islands = rec.get("build_islands")
         if islands and len(islands) > 1:
             coords = "; ".join(

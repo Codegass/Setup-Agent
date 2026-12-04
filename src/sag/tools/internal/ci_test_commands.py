@@ -1069,6 +1069,35 @@ def read_ci_test_commands(
     return {"workflows": workflows}
 
 
+def normalize_ci_directory(directory: Optional[str]) -> str:
+    """Canonicalize a checkout path while preserving unresolved directories."""
+    directory = directory or "."
+    if "$" in directory or directory == UNFOLLOWED_DIRECTORY:
+        return directory
+    return posixpath.normpath(directory)
+
+
+def ci_launcher_families(record: Any) -> Dict[str, set[str]]:
+    """Launcher families by recorded working directory, with the CI root as `.`."""
+    families: Dict[str, set[str]] = {}
+    if not isinstance(record, Mapping):
+        return families
+    for workflow in record.get("workflows") or ():
+        if not isinstance(workflow, Mapping) or workflow.get("state") != STATE_RECORDED:
+            continue
+        for job in workflow.get("jobs") or ():
+            for step in job.get("steps") or ():
+                for command in step.get("commands") or ():
+                    text = command.get("command")
+                    if not isinstance(text, str):
+                        continue
+                    build = _segment_build(_piece_words(text))
+                    if build:
+                        directory = normalize_ci_directory(command.get("in"))
+                        families.setdefault(directory, set()).add(build[0])
+    return families
+
+
 # --- the compact copy and its renderings --------------------------------------
 
 
@@ -1496,7 +1525,9 @@ __all__ = [
     "STATE_RECORDED",
     "STATE_UNREADABLE",
     "axis_sentence",
+    "ci_launcher_families",
     "compact_ci_test_commands",
+    "normalize_ci_directory",
     "read_ci_test_commands",
     "render_ci_test_commands_entry",
     "render_ci_test_commands_survey_line",

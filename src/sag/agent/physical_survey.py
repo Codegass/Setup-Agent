@@ -896,6 +896,7 @@ _CI_ROOT_SHELL = (
     '&& [ -n "$top" ] && cd "$top"'
 )
 _CI_ROOT_LINE = "SAG-CI-ROOT"
+_CI_PROJECT_LINE = "SAG-CI-PROJECT"
 
 # A project below the repository root keeps its own version files: list them
 # at their path relative to the root (``java/.java-version``), so the reader
@@ -931,7 +932,8 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
         root = shlex.quote(project_path)
         listing = orch.execute_command(
             f"cd {root} 2>/dev/null || exit 0; proj=$(pwd -P); {_CI_ROOT_SHELL}; "
-            f"printf '{_CI_ROOT_LINE}\\t%s\\n' \"$(pwd)\"; "
+            f"printf '{_CI_ROOT_LINE}\\t%s\\n' \"$(pwd -P)\"; "
+            f"printf '{_CI_PROJECT_LINE}\\t%s\\n' \"$proj\"; "
             f"{_PROJECT_VERSION_FILES_SHELL}"
             f"for f in {' '.join(_CI_LISTING_GLOBS)}; do "
             '[ -f "$f" ] && printf \'%s\\t%s\\n\' "$(wc -c < "$f" | tr -d \' \')" "$f"; '
@@ -940,10 +942,13 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
         )
         entries = []
         ci_root = project_path
+        ci_project = project_path
         for line in str((listing or {}).get("output") or "").splitlines():
             size, sep, path = line.partition("\t")
             if sep and size.strip() == _CI_ROOT_LINE and path.strip():
                 ci_root = path.strip()
+            elif sep and size.strip() == _CI_PROJECT_LINE and path.strip():
+                ci_project = path.strip()
             elif sep and size.strip().isdigit() and path.strip():
                 entries.append((path.strip(), int(size.strip())))
         root = shlex.quote(ci_root)
@@ -981,7 +986,12 @@ def read_ci_java_versions_from_checkout(orch, project_path: str):
         # bound is recorded as one that could not be read.
         from sag.tools.internal.ci_test_commands import read_ci_test_commands
 
-        return dataclasses.replace(result, test_commands=read_ci_test_commands(files, skipped))
+        test_commands = read_ci_test_commands(files, skipped)
+        project_directory = posixpath.relpath(ci_project, ci_root)
+        if project_directory != ".":
+            # Workflow working directories are relative to the checkout root.
+            test_commands["project_directory"] = project_directory
+        return dataclasses.replace(result, test_commands=test_commands)
     except Exception as exc:  # the survey never fails on the CI read
         logger.warning(f"CI configuration could not be read for the JDK facts: {exc}")
         return CiJavaVersions(
@@ -1448,6 +1458,10 @@ def island_root_for(orch, project_path: str, source_dir: str) -> Dict[str, Any]:
     ancestor wins over a nearer subproject build.gradle. The root aggregator
     itself is skipped (walking stops one level below project_path) — it is
     the pathological root we are decomposing, not an island.
+
+    Island discovery keeps its own marker priority because settings files
+    define which modules share a Gradle root. The primary test coordinate's
+    build-system preference does not decide ownership of other islands.
 
     Returns ``{root, system}`` when an owning build root exists (root = the
     island dir, system = maven/gradle), or ``{"root": None, "system": None}``
@@ -2334,18 +2348,25 @@ def build_domain_facts(
     return facts
 
 
+_GRADLE_BUILD_FILES = ("build.gradle", "build.gradle.kts")
+_GRADLE_SETTINGS_FILES = ("settings.gradle", "settings.gradle.kts")
+
+
 def scan_root_build_markers(orch, project_path: str) -> Dict[str, Any]:
     """Root build markers + declared packaging, as facts.
 
     The probe order matches the recommendation's historical inline reads:
-    pom, gradlew, build.gradle(.kts), the four main-source language dirs,
+    pom, gradlew, Gradle build and settings files, the four main-source language dirs,
     then the packaging grep (Maven roots only; absent <packaging> defaults
     to jar, packaging reality).
     """
     has_pom = path_exists(orch, f"{project_path}/pom.xml")
     has_gradlew = path_exists(orch, f"{project_path}/gradlew")
-    has_build_gradle = path_exists(orch, f"{project_path}/build.gradle") or path_exists(
-        orch, f"{project_path}/build.gradle.kts"
+    has_build_gradle = any(
+        path_exists(orch, f"{project_path}/{name}") for name in _GRADLE_BUILD_FILES
+    )
+    has_gradle_settings = not has_build_gradle and any(
+        path_exists(orch, f"{project_path}/{name}") for name in _GRADLE_SETTINGS_FILES
     )
 
     root_main = {
@@ -2365,6 +2386,7 @@ def scan_root_build_markers(orch, project_path: str) -> Dict[str, Any]:
         "has_pom": has_pom,
         "has_gradlew": has_gradlew,
         "has_build_gradle": has_build_gradle,
+        "has_gradle_marker": has_build_gradle or has_gradle_settings,
         "root_main": root_main,
         "packaging": packaging,
     }
@@ -2436,11 +2458,14 @@ def scan_test_module_dirs(orch, project_path: str) -> List[str]:
     return test_module_dirs
 
 
-def build_system_at(orch, root: str) -> Optional[str]:
-    """The build system marked at ``root`` ITSELF (no ancestor walk):
-    gradle when settings.gradle/build.gradle sits there, maven on pom.xml,
-    else None. Probe order preserved from the historical inline read."""
-    if path_exists(orch, f"{root}/settings.gradle") or path_exists(orch, f"{root}/build.gradle"):
+def build_system_at(orch, root: str, prefer: Optional[str] = None) -> Optional[str]:
+    """Resolve local markers. A Maven or Gradle preference enables Kotlin DSL markers."""
+    gradle_markers = ("settings.gradle", "build.gradle")
+    if prefer in ("maven", "gradle"):
+        gradle_markers += ("settings.gradle.kts", "build.gradle.kts")
+    if any(path_exists(orch, f"{root}/{name}") for name in gradle_markers):
+        if prefer == "maven" and path_exists(orch, f"{root}/pom.xml"):
+            return "maven"
         return "gradle"
     if path_exists(orch, f"{root}/pom.xml"):
         return "maven"

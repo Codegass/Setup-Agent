@@ -176,20 +176,20 @@ def test_the_preflight_accepts_the_earlier_fingerprints_key():
         validate_build_requirements_v1(manifest)
 
 
-def test_a_trunk_written_by_the_version_18_survey_is_surveyed_again():
+@pytest.mark.parametrize("old_version", [18, 19])
+def test_a_trunk_written_by_an_older_survey_is_surveyed_again(old_version):
     from test_framework_survey import IntegrationCM, SurveyOrch
 
     from sag.tools.internal.project_analyzer import SURVEY_FACTS_VERSION, ProjectAnalyzerTool
 
-    assert SURVEY_FACTS_VERSION == 19
     orch, cm = SurveyOrch(), IntegrationCM()
     tool = ProjectAnalyzerTool(orch, cm)
     assert tool.ensure_facts("/workspace/proj") == "created"
     assert tool.ensure_facts("/workspace/proj") == "present"
 
-    cm.trunk.environment_summary["survey"]["analyzer_version"] = 18
+    cm.trunk.environment_summary["survey"]["analyzer_version"] = old_version
     assert tool.ensure_facts("/workspace/proj") == "created"
-    assert cm.trunk.environment_summary["survey"]["analyzer_version"] == 19
+    assert cm.trunk.environment_summary["survey"]["analyzer_version"] == SURVEY_FACTS_VERSION
 
 
 # --- the digest and a path with a space ---------------------------------------------

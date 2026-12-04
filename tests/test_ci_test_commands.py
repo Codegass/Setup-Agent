@@ -403,3 +403,58 @@ def test_no_workflow_files_give_no_record_and_no_lines():
     assert compact_ci_test_commands(_read({})) is None
     assert render_ci_test_commands_entry(None) == []
     assert render_ci_test_commands_survey_line(None) == ""
+
+
+def test_ci_launcher_families_are_scoped_by_recorded_directory():
+    from sag.tools.internal.ci_test_commands import ci_launcher_families
+
+    record = _read(
+        {
+            WF + "maven.yml": ONE_STEP,
+            WF + "wrappers.yml": _yaml(
+                """
+                jobs:
+                  tests:
+                    steps:
+                      - run: ./mvnw test
+                        working-directory: ./
+                      - run: ./gradlew test
+                        working-directory: sub
+                """
+            ),
+            WF + "unreadable.yml": None,
+        }
+    )
+    assert ci_launcher_families(record) == {".": {"maven"}, "sub": {"gradle"}}
+
+    record["workflows"].append(
+        _workflow(
+            _read({WF + "gradle.yml": ONE_STEP.replace("mvn -B verify", "./gradlew test")}),
+            "gradle.yml",
+        )
+    )
+    assert ci_launcher_families(record)["."] == {"maven", "gradle"}
+    assert ci_launcher_families(_read({WF + "unreadable.yml": None})) == {}
+
+
+def test_ci_launcher_families_preserves_symbolic_and_unfollowed_directories():
+    from sag.tools.internal.ci_test_commands import UNFOLLOWED_DIRECTORY, ci_launcher_families
+
+    record = _read(
+        {
+            WF + "paths.yml": _yaml(
+                """
+                jobs:
+                  tests:
+                    steps:
+                      - run: ./gradlew test
+                        working-directory: ./${{ matrix.directory }}/
+                      - run: cd - && mvn test
+                """
+            )
+        }
+    )
+    assert ci_launcher_families(record) == {
+        "./${{ matrix.directory }}/": {"gradle"},
+        UNFOLLOWED_DIRECTORY: {"maven"},
+    }

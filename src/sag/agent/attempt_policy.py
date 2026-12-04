@@ -430,7 +430,10 @@ def resolve_survey_test_candidates(
     if resolution.status != "available":
         return resolution
     for candidate in resolution.candidates:
-        if probe_forced_build_backend(orchestrator, candidate.root) != candidate.system:
+        if (
+            probe_forced_build_backend(orchestrator, candidate.root, declared=candidate.system)
+            != candidate.system
+        ):
             graph_verified = False
         elif proofs is None:
             graph_verified = verify_forced_candidate_build_graph(

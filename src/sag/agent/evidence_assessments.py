@@ -63,6 +63,7 @@ from sag.agent.invocation_contracts import (
 )
 from sag.agent.invocation_receipts import (
     RECEIPT_DIR,
+    REPORT_DELTA_BUCKETS,
     nearest_domain_fact_epoch,
     nearest_domain_root,
     output_content_hash,
@@ -935,6 +936,10 @@ def _delta_nonempty(value: Any) -> bool:
     return isinstance(value, Mapping) and any(value.get(key) for key in ("new", "changed"))
 
 
+def _report_delta_nonempty(value: Any) -> bool:
+    return _report_delta_is_empty(value) is False
+
+
 def _python_semantic_result(
     contract: Mapping[str, Any],
     receipt: Mapping[str, Any],
@@ -1047,14 +1052,14 @@ def _operation_semantic_result(
         # dependency-resolution command that promised no artifact/report.
         return "met"
     if any(
-        observation == "report_delta" and _delta_nonempty(receipt.get("report_delta"))
+        observation == "report_delta" and _report_delta_nonempty(receipt.get("report_delta"))
         for observation in promised
     ):
         return "met"
     if any(
         observation == "artifact_or_report_delta"
         and (
-            _delta_nonempty(receipt.get("report_delta"))
+            _report_delta_nonempty(receipt.get("report_delta"))
             or _delta_nonempty(receipt.get("artifact_delta"))
             or bool(receipt.get("module_outcomes"))
             or bool(receipt.get("producer_observations"))
@@ -2128,7 +2133,7 @@ def _falsified_predicate(
         return None
     if _exit_code(receipt) != 0:
         return None
-    if _delta_is_empty((receipt or {}).get("report_delta")) is not True:
+    if _report_delta_is_empty((receipt or {}).get("report_delta")) is not True:
         return None
     if "artifact_or_report_delta" in observations:
         if _delta_is_empty((receipt or {}).get("artifact_delta")) is not True:
@@ -2183,6 +2188,16 @@ def _skip_reasons(receipt: Optional[Mapping[str, Any]]) -> List[Tuple[str, str]]
         if reason:
             reasons.append((_text(node.get("node_id")), reason))
     return reasons
+
+
+def _report_delta_is_empty(delta: Any) -> Optional[bool]:
+    """A missing cached bucket means no reports were vouched for."""
+    if not isinstance(delta, Mapping):
+        return None
+    buckets = [delta.get(key, [] if key == "cached" else None) for key in REPORT_DELTA_BUCKETS]
+    if not all(isinstance(bucket, list) for bucket in buckets):
+        return None
+    return not any(buckets)
 
 
 def _delta_is_empty(delta: Any) -> Optional[bool]:

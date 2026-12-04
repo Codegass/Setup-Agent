@@ -10,6 +10,10 @@ must still target that cluster.
 
 import re
 
+import pytest
+
+from sag.agent.physical_survey import build_system_at
+
 from sag.tools.internal.project_analyzer import ProjectAnalyzerTool
 
 
@@ -73,3 +77,76 @@ def test_foreign_gradle_cluster_still_wins_when_build_is_a_leaf():
     )
     assert rec["test_root"] == f"{p}/bigtop-data-generators"
     assert rec["test_system"] == "gradle"
+
+
+@pytest.mark.parametrize("system", ["maven", "gradle"])
+def test_mixed_root_tests_inherit_the_build_system(system):
+    p = "/workspace/p"
+    rec = _test_rec(
+        p,
+        {"build_system": system, "build_root": p, "test_system_basis": "ci-workflow"},
+        test_dirs=[f"{p}/src/test/java"],
+        existing={f"{p}/pom.xml", f"{p}/build.gradle"},
+    )
+    assert (rec["test_root"], rec["test_system"]) == (p, system)
+
+
+@pytest.mark.parametrize("marker", ["build.gradle.kts", "settings.gradle.kts"])
+def test_build_system_at_prefers_only_a_present_family(marker):
+    p = "/workspace/p"
+    mixed = FakeOrch([], {f"{p}/pom.xml", f"{p}/{marker}"})
+    gradle = FakeOrch([], {f"{p}/{marker}"})
+    assert build_system_at(mixed, p) == "maven"
+    assert build_system_at(gradle, p) is None
+    assert build_system_at(mixed, p, prefer="maven") == "maven"
+    assert build_system_at(mixed, p, prefer="gradle") == "gradle"
+    assert build_system_at(gradle, p, prefer="maven") == "gradle"
+
+
+def test_mixed_test_cluster_does_not_inherit_its_parent_build_system():
+    p = "/workspace/p"
+    rec = _test_rec(
+        p,
+        {"build_system": "maven", "build_root": p},
+        test_dirs=[f"{p}/{module}/src/test/java" for module in ("a", "b")],
+        existing={f"{p}/pom.xml"}
+        | {
+            f"{p}/{module}/{marker}"
+            for module in ("a", "b")
+            for marker in ("pom.xml", "build.gradle")
+        },
+    )
+    assert (rec["test_root"], rec["test_system"]) == (f"{p}/a", "gradle")
+
+
+def test_mixed_build_island_uses_its_markers_for_colocated_tests():
+    p = "/workspace/p"
+    leaf = f"{p}/core"
+    rec = _test_rec(
+        p,
+        {"build_system": "maven", "build_root": leaf, "build_islands": [{"root": leaf}]},
+        test_dirs=[f"{leaf}/src/test/java"],
+        existing={f"{leaf}/pom.xml", f"{leaf}/settings.gradle"},
+    )
+    assert (rec["test_root"], rec["test_system"]) == (leaf, "gradle")
+
+
+def test_the_ci_basis_is_dropped_when_the_root_tie_break_did_not_decide_the_tests():
+    # A profile-gated dual-marker root: the build went to the core leaf (island
+    # path), the tests sit at the root and are decided by the historical marker
+    # order, not by the root's CI tie-break. The basis must not claim CI chose them.
+    p = "/workspace/p"
+    rec = _test_rec(
+        p,
+        {
+            "build_system": "maven",
+            "build_root": f"{p}/core",
+            "build_islands": [{"root": f"{p}/core", "system": "maven"}],
+            "test_system_basis": "ci-workflow",
+        },
+        test_dirs=[f"{p}/src/test/java"],
+        existing={f"{p}/pom.xml", f"{p}/build.gradle", f"{p}/core/pom.xml"},
+    )
+    assert rec["test_root"] == p
+    assert rec["test_system"] == "gradle"
+    assert "test_system_basis" not in rec

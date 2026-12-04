@@ -18,6 +18,8 @@ and intros (snapshot tests below).
 import re
 from types import SimpleNamespace
 
+import pytest
+
 from sag.agent.project_fact_projection import render_recommended_build_facts
 from sag.agent.react_engine import ReActEngine
 from sag.tools.internal.project_analyzer import ProjectAnalyzerTool
@@ -306,6 +308,96 @@ def test_manifest_carries_build_and_test_islands():
     manifest = json.loads(orch.files[REQUIREMENTS_PATH])
     assert len(manifest["build_islands"]) == 4
     assert any(i["root"] == f"{BIGTOP}/bigtop-test-framework" for i in manifest["test_islands"])
+
+
+@pytest.fixture
+def profile_gated_project():
+    root = "/workspace/p"
+
+    def analyze(
+        *extra_markers,
+        ci_commands=None,
+        gradle_marker="settings.gradle",
+    ):
+        orch = FakeOrchestrator(
+            {
+                f"{root}/pom.xml",
+                f"{root}/core/pom.xml",
+                f"{root}/generators/{gradle_marker}",
+                f"{root}/jobs/batch/build.gradle",
+                f"{root}/jobs/queue/build.gradle",
+                *(f"{root}/{marker}" for marker in extra_markers),
+            },
+            packaging="pom",
+            source_dirs=[
+                f"{root}/core/src/main/groovy",
+                f"{root}/generators/a/src/main/java",
+                f"{root}/generators/b/src/main/java",
+                f"{root}/jobs/batch/src/main/scala",
+                f"{root}/jobs/queue/src/main/java",
+            ],
+            test_dirs=[
+                f"{root}/core/src/test/groovy",
+                f"{root}/generators/a/src/test/java",
+                f"{root}/generators/b/src/test/java",
+                f"{root}/jobs/batch/src/test/scala",
+            ],
+        )
+        analyzer = ProjectAnalyzerTool(docker_orchestrator=orch)
+        analysis = {"build_system": "maven", "maven_modules": [], "ci_test_commands": ci_commands}
+        rec = analysis["build_recommendation"] = analyzer._recommend_build_approach(root, analysis)
+        analyzer._recommend_test_approach(root, rec)
+        return analyzer, analysis
+
+    return root, analyze
+
+
+@pytest.mark.parametrize("marker", ["build.gradle", "settings.gradle"])
+def test_mixed_profile_gated_aggregator_preserves_islands_and_domains(
+    profile_gated_project, marker
+):
+    root, analyze = profile_gated_project
+    _, baseline = analyze()
+    _, mixed = analyze(marker)
+    rec = mixed["build_recommendation"]
+    assert (rec["build_root"], rec["build_system"]) == (f"{root}/core", "maven")
+    assert rec["has_gradle"] is True
+    for key in ("build_islands", "test_islands", "build_domains"):
+        assert rec[key] == baseline["build_recommendation"][key]
+
+
+def test_root_ci_does_not_choose_the_backend_for_a_build_island(profile_gated_project):
+    from sag.tools.internal.ci_test_commands import read_ci_test_commands
+
+    root, analyze = profile_gated_project
+    ci_commands = read_ci_test_commands(
+        {".github/workflows/check.yml": "jobs: {test: {steps: [{run: ./gradlew test}]}}"}
+    )
+    _, analysis = analyze("build.gradle", ci_commands=ci_commands)
+    rec = analysis["build_recommendation"]
+    assert (rec["build_root"], rec["build_system"]) == (f"{root}/core", "maven")
+
+
+@pytest.mark.parametrize(
+    ("marker", "system"), [("settings.gradle", "gradle"), ("build.gradle", "maven")]
+)
+def test_mixed_dominant_test_island_keeps_legacy_marker_priority(
+    profile_gated_project, marker, system
+):
+    import json
+
+    from sag.tools.internal.build_preflight import REQUIREMENTS_PATH
+
+    root, analyze = profile_gated_project
+    analyzer, analysis = analyze("build.gradle", "generators/pom.xml", gradle_marker=marker)
+    analyzer._persist_build_requirements(root, analysis)
+    manifest = json.loads(analyzer.docker_orchestrator.files[REQUIREMENTS_PATH])
+    build_islands = {island["root"]: island["system"] for island in manifest["build_islands"]}
+    assert build_islands[f"{root}/generators"] == system
+    assert manifest["test_islands"][0] == {"root": f"{root}/generators", "system": system}
+    assert manifest["test_root"] == manifest["test_islands"][0]["root"]
+    assert manifest["test_system"] == "gradle"
+    assert "test_system_basis" not in manifest
 
 
 # --------------------------------------------------------------------------- #

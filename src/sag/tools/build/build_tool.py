@@ -590,11 +590,18 @@ class BuildTool(BaseTool):
         if requested_system and requirements.get("test_root") != working_directory:
             declared_test_system = None
         if requested_system and declared_test_system and requested_system != declared_test_system:
+            basis = requirements.get("test_system_basis")
+            declared = f"test_system={declared_test_system}" + (f" ({basis})" if basis else "")
             return self._parameter_refusal(
-                detail=f"explicit system={requested_system} disagrees with current declared test_system={declared_test_system}; refresh the Analyze plan before changing executor",
+                detail=(
+                    f"explicit system={requested_system} disagrees with the survey's {declared}. "
+                    f"Use a {declared_test_system} command or submit action={verb} "
+                    "without an explicit executor"
+                ),
                 verb=verb,
                 working_directory=working_directory,
                 system=requested_system,
+                suggestion=f"Use {declared_test_system} at {working_directory}",
             )
         system, checked = self._detect_system(
             working_directory,
@@ -2276,7 +2283,11 @@ class BuildTool(BaseTool):
                 "system": {
                     "type": "string",
                     "enum": ["maven", "gradle", "python"],
-                    "description": "Explicit executor from the Analyze plan; mismatches fail without fallback.",
+                    "description": (
+                        "Optional explicit executor. It must have build markers at the working "
+                        "directory. For test or verify at the survey's test root, it must match "
+                        "the declared JVM test system."
+                    ),
                 },
                 "source_command": {
                     "type": "string",

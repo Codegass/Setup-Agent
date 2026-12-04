@@ -127,7 +127,9 @@ def _vouch_for_survey_answer(orchestrator: Any, digest: Optional[str]) -> None:
 # and, in the manifest stamp, a digest of the POMs and `.mvn/` files alone
 # (maven_inputs_fingerprint). A v18 record has neither, so the test entry
 # would list no CI command: it is re-surveyed once.
-SURVEY_FACTS_VERSION = 19
+# v20: use CI to break ties at mixed Maven/Gradle roots.
+# A v19 manifest can declare the wrong test backend and must be re-surveyed.
+SURVEY_FACTS_VERSION = 20
 
 
 def _project_recommendation_coordinates(rec):
@@ -1122,9 +1124,24 @@ class ProjectAnalyzerTool(BaseTool):
         source_modules = scan_source_modules(orch, project_path)
         rec["source_modules"] = source_modules
 
+        dual_marker = has_pom and markers["has_gradle_marker"]
+        ci_system = None
+        if dual_marker:
+            from .ci_test_commands import ci_launcher_families, normalize_ci_directory
+
+            ci_commands = analysis.get("ci_test_commands")
+            if not isinstance(ci_commands, Mapping):
+                ci_commands = {}
+            directory = normalize_ci_directory(ci_commands.get("project_directory"))
+            families = ci_launcher_families(ci_commands).get(directory, ())
+            if len(families) == 1:
+                (ci_system,) = families
+            rec["has_gradle"] = True
+            rec["test_system_basis"] = "ci-workflow" if ci_system else "marker-priority"
+
         # 1) Plain Maven module with its own sources: compile at the root.
         if has_pom and (root_main_java or root_main_groovy or root_main_scala or root_main_kotlin):
-            rec.update(build_system="maven", build_root=project_path)
+            rec.update(build_system=ci_system or "maven", build_root=project_path)
             return rec
 
         # 2) Aggregator root (packaging=pom): compiling the root produces nothing.
@@ -1136,9 +1153,11 @@ class ProjectAnalyzerTool(BaseTool):
                 # the root compiles nothing, so target the source module directly.
                 if analysis.get("maven_modules"):
                     build_root = project_path
+                    build_system = ci_system or "maven"
                 else:
                     preferred = (groovy_modules or source_modules)[0]
                     build_root = preferred["dir"]
+                    build_system = "maven"
                     # PATHOLOGICAL-AGGREGATOR PATH ONLY: this repo is an
                     # archipelago (Bigtop: a maven island + several INDEPENDENT
                     # gradle islands, each with real sources). Picking ONE
@@ -1161,10 +1180,10 @@ class ProjectAnalyzerTool(BaseTool):
                     # BESIDE build_islands (untouched) and stay ABSENT on a
                     # single-domain project — there is no graph to speak of.
                     self._attach_build_domains(rec, project_path, source_modules, preferred["dir"])
-                rec.update(build_system="maven", build_root=build_root)
+                rec.update(build_system=build_system, build_root=build_root)
                 return rec
             if rec["has_gradle"]:
-                rec.update(build_system="gradle", build_root=project_path)
+                rec.update(build_system=ci_system or "gradle", build_root=project_path)
                 return rec
             # Nothing to compile anywhere and no Gradle: packaging/meta-project.
             rec["is_aggregator_only"] = True
@@ -1174,6 +1193,10 @@ class ProjectAnalyzerTool(BaseTool):
         if not has_pom and rec["has_gradle"]:
             rec.update(build_system="gradle", build_root=project_path)
             return rec
+
+        if dual_marker:
+            # Maven can use a nonstandard source layout at the root.
+            rec["build_system"] = ci_system or "maven"
 
         return rec
 
@@ -1445,6 +1468,8 @@ class ProjectAnalyzerTool(BaseTool):
 
         test_module_dirs = scan_test_module_dirs(orch, project_path)
         if not test_module_dirs:
+            if build_rec["test_root"] != project_path:
+                build_rec.pop("test_system_basis", None)
             return
         build_rec["test_modules"] = [
             d[len(project_path) :].lstrip("/") or "." for d in test_module_dirs
@@ -1461,7 +1486,14 @@ class ProjectAnalyzerTool(BaseTool):
         test_root = f"{project_path}/{top_seg}" if top_seg else project_path
 
         # The test cluster's own build system can differ from the main build's.
-        test_system = build_system_at(orch, test_root) or build_rec.get("build_system")
+        if "build_islands" not in build_rec and test_root in (
+            project_path,
+            build_rec.get("build_root"),
+        ):
+            test_system = build_system_at(orch, test_root, prefer=build_rec.get("build_system"))
+        else:
+            test_system = build_system_at(orch, test_root)
+        test_system = test_system or build_rec.get("build_system")
 
         build_rec["test_root"] = test_root
         build_rec["test_system"] = test_system
@@ -1477,6 +1509,16 @@ class ProjectAnalyzerTool(BaseTool):
             "build_system"
         ):
             build_rec["test_root"] = project_path
+        # The basis names why the ROOT's system was chosen. It describes the tests
+        # only when they run at that root under that system, outside the island
+        # path (where the historical marker order picked the test system).
+        if (
+            "build_islands" in build_rec
+            or build_rec.get("build_root") != project_path
+            or build_rec["test_root"] != project_path
+            or build_rec["test_system"] != build_rec.get("build_system")
+        ):
+            build_rec.pop("test_system_basis", None)
 
         # PATHOLOGICAL-AGGREGATOR PATH ONLY: an archipelago has independent test
         # islands too. The dominant-cluster heuristic above picks ONE (Bigtop's
@@ -1683,6 +1725,8 @@ class ProjectAnalyzerTool(BaseTool):
             "test_islands": rec.get("test_islands") or [],
         }
 
+        if "test_system_basis" in rec:
+            data["test_system_basis"] = rec["test_system_basis"]
         if "java_requirements" in analysis:
             data["java_requirements"] = analysis["java_requirements"]
 

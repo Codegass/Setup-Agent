@@ -13,6 +13,7 @@ single_module            -> everything else (root build, no reactor modules)
 
 import json
 
+import pytest
 from test_container_io import FakeContainer
 
 from sag.tools.internal.build_preflight import REQUIREMENTS_PATH
@@ -129,6 +130,7 @@ def test_single_module_manifest_shape():
     assert manifest["test_fail_at_end"] is False
     # absent detection persists honestly as null, not a guess
     assert manifest["java_version"] is None
+    assert "test_system_basis" not in manifest
 
 
 def test_healthy_reactor_test_targeting_is_root_fail_at_end():
@@ -145,3 +147,68 @@ def test_healthy_reactor_test_targeting_is_root_fail_at_end():
     assert manifest["test_root"] == "/workspace/proj"
     assert manifest["test_system"] == "maven"
     assert manifest["test_fail_at_end"] is True
+
+
+def test_mixed_root_persists_the_test_system_basis():
+    from sag.tools.internal.build_preflight import validate_build_requirements_v1
+
+    p = "/workspace/p"
+    orch = FakeOrch(
+        existing_paths={f"{p}/pom.xml", f"{p}/build.gradle", f"{p}/src/main/java"},
+        test_find_output=f"{p}/src/test/java",
+    )
+    manifest = _manifest({"build_system": "Maven"}, orch, project_path=p)
+    assert manifest["test_system"] == "maven"
+    assert manifest["test_system_basis"] == "marker-priority"
+    assert validate_build_requirements_v1(manifest) == manifest
+
+
+def test_mixed_reactor_with_pom_only_modules_tests_at_the_maven_root():
+    from sag.tools.internal.ci_test_commands import read_ci_test_commands
+
+    p = "/workspace/p"
+    modules = ["a", "b"]
+    orch = FakeOrch(
+        existing_paths={f"{p}/pom.xml", f"{p}/build.gradle"}
+        | {f"{p}/{module}/pom.xml" for module in modules},
+        find_output="\n".join(f"{p}/{module}/src/main/java" for module in modules),
+        test_find_output="\n".join(f"{p}/{module}/src/test/java" for module in modules),
+    )
+    orch.pom = "<packaging>pom</packaging>"
+    ci_commands = read_ci_test_commands(
+        {".github/workflows/check.yml": "jobs: {test: {steps: [{run: mvn test}]}}"}
+    )
+    analysis = {"build_system": "maven", "maven_modules": modules, "ci_test_commands": ci_commands}
+
+    manifest = _manifest(analysis, orch, project_path=p)
+
+    rec = analysis["build_recommendation"]
+    assert (rec["build_root"], rec["build_system"]) == (p, "maven")
+    assert (manifest["test_root"], manifest["test_system"]) == (p, "maven")
+    assert manifest["test_system_basis"] == "ci-workflow"
+    assert manifest["test_fail_at_end"] is True
+
+
+@pytest.mark.parametrize("marker", ["build.gradle", "settings.gradle"])
+def test_pure_maven_reactor_keeps_the_foreign_gradle_test_cluster(marker):
+    p = "/workspace/p"
+    orch = FakeOrch(
+        existing_paths={
+            f"{p}/pom.xml",
+            f"{p}/core/pom.xml",
+            f"{p}/tools/pom.xml",
+            f"{p}/tools/{marker}",
+        },
+        find_output=f"{p}/core/src/main/java",
+        test_find_output="\n".join(
+            f"{p}/{name}/src/test/java" for name in ("core", "tools/x", "tools/y")
+        ),
+    )
+    orch.pom = "<packaging>pom</packaging>"
+    analysis = {"build_system": "maven", "maven_modules": ["core"]}
+
+    manifest = _manifest(analysis, orch, project_path=p)
+
+    assert (manifest["test_root"], manifest["test_system"]) == (f"{p}/tools", "gradle")
+    assert manifest["test_fail_at_end"] is False
+    assert "test_system_basis" not in manifest

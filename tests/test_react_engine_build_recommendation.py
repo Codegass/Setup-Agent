@@ -86,3 +86,14 @@ def test_recommended_build_line_swallows_errors():
 
     engine.context_manager = BoomCM()
     assert engine._recommended_build_line() is None
+
+
+def test_test_coordinates_show_different_system_at_same_root():
+    p = "/workspace/p"
+    rec = {
+        "build_root": p,
+        "build_system": "maven",
+        "test_root": p,
+        "test_system": "gradle",
+    }
+    assert ReActEngine._coordinates_line(rec, "test") == f"Test coordinates: gradle at {p}."

@@ -170,10 +170,17 @@ def _directory_state(orchestrator: Any, path: str) -> Literal["directory", "abse
     raise _GraphUnavailable("graph_probe_io_failed")
 
 
-def probe_forced_build_backend(orchestrator: Any, candidate_root: str) -> str | None:
-    """Mirror BuildTool's marker order without invoking any backend."""
+def probe_forced_build_backend(
+    orchestrator: Any, candidate_root: str, declared: str | None = None
+) -> str | None:
+    """Verify the declared JVM backend's markers, or detect by marker priority."""
+    systems = (
+        ((declared, BUILD_MARKERS[declared]),)
+        if declared in {"maven", "gradle"}
+        else BUILD_MARKERS.items()
+    )
     try:
-        for backend, markers in BUILD_MARKERS.items():
+        for backend, markers in systems:
             for marker in markers:
                 if (
                     _file_state(

@@ -6,9 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from test_receipt_assessor import contract_for, receipt_for, wrote_reports
+from test_receipt_assessor import CURRENT, contract_for, receipt_for, wrote_reports
 
 from sag.agent.action_intents import action_fingerprint
+from sag.agent.evidence_assessments import assess_receipt
 from sag.agent.physical_validator import PhysicalValidator
 
 
@@ -337,3 +338,83 @@ def test_all_skipped_counts_are_not_test_body_executions(monkeypatch):
     assert result["state"] == "completed"
     assert result["reported_executions"] == 1
     assert validator._test_receipt_observations(record[0]) == (1, 0, 0, 1)
+
+
+def gradle_execution(action="test", *, sequence=2, exit_code=0, cached=True, report_path=None):
+    public_action = "test" if action == "test" else "package"
+    params = {"action": public_action, "working_directory": "/workspace/proj"}
+    domain_id = "test:/workspace/proj"
+    contract = contract_for(
+        public_action,
+        params=params,
+        intent_exact_params=params,
+        action_fingerprint=action_fingerprint(domain_id=domain_id, tool="build", params=params),
+        effective_tool="gradle",
+        effective_action=action,
+        expected_argv=action,
+    )
+    delta = {"new": [], "changed": []}
+    facts = {}
+    if cached:
+        path = report_path or "/workspace/proj/build/test-results/test/TEST-a.xml"
+        delta["cached"] = wrote_reports((path,))["new"]
+        facts["gradle_suite_summaries"] = {
+            "suites": [
+                {
+                    "module": ".",
+                    "task": "test",
+                    "tests": 1,
+                    "failures": 0,
+                    "errors": 0,
+                    "skipped": 0,
+                    "xml_files": 1,
+                }
+            ],
+        }
+    receipt = receipt_for(
+        action=public_action,
+        requested_action=action,
+        effective_action=action,
+        tool="gradle",
+        receipt_id=f"inv-gradle-1-{sequence:04d}",
+        argv=f"gradle {action}",
+        lifecycle_state="finished",
+        exit_code=exit_code,
+        outcome="failed" if exit_code else "completed",
+        contract_id=contract["contract_id"],
+        contract_hash=contract["contract_hash"],
+        report_delta=delta,
+        output_content_hash=hashlib.sha256(f"output-{sequence}".encode()).hexdigest(),
+        **facts,
+    )
+    return receipt, contract
+
+
+def assessed_execution(receipt, contract):
+    primary = assess_receipt(contract, receipt, current_fingerprints=CURRENT)
+    return [primary.payload(), bundle(receipt)[-1]]
+
+
+@pytest.mark.parametrize("failed_build_first", [False, True])
+def test_cached_gradle_receipt_completes_test_execution(monkeypatch, failed_build_first):
+    records = []
+    if failed_build_first:
+        records.append(gradle_execution("clean build test", sequence=1, exit_code=1, cached=False))
+    cached = gradle_execution()
+    records.append(cached)
+    assessments = [item for record in records for item in assessed_execution(*record)]
+    validator = validator_for(monkeypatch, records, assessments)
+    result = validator._test_execution_receipt_summary("/workspace/proj")
+    assert result["state"] == "completed"
+    assert result["reported_executions"] == 1
+    assert result["receipt_ids"] == [cached[0]["receipt_id"]]
+
+
+def test_gradle_no_source_stays_unknown_without_reports_or_totals(monkeypatch):
+    record = gradle_execution(cached=False)
+    assessments = assessed_execution(*record)
+    validator = validator_for(monkeypatch, [record], assessments)
+    result = validator._test_execution_receipt_summary("/workspace/proj")
+    assert assessments[0]["typed_code"] == "falsifier_empty_delta_despite_success"
+    assert result["state"] == "unknown"
+    assert result["reported_executions"] is None

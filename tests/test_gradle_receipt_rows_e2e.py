@@ -204,6 +204,7 @@ class ReactorOrchestrator(ReceiptOrchestrator):
         tmp_path: Path,
         reports_on_disk=True,
         served_from_cache=False,
+        cached_task_outcome="FROM-CACHE",
     ):
         # A cache hit rewrites nothing: the reports are on disk on BOTH sides
         # of the bracket, byte-identical, and only the task stream's FROM-CACHE
@@ -212,7 +213,7 @@ class ReactorOrchestrator(ReceiptOrchestrator):
         super().__init__(
             snapshots=[before, reactor.snapshot() if reports_on_disk else ""],
             monitored_result={
-                "output": reactor.task_stream("FROM-CACHE" if served_from_cache else ""),
+                "output": reactor.task_stream(cached_task_outcome if served_from_cache else ""),
                 "exit_code": 0,
             },
             build_system="gradle",
@@ -1248,3 +1249,41 @@ def test_the_row_ingestion_is_runner_agnostic_so_no_downstream_change_was_needed
     assert gradle_executions["availability"] == maven_executions["availability"] == "available"
     assert gradle_executions["basis"] != maven_executions["basis"]
     assert gradle_executions["executed"] == 20
+
+
+def test_up_to_date_gradle_receipt_primary_assessment_is_met(tmp_path):
+    from build_requirements_fakes import complete_build_requirements_v1
+    from test_receipt_assessor import ABSENT, contract_for
+
+    from sag.agent.evidence_assessments import assess_receipt
+    from sag.agent.invocation_contracts import dispatch_contract
+    from sag.agent.invocation_receipts import active_receipt_run_id
+
+    reactor = GradleReactor(tmp_path / "container", [("", "test", GREEN_SUITE, "ProtocolTest")])
+    orch = ReactorOrchestrator(
+        reactor, tmp_path=tmp_path, served_from_cache=True, cached_task_outcome="UP-TO-DATE"
+    )
+    manifest = complete_build_requirements_v1(project_root=ROOT, build_system="gradle")
+    pins = {
+        "target_sha": TARGET_SHA,
+        "survey_fingerprint": manifest["survey"]["survey_fingerprint"],
+        "domain_id": ROOT,
+    }
+    contract = contract_for(
+        "test",
+        run_id=active_receipt_run_id(),
+        effective_tool="gradle",
+        expected_argv="--build-cache test",
+        config_fingerprint=ABSENT,
+        document_map_fingerprint=ABSENT,
+        fact_epoch=ABSENT,
+        **pins,
+    )
+    with dispatch_contract(contract):
+        GradleTool(orch).execute(tasks="test", working_directory=ROOT)
+    (receipt,) = receipts_written(orch.receipt_commands)
+    assert not receipt["report_delta"]["new"]
+    assert not receipt["report_delta"]["changed"]
+    assert len(receipt["report_delta"]["cached"]) == 1
+    primary = assess_receipt(contract, receipt, current_fingerprints=pins)
+    assert primary.typed_code == "expectation_met", primary.detail

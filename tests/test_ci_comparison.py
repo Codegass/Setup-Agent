@@ -711,3 +711,34 @@ def test_a_bare_mvn_fixed_task_is_matched_to_its_own_receipt(monkeypatch, args):
         record=run.target.record, raw_sha256=run.target.raw_sha256, execution_command="mvn -q"
     )
     assert receipt["receipt_id"] not in (compare(run, target=other).receipt_ids or ())
+
+
+def test_cached_gradle_reports_complete_the_ci_test_lane(monkeypatch):
+    from test_test_execution_completion import assessed_execution, gradle_execution
+
+    run = setup_run(execute_tests=0)
+    report = ROOT + "/build/test-results/test/TEST-a.xml"
+    run.fs.files[report] = XML
+    receipt, contract = gradle_execution(report_path=report)
+    receipt["report_delta"]["cached"][0]["sha256"] = hashlib.sha256(XML.encode()).hexdigest()
+    original_contract = run.validator._test_execution_contract
+    published = run.validator._current_scoped_receipts(ROOT)
+    assessments = run.validator._read_live_evidence_assessments()
+    monkeypatch.setattr(
+        run.validator, "_current_scoped_receipts", lambda _root: [*published, receipt]
+    )
+    monkeypatch.setattr(
+        run.validator,
+        "_read_live_evidence_assessments",
+        lambda: [*assessments, *assessed_execution(receipt, contract)],
+    )
+    monkeypatch.setattr(
+        run.validator,
+        "_test_execution_contract",
+        lambda item: contract if item is receipt else original_contract(item),
+    )
+
+    result = compare(run)
+    assert result.status == "evaluated", result
+    assert result.certificate.test_counts.reported == 1
+    assert result.certificate.test_steps.closure_fraction == "1/1"

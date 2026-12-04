@@ -817,3 +817,14 @@ def test_installing_the_right_major_does_not_prove_a_narrow_constraint(monkeypat
     assert outcome.mismatch
     assert not outcome.provisioned
     assert "postcondition failed" in outcome.narration
+
+
+@pytest.mark.parametrize("basis", ["ci-workflow", "marker-priority"])
+def test_manifest_accepts_known_test_system_basis(basis):
+    manifest = current_manifest(test_system_basis=basis)
+    assert validate_build_requirements_v1(manifest) == manifest
+
+
+def test_manifest_rejects_unknown_test_system_basis():
+    with pytest.raises(ValueError, match="test_system_basis"):
+        validate_build_requirements_v1(current_manifest(test_system_basis="other"))

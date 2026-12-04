@@ -1839,3 +1839,36 @@ def test_multiple_execution_faults_have_distinct_immutable_ids():
         item.payload() for item in first
     ]
     assert execute.files == original
+
+
+@pytest.mark.parametrize(
+    ("action", "cached", "expected"),
+    [
+        ("test", "report", "expectation_met"),
+        ("test", [], FALSIFIED),
+        ("test", "malformed", "expectation_unobserved"),
+        ("compile", "report", "expectation_met"),
+    ],
+)
+def test_gradle_report_assessment_respects_cached_bucket(action, cached, expected):
+    if cached == "report":
+        cached = wrote_reports(("/workspace/proj/build/test-results/test/TEST-a.xml",))["new"]
+    contract = contract_for(action, effective_tool="gradle", expected_argv=action)
+    receipt = receipt_for(
+        action=action,
+        tool="gradle",
+        argv=f"gradle {action}",
+        contract_id=contract["contract_id"],
+        contract_hash=contract["contract_hash"],
+        report_delta={"new": [], "changed": [], "cached": cached},
+    )
+    result = assess_receipt(contract, receipt, current_fingerprints=CURRENT)
+    assert result.typed_code == expected
+
+
+def test_cached_artifact_bucket_cannot_satisfy_a_compile():
+    receipt = receipt_for(
+        action="compile", artifact_delta={"new": [], "changed": [], "cached": [{}]}
+    )
+    result = assess_receipt(contract_for("compile"), receipt, current_fingerprints=CURRENT)
+    assert result.typed_code == FALSIFIED
