@@ -247,6 +247,7 @@ header.g {
   position: relative;
   width: 100%;
   max-width: 560px;
+  container-type: inline-size;
 }
 
 #hero-figure,
@@ -256,18 +257,66 @@ header.g {
   height: auto;
 }
 
-/* Task 3 fills this and lays it over the figure. */
+/* The character version of the figure (cli-figure.txt, 42 lines of at most
+   70 columns), laid over the picture during the intro. A monospace glyph is
+   0.6em wide, so 70 columns take 42em: one em per 1/44 of the stage width
+   fits the columns, and 42 lines at line-height 1 fit the square figure. */
 .hero-ascii {
   position: absolute;
   inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   margin: 0;
   overflow: hidden;
   pointer-events: none;
   font-family: var(--mono);
-  color: var(--robe);
+  font-size: 12px;
+  font-size: calc(100cqi / 44);
+  line-height: 1;
+  white-space: pre;
+  color: var(--lilac);
 }
 
 .hero-ascii[hidden] { display: none; }
+
+.hero-cursor {
+  display: inline-block;
+  width: 0.6em;
+  height: 1.1em;
+  margin-left: 2px;
+  background: var(--ink);
+  vertical-align: text-bottom;
+  animation: blink 1s step-end infinite;
+}
+
+/* Intro start states. Scoped to .js (set by the inline head script) and to
+   screens without reduced motion, so no-JS, reduced-motion and print show the
+   finished hero. brand.js steps through intro-fade, intro-title and
+   intro-type, and intro-done (also its fallback) releases every state. */
+@media screen and (prefers-reduced-motion: no-preference) {
+  .js:not(.intro-done) #hero-figure { opacity: 0; }
+  .js.intro-fade #hero-figure {
+    opacity: 1;
+    transition: opacity var(--intro-crossfade, 400ms) ease;
+  }
+  .js.intro-fade .hero-ascii {
+    opacity: 0;
+    transition: opacity var(--intro-crossfade, 400ms) ease;
+  }
+
+  .js:not(.intro-done) .hero-title .italic { clip-path: inset(0 100% 0 0); }
+  .js.intro-title .hero-title .italic {
+    animation: hero-write var(--intro-title, 500ms) ease-out forwards;
+  }
+
+  .js:not(.intro-done):not(.intro-type) #hero-cmd { visibility: hidden; }
+}
+
+@keyframes hero-write {
+  from { clip-path: inset(0 100% 0 0); }
+  to { clip-path: inset(0 0 0 0); }
+}
 
 /* ============================================================
    GET STARTED
@@ -1394,11 +1443,57 @@ header.g {
 .footer a:hover { opacity: 0.7; }
 
 /* ============================================================
+   SCROLL REVEAL AND CRATER MARGIN
+   ============================================================ */
+
+/* Sections after Get started rise in once as they enter the viewport
+   (brand.js adds .in). Only with JS, on screen, and without reduced motion. */
+@media screen and (prefers-reduced-motion: no-preference) {
+  .js .reveal {
+    transition: opacity 400ms ease, transform 400ms ease;
+  }
+
+  .js .reveal:not(.in) {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+
+/* The crater pattern sits fixed in the right margin and drifts up slowly
+   as the page scrolls (brand.js sets the transform). */
+.crater-margin {
+  position: fixed;
+  right: 0;
+  bottom: 6vh;
+  z-index: 1;
+  width: clamp(220px, 24vw, 380px);
+  overflow: hidden;
+  opacity: 0.12;
+  pointer-events: none;
+}
+
+.crater-margin img {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crater-margin { transform: none !important; }
+}
+
+@media print {
+  .crater-margin { display: none; }
+}
+
+/* ============================================================
    RESPONSIVE
    ============================================================ */
 
 @media (max-width: 900px) {
   main { padding: 0 16px; }
+
+  .crater-margin { display: none; }
 
   .g:has(> .gc:nth-child(5)),
   .g:has(> .gc:nth-child(6)) {
