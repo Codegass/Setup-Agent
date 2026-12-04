@@ -1,23 +1,31 @@
-@import url('https://fonts.googleapis.com/css2?family=Space+Mono:wght@400;700&family=Playfair+Display:wght@400;700;900&family=Inter:wght@300;400;500&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=STIX+Two+Text:ital,wght@0,400;1,400&family=Source+Code+Pro:wght@400;600&family=Inter:wght@300;400;500&display=swap');
 
 /* === RESET === */
 *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
 
 /* === THEME VARIABLES === */
 :root {
-  --bg: #ffffff;
-  --bg-subtle: #f8fafc;
-  --fg: #1a1a2e;
-  --fg-dim: #4a4a6a;
-  --fg-faint: #8a8aa8;
-  --accent: #2563eb;
-  --accent-light: #3b82f6;
-  --accent-pale: #dbeafe;
-  --accent-bg: #eff6ff;
-  --border: rgba(26, 26, 46, 0.12);
-  --border-light: rgba(26, 26, 46, 0.06);
-  --mono: 'Space Mono', monospace;
-  --display: 'Playfair Display', Georgia, serif;
+  /* moonstep brand palette */
+  --paper: #F7F2E8;
+  --ink: #261D35;
+  --iris: #544083;
+  --lilac: #C5B4D7;
+  --amber: #F4A458;
+  --robe: #FFF6E7;
+
+  --bg: var(--paper);
+  --bg-subtle: var(--robe);
+  --fg: var(--ink);
+  --fg-dim: #4A4059;   /* 8.68:1 on paper */
+  --fg-faint: #6A5F7A; /* 5.33:1 on paper */
+  --accent: var(--iris);
+  --accent-light: #7660A6;
+  --accent-pale: var(--lilac);
+  --accent-bg: #ECE4EE;
+  --border: rgba(38, 29, 53, 0.14);
+  --border-light: rgba(38, 29, 53, 0.07);
+  --mono: 'Source Code Pro', ui-monospace, monospace;
+  --display: 'STIX Two Text', Georgia, serif;
   --sans: 'Inter', system-ui, sans-serif;
 }
 
