@@ -1007,9 +1007,10 @@ header.g {
 
 .arch-tab:hover { color: var(--fg-dim); }
 
-/* The version switch and the panel tabs are radio inputs, hidden but
-   focusable, with their labels as the visible controls. Each group's first
-   radio is checked in the markup, so the page needs no JavaScript. */
+/* The version switch and the panel tabs are named radio groups: each radio
+   is hidden but focusable and sits right before its label, the visible
+   control. Each group's first radio is checked in the markup, so the page
+   needs no JavaScript. */
 .vh-radio {
   position: absolute;
   width: 1px;
@@ -1023,12 +1024,9 @@ header.g {
 }
 
 /* Page-wide version alternates (.v-040 / .v-030): the Architecture views,
-   the Get started intro and the first Features card. The plain rule keeps
-   0.3.0 hidden in a browser without :has, so it shows the 0.4.0 copy only.
-   Each reveal is its own rule: an unsupported :has would void a list. */
+   the Get started intro and the design Features cards. The plain rule keeps
+   0.3.0 hidden in a browser without :has, so it shows the 0.4.0 copy only. */
 .v-030 { display: none; }
-#ver-030:checked ~ .v-030 { display: block; }
-#ver-030:checked ~ .v-040 { display: none; }
 body:has(#ver-030:checked) .v-030 { display: block; }
 body:has(#ver-030:checked) .v-040 { display: none; }
 
@@ -1063,18 +1061,16 @@ body:has(#ver-030:checked) .v-040 { display: none; }
   transition: color 0.2s, background 0.2s;
 }
 
-.ver-opt + .ver-opt { border-left: none; }
+.ver-opt ~ .ver-opt { border-left: none; }
 .ver-opt:hover { color: var(--fg); }
 
-#ver-040:checked ~ .ver-switch label[for="ver-040"],
-#ver-030:checked ~ .ver-switch label[for="ver-030"] {
+.ver-switch .vh-radio:checked + .ver-opt {
   color: var(--paper);
   background: var(--iris);
   border-color: var(--iris);
 }
 
-#ver-040:focus-visible ~ .ver-switch label[for="ver-040"],
-#ver-030:focus-visible ~ .ver-switch label[for="ver-030"] {
+.ver-switch .vh-radio:focus-visible + .ver-opt {
   outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
@@ -1089,40 +1085,39 @@ body:has(#ver-030:checked) .v-040 { display: none; }
 
 .arch-view .arch-tabs { margin-top: 20px; }
 
-#a4-overview:checked ~ .arch-tabs label[for="a4-overview"],
-#a4-advisor:checked ~ .arch-tabs label[for="a4-advisor"],
-#a4-docker:checked ~ .arch-tabs label[for="a4-docker"],
-#a4-record:checked ~ .arch-tabs label[for="a4-record"],
-#a3-overview:checked ~ .arch-tabs label[for="a3-overview"],
-#a3-dual:checked ~ .arch-tabs label[for="a3-dual"],
-#a3-docker:checked ~ .arch-tabs label[for="a3-docker"],
-#a3-verify:checked ~ .arch-tabs label[for="a3-verify"] {
+.arch-tabs .vh-radio:checked + .arch-tab {
   color: var(--accent);
   border-bottom-color: var(--accent);
 }
 
-#a4-overview:focus-visible ~ .arch-tabs label[for="a4-overview"],
-#a4-advisor:focus-visible ~ .arch-tabs label[for="a4-advisor"],
-#a4-docker:focus-visible ~ .arch-tabs label[for="a4-docker"],
-#a4-record:focus-visible ~ .arch-tabs label[for="a4-record"],
-#a3-overview:focus-visible ~ .arch-tabs label[for="a3-overview"],
-#a3-dual:focus-visible ~ .arch-tabs label[for="a3-dual"],
-#a3-docker:focus-visible ~ .arch-tabs label[for="a3-docker"],
-#a3-verify:focus-visible ~ .arch-tabs label[for="a3-verify"] {
+.arch-tabs .vh-radio:focus-visible + .arch-tab {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
 
+/* Each view's overview shows by a plain rule, so it stays up without :has;
+   the other panels show when their radio is checked. */
 .arch-panel { display: none; padding: 32px 0; animation: fadeUp 0.3s ease; }
 
-#a4-overview:checked ~ #p4-overview,
-#a4-advisor:checked ~ #p4-advisor,
-#a4-docker:checked ~ #p4-docker,
-#a4-record:checked ~ #p4-record,
-#a3-overview:checked ~ #p-overview,
-#a3-dual:checked ~ #p-dual,
-#a3-docker:checked ~ #p-docker,
-#a3-verify:checked ~ #p-verify { display: block; }
+#p4-overview, #p-overview { display: block; }
+
+.arch-tabs:has(#a4-overview:not(:checked)) ~ #p4-overview,
+.arch-tabs:has(#a3-overview:not(:checked)) ~ #p-overview { display: none; }
+
+.arch-tabs:has(#a4-advisor:checked) ~ #p4-advisor,
+.arch-tabs:has(#a4-docker:checked) ~ #p4-docker,
+.arch-tabs:has(#a4-record:checked) ~ #p4-record,
+.arch-tabs:has(#a3-dual:checked) ~ #p-dual,
+.arch-tabs:has(#a3-docker:checked) ~ #p-docker,
+.arch-tabs:has(#a3-verify:checked) ~ #p-verify { display: block; }
+
+/* Without :has the controls cannot switch anything: hide them and stack
+   every 0.4.0 panel instead. */
+@supports not selector(:has(*)) {
+  .ver-switch,
+  .arch-view .arch-tabs { display: none; }
+  .arch-view .arch-panel { display: block; }
+}
 
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(8px); }
@@ -1328,6 +1323,10 @@ body:has(#ver-030:checked) .v-040 { display: none; }
 .dia-box h5.dia-file { text-transform: none; letter-spacing: 0.04em; }
 .dia-bidi-mid { margin: 16px 0; }
 
+/* Bidi arrows point sideways while the boxes sit side by side and turn
+   vertical when they stack (640px and below). */
+.dir-v { display: none; }
+
 .dia-bidi-wrap .dia-bidi-item {
   max-width: 150px;
   justify-content: center;
@@ -1424,6 +1423,8 @@ body:has(#ver-030:checked) .v-040 { display: none; }
   }
   .dia-bidi-wrap .dia-bidi-item { max-width: none; }
   .dia-bidi-wrap .dia-bidi-mid { margin: 0; }
+  .dir-h { display: none; }
+  .dir-v { display: inline; }
 }
 
 @media (max-width: 440px) {
@@ -1746,14 +1747,7 @@ body:has(#ver-030:checked) .v-040 { display: none; }
     line-height: 1.3;
     word-break: break-word;
   }
-  #a4-overview:checked ~ .arch-tabs label[for="a4-overview"],
-  #a4-advisor:checked ~ .arch-tabs label[for="a4-advisor"],
-  #a4-docker:checked ~ .arch-tabs label[for="a4-docker"],
-  #a4-record:checked ~ .arch-tabs label[for="a4-record"],
-  #a3-overview:checked ~ .arch-tabs label[for="a3-overview"],
-  #a3-dual:checked ~ .arch-tabs label[for="a3-dual"],
-  #a3-docker:checked ~ .arch-tabs label[for="a3-docker"],
-  #a3-verify:checked ~ .arch-tabs label[for="a3-verify"] {
+  .arch-tabs .vh-radio:checked + .arch-tab {
     border-bottom-width: 2px;
   }
   /* Reduce outer horizontal padding on phone so content uses more width */
