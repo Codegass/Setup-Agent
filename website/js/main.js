@@ -62,7 +62,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
 var TERMINAL_LINES = [
   // User types the command
-  { text: '$ sag project https://github.com/apache/commons-cli.git', cls: 'p', type: 'cmd',    delay: 500 },
+  { text: '$ uv run sag project https://github.com/apache/commons-cli.git', cls: 'p', type: 'cmd', delay: 500 },
 
   // Phase 1 — clone + analyze (~3s of "work")
   { text: '───────────────────────────────────────────',              cls: 'd', type: 'output', delay: 400 },
