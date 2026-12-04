@@ -4,8 +4,9 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <script>
-  // Motion start states are scoped to .js. If js/brand.js has not run within
-  // 3s (blocked, failed, very slow), fall back to the no-JS page as written.
+  // Motion start states are scoped to .js. If js/brand.js has not started the
+  // intro within 3s (blocked, failed, very slow), fall back to the no-JS page
+  // as written.
   (function (d) {
     d.className = d.className.replace(/\bno-js\b/, 'js');
     setTimeout(function () { if (!window.sagMotion) d.className = d.className.replace(/\bjs\b/, 'no-js'); }, 3000);
@@ -17,6 +18,7 @@
 <link rel="icon" type="image/x-icon" href="assets/brand/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="assets/brand/app-180.png">
 <meta property="og:type" content="website">
+<meta property="og:site_name" content="SAG — Setup Agent">
 <meta property="og:title" content="SAG — Setup Agent | Autonomous Java Project Configuration">
 <meta property="og:description" content="An open-source dual-model LLM agent for autonomous end-to-end Java project configuration. ICSE-NIER '26.">
 <meta property="og:url" content="https://www.setupagent.work/">
@@ -28,6 +30,7 @@
 <meta name="twitter:title" content="SAG — Setup Agent | Autonomous Java Project Configuration">
 <meta name="twitter:description" content="An open-source dual-model LLM agent for autonomous end-to-end Java project configuration. ICSE-NIER '26.">
 <meta name="twitter:image" content="https://www.setupagent.work/assets/brand/share-card.png">
+<meta name="twitter:image:alt" content="SAG, Setup Agent: a robed figure climbing a lunar crater with a staff">
 <meta name="theme-color" content="#F7F2E8">
 <link rel="stylesheet" href="css/style.css">
 </head>
@@ -65,7 +68,7 @@
     <div class="hero-stage">
       <picture id="hero-figure">
         <source media="(max-width: 640px)" srcset="assets/brand/figure-mobile-780.webp" width="780" height="780">
-        <img src="assets/brand/figure-560.webp" srcset="assets/brand/figure-560.webp 560w, assets/brand/figure-1120.webp 1120w" sizes="(max-width: 900px) 40vw, 560px" alt="A young climber with a staff stepping over a moon crater" width="560" height="560" fetchpriority="high">
+        <img src="assets/brand/figure-560.webp" srcset="assets/brand/figure-560.webp 560w, assets/brand/figure-1120.webp 1120w" sizes="(max-width: 1333px) calc(36vw - 20px), 480px" alt="A young climber with a staff stepping over a moon crater" width="560" height="560" fetchpriority="high">
       </picture>
       <pre id="hero-ascii" class="hero-ascii" aria-hidden="true" hidden></pre>
     </div>
@@ -518,7 +521,7 @@
 </div>
 
 <!-- TEAM -->
-<div class="g tone-iris reveal">
+<div id="team" class="g tone-iris reveal">
   <div class="gc col-full section-label">
     <small>Authors &middot; Stevens Institute of Technology</small>
   </div>

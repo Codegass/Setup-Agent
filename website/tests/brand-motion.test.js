@@ -74,3 +74,53 @@ test('reduced motion has no timeline', () => {
   assert.equal(t.titleMs, 0);
   assert.equal(t.typeMs, 0);
 });
+
+// Walks style.css by brace counting and returns every style rule with the
+// at-rule preludes (e.g. `@media ...`) it sits inside.
+function cssRules(source) {
+  const css = source.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [];
+  const stack = [];
+  let preludeStart = 0;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if (ch === '{') {
+      stack.push({ prelude: css.slice(preludeStart, i).trim(), bodyStart: i + 1 });
+      preludeStart = i + 1;
+    } else if (ch === '}') {
+      const block = stack.pop();
+      assert.ok(block, `unbalanced "}" at offset ${i}`);
+      if (!block.prelude.startsWith('@')) {
+        rules.push({
+          selector: block.prelude,
+          body: css.slice(block.bodyStart, i),
+          parents: stack.map((b) => b.prelude),
+        });
+      }
+      preludeStart = i + 1;
+    } else if (ch === ';' && (!stack.length || stack[stack.length - 1].prelude.startsWith('@'))) {
+      preludeStart = i + 1; // end of an at-statement such as @import
+    }
+  }
+  assert.equal(stack.length, 0, 'unbalanced "{" in style.css');
+  return rules;
+}
+
+test('every .js hidden start state waits for no-preference motion', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'css', 'style.css'), 'utf8');
+  const MOTION = '@media screen and (prefers-reduced-motion: no-preference)';
+  const HIDDEN = [
+    /(^|;)\s*opacity:\s*0\s*(;|$)/,
+    /clip-path:\s*inset\(\s*0\s+100%/,
+    /visibility:\s*hidden/,
+  ];
+  const hidden = cssRules(css).filter((r) =>
+    r.selector.split(',').some((s) => s.trim().startsWith('.js')) &&
+    HIDDEN.some((re) => re.test(r.body.trim())));
+
+  assert.ok(hidden.length >= 4, `found only ${hidden.length} .js start states`);
+  for (const rule of hidden) {
+    assert.ok(rule.parents.includes(MOTION),
+      `"${rule.selector}" hides content outside ${MOTION}`);
+  }
+});
