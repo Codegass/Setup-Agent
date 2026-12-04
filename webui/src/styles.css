@@ -105,7 +105,7 @@
   --status-failed: oklch(0.5 0.15 33);        /* brick */
   --status-failed-soft: oklch(0.95 0.025 35);
   --status-failed-border: oklch(0.86 0.06 35);
-  --status-attention: oklch(0.52 0.11 75);    /* deep ochre, far below amber */
+  --status-attention: oklch(0.5 0.11 75);     /* deep ochre, far below amber */
   --status-attention-soft: oklch(0.95 0.04 85);
   --status-attention-border: oklch(0.86 0.075 82);
 
@@ -153,7 +153,9 @@
 
   /* Dark status palette: the light soft tints are near-white (oklch ~0.95) and
      unreadable as row/badge backgrounds under dark-mode light text.
-     Attention stays a deep ochre (L 0.632) so it is never read as amber. */
+     Attention is a muted mustard: light enough to read on every dark surface,
+     and kept apart from amber by hue (~24deg) and OKLab distance, not by
+     lightness, which would push it below AA on muted and accent. */
   --status-idle: oklch(0.76 0.016 300);
   --status-idle-soft: oklch(0.3 0.02 300);
   --status-idle-border: oklch(0.42 0.025 300);
@@ -166,9 +168,9 @@
   --status-failed: oklch(0.72 0.13 33);
   --status-failed-soft: oklch(0.3 0.06 33);
   --status-failed-border: oklch(0.45 0.09 33);
-  --status-attention: oklch(0.632 0.12 78);
-  --status-attention-soft: oklch(0.24 0.035 75);
-  --status-attention-border: oklch(0.42 0.07 78);
+  --status-attention: oklch(0.71 0.11 86);
+  --status-attention-soft: oklch(0.24 0.035 84);
+  --status-attention-border: oklch(0.42 0.07 86);
 }
 
 

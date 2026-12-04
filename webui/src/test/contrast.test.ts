@@ -3,7 +3,7 @@ import { resolve } from "node:path"
 
 import { describe, expect, it } from "vitest"
 
-import { contrast, readTokens, toOklch } from "./color"
+import { contrast, deltaEOk, readTokens, toOklch } from "./color"
 
 const css = readFileSync(resolve(__dirname, "../styles.css"), "utf-8")
 
@@ -39,9 +39,18 @@ describe.each([":root", ".dark"] as const)("%s colours", (selector) => {
     expect(ratio("primary-foreground", "primary")).toBeGreaterThanOrEqual(4.5)
   })
 
-  it.each(statuses)("status-%s reads on its soft tint and on card", (s) => {
-    expect(ratio(`status-${s}`, `status-${s}-soft`)).toBeGreaterThanOrEqual(4.5)
-    expect(ratio(`status-${s}`, "card")).toBeGreaterThanOrEqual(4.5)
+  // Status text sits on cards, on muted and accent rows (hover, selection),
+  // on its own soft tint, and on the rail's muted/40 wash over a card.
+  it.each(statuses.flatMap((s) => ["card", "muted", "accent", `status-${s}-soft`].map((bg) => [s, bg])))(
+    "status-%s reads on %s",
+    (s, bg) => {
+      expect(ratio(`status-${s}`, bg)).toBeGreaterThanOrEqual(4.5)
+    },
+  )
+
+  it.each(statuses)("status-%s reads on muted/40 over card", (s) => {
+    const wash = t.muted.replace(/\)$/, " / 40%)")
+    expect(contrast(t[`status-${s}`], wash, t.card)).toBeGreaterThanOrEqual(4.5)
   })
 
   it("advisor reads on advisor-soft", () => {
@@ -62,11 +71,22 @@ describe.each([":root", ".dark"] as const)("%s colours", (selector) => {
     }
   })
 
-  it("attention is a deep ochre, well apart from amber in lightness", () => {
-    const [attentionL] = toOklch(t["status-attention"])
-    const [amberL] = toOklch(palette.amber)
-    expect(Math.abs(attentionL - amberL)).toBeGreaterThanOrEqual(0.15)
-  })
+  if (selector === ":root") {
+    it("attention is a deep ochre, well apart from amber in lightness", () => {
+      const [attentionL] = toOklch(t["status-attention"])
+      const [amberL] = toOklch(palette.amber)
+      expect(Math.abs(attentionL - amberL)).toBeGreaterThanOrEqual(0.15)
+    })
+  } else {
+    // On a dark surface a 0.15 lightness gap would pin attention to the AA
+    // floor, so dark mode keeps it apart from amber by colour distance and hue.
+    it("attention is a mustard well apart from amber in OKLab and hue", () => {
+      const [, , attentionH] = toOklch(t["status-attention"])
+      const [, , amberH] = toOklch(palette.amber)
+      expect(deltaEOk(t["status-attention"], palette.amber)).toBeGreaterThanOrEqual(0.08)
+      expect(hueGap(attentionH, amberH)).toBeGreaterThanOrEqual(12)
+    })
+  }
 
   it("running sits on a different hue from primary", () => {
     const [, , runningH] = toOklch(t["status-running"])

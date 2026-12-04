@@ -58,12 +58,24 @@ export function parseColor(css: string): Rgba {
   throw new Error(`Unsupported colour: ${css}`)
 }
 
+/** OKLab lightness and a/b axes of an opaque colour, as painted (clipped to sRGB). */
+export function toOklab(css: string): [number, number, number] {
+  const [r, g, b] = parseColor(css)
+  return linearSrgbToOklab(toLinear(r), toLinear(g), toLinear(b))
+}
+
 /** OKLCH lightness, chroma and hue (degrees) of an opaque colour. */
 export function toOklch(css: string): [number, number, number] {
-  const [r, g, b] = parseColor(css)
-  const [L, a, bb] = linearSrgbToOklab(toLinear(r), toLinear(g), toLinear(b))
+  const [L, a, bb] = toOklab(css)
   const hue = ((Math.atan2(bb, a) * 180) / Math.PI + 360) % 360
   return [L, Math.hypot(a, bb), hue]
+}
+
+/** Euclidean distance between two opaque colours in OKLab (ΔE_ok). */
+export function deltaEOk(x: string, y: string): number {
+  const [L1, a1, b1] = toOklab(x)
+  const [L2, a2, b2] = toOklab(y)
+  return Math.hypot(L1 - L2, a1 - a2, b1 - b2)
 }
 
 function over(top: Rgba, base: Rgba): Rgba {
