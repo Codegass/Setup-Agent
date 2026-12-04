@@ -30,4 +30,11 @@ describe("global shadcn styles", () => {
       expect(css).toContain(token)
     }
   })
+
+  it("defines the display and mono font tokens", () => {
+    const css = readFileSync(stylesPath, "utf-8")
+
+    expect(css).toContain('--font-display: "STIX Two Text"')
+    expect(css).toContain('--font-mono: "Source Code Pro Variable"')
+  })
 })
