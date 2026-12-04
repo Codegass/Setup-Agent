@@ -49,3 +49,15 @@ test('brand assets exist and figures stay small', () => {
     .reduce((n, f) => n + fs.statSync(path.join(root, 'assets', 'brand', f)).size, 0);
   assert.ok(total <= 300 * 1024, `figures total ${total} bytes`);
 });
+
+test('the old banner is gone', () => {
+  assert.ok(!css.includes('banner2.webp'), 'style.css still uses banner2.webp');
+  assert.ok(!html.includes('banner2.webp'), 'index.html still uses banner2.webp');
+});
+
+test('no old blues outside :root', () => {
+  const rest = css.replace(/:root\s*\{[^}]*\}/, '').toLowerCase();
+  for (const old of ['#2563eb', '#3b82f6', '#dbeafe', '#eff6ff', '#94a3b8']) {
+    assert.ok(!rest.includes(old), `${old} should be gone`);
+  }
+});
