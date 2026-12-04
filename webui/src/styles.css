@@ -192,6 +192,21 @@
 /* Reduced-motion: collapse every transition and animation to a near-instant
    crossfade. Progress indicators (the refresh spinner, status-dot ping) keep a
    single slow loop so "in progress" still reads, without the strobing pulse. */
+@keyframes fade-rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.motion-enter {
+  animation: fade-rise-in 0.2s ease-out;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

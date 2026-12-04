@@ -16,6 +16,7 @@ import {
 import { Tooltip } from "@/components/ui/tooltip"
 import { formatAgo } from "@/lib/relativeTime"
 import { readStored, writeStored } from "@/lib/safeStorage"
+import { useCountUp } from "@/lib/motion"
 import { cn } from "@/lib/utils"
 
 import { needsAttention, sortByAttentionFirst } from "./dashboardAttention"
@@ -63,6 +64,8 @@ const COMMAND_TONE: Record<string, string> = {
  * task and CI inputs do not leave placeholders when they were not supplied.
  */
 function ResultStrip({ result }: { result: WorkspaceResult | null | undefined }) {
+  const passed = useCountUp(result?.tests?.passed ?? 0)
+  const executed = useCountUp(result?.tests?.executed ?? 0)
   if (!result) {
     return (
       <span className="shrink-0 font-mono text-[11px] text-muted-foreground">no result</span>
@@ -88,7 +91,7 @@ function ResultStrip({ result }: { result: WorkspaceResult | null | undefined })
         </span>
       ) : null}
       <span className="text-muted-foreground" title="Tests passed of tests executed">
-        {tests ? `${tests.passed.toLocaleString()}/${tests.executed.toLocaleString()}` : "—"}
+        {tests ? `${passed.toLocaleString()}/${executed.toLocaleString()}` : "—"}
       </span>
       {red > 0 ? (
         <span className="text-status-failed" title="Tests that failed or errored">

@@ -23,12 +23,22 @@ describe("common components", () => {
     expect(screen.getByText("—")).toBeInTheDocument()
   })
 
-  it("renders pass, fail, and total counts for a populated test bar", () => {
+  it("renders pass, fail, and total counts for a populated test bar", async () => {
     render(<TestBar pass={7} fail={2} total={10} />)
 
-    expect(screen.getByText("7")).toBeInTheDocument()
-    expect(screen.getByText("/ 2")).toBeInTheDocument()
-    expect(screen.getByText("· 10")).toBeInTheDocument()
+    expect(await screen.findByText("7")).toBeInTheDocument()
+    expect(await screen.findByText("/ 2")).toBeInTheDocument()
+    expect(await screen.findByText("· 10")).toBeInTheDocument()
+  })
+
+  it("labels a test bar with its final values from the first render", () => {
+    render(<TestBar pass={7} fail={1} total={8} />)
+
+    const bar = screen.getByLabelText("7 passed, 1 failed, 8 total")
+    expect(bar).toHaveAttribute("aria-label", "7 passed, 1 failed, 8 total")
+    for (const fill of Array.from(bar.children)) {
+      expect(fill).toHaveClass("transition-[width]")
+    }
   })
 
   it("renders tabs as plain buttons without tab ARIA semantics", () => {

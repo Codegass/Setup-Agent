@@ -143,7 +143,7 @@ export function DetailPane({
         </div>
 
         <main className="min-h-[calc(100%-3rem)] px-5 py-6 sm:px-7">
-          <div className="mx-auto max-w-[1000px]">
+          <div className="motion-enter mx-auto max-w-[1000px]" key={active}>
             <TabBody detail={detail} onOpenFlow={() => openTab("flow")} onSubmitTask={onSubmitTask} tabId={active} />
           </div>
         </main>
