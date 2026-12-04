@@ -23,6 +23,8 @@ import { Card } from "@/components/common/Card"
 import { isLiveSessionStatus } from "@/components/common/status"
 import { NavBar } from "@/components/NavBar"
 import { Tooltip } from "@/components/ui/tooltip"
+import { FigureDraw } from "@/components/brand/FigureDraw"
+import { CLI_FIGURE_LINES } from "@/components/brand/ascii"
 import { LaunchSetupsDialog } from "@/components/launch/LaunchSetupsDialog"
 import { RailSkeleton } from "@/pages/RailSkeleton"
 import { WorkspaceRail } from "@/pages/WorkspaceRail"
@@ -357,7 +359,9 @@ export function App() {
         <NavBar dark={dark} running={running} onToggleTheme={() => setDark((v) => !v)} system={system} />
 
         <div className="min-h-0 flex-1 overflow-hidden">
-        {!dashboard && !loading && dashboardError ? (
+        {loading && !dashboard ? (
+          <FigureDraw lines={CLI_FIGURE_LINES} />
+        ) : !dashboard && !loading && dashboardError ? (
           <div className="p-6">
             <Card className="max-w-xl p-5">
               <div className="text-[15px] font-semibold text-foreground">Dashboard unavailable</div>

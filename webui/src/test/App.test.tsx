@@ -158,6 +158,23 @@ describe("App", () => {
     expect(screen.getByText(/docker 27\.1\.1/i)).toBeInTheDocument()
   })
 
+  it("yields to the dashboard as soon as it arrives", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input)
+      if (url === "/api/project-launches") return Promise.resolve(jsonResponse(emptyLaunchQueue))
+      if (url.startsWith("/api/sessions/")) return Promise.resolve(jsonResponse(sessionDetail))
+      return Promise.resolve(jsonResponse(dashboard))
+    })
+
+    const { container } = render(<App />)
+    expect(container.querySelector("main pre[aria-hidden]")).not.toBeNull()
+
+    expect(
+      (await screen.findAllByRole("button", { name: /apache\/commons-cli/i })).length,
+    ).toBeGreaterThan(0)
+    expect(container.querySelector("main pre[aria-hidden]")).toBeNull()
+  })
+
   it("exposes a workspace-rail toggle that opens and closes the drawer", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
       const url = String(input)
