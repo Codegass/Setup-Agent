@@ -101,7 +101,7 @@ function initTerminalAnimation() {
   var pre = document.getElementById('demo-pre');
   if (!pre) return;
   pre.textContent = '';
-  runTerminal(pre);
+  runTerminal(pre, initMiniWorkbench(document, window));
 }
 
 // Cursor helpers
@@ -135,8 +135,17 @@ function syncTerminalViewport(pre) {
   scrollToBottom(pre);
 }
 
-function runTerminal(pre) {
+// `hooks` (optional) follows the script: onReset() before the first line and
+// on every restart, onStep(index, entry) right after each line is on screen
+// (a command once it is fully typed). Anything kept in step with the terminal
+// listens here rather than running a clock of its own.
+function runTerminal(pre, hooks) {
   var lineIndex = 0;
+  hooks = hooks || {};
+  function reset() { if (hooks.onReset) hooks.onReset(); }
+  function shown(index, entry) { if (hooks.onStep) hooks.onStep(index, entry); }
+
+  reset();
   addCursor(pre);
 
   function nextLine() {
@@ -145,13 +154,15 @@ function runTerminal(pre) {
       setTimeout(function() {
         pre.innerHTML = '';
         lineIndex = 0;
+        reset();
         addCursor(pre);
         nextLine();
       }, RESTART_DELAY);
       return;
     }
 
-    var entry = TERMINAL_LINES[lineIndex];
+    var index = lineIndex;
+    var entry = TERMINAL_LINES[index];
     lineIndex++;
 
     if (entry.type === 'pause') {
@@ -161,6 +172,7 @@ function runTerminal(pre) {
         appendBlankLine(pre);
         addCursor(pre);
         syncTerminalViewport(pre);
+        shown(index, entry);
         nextLine();
       }, entry.delay);
       return;
@@ -169,12 +181,16 @@ function runTerminal(pre) {
     // Wait the delay BEFORE rendering (simulates work)
     setTimeout(function() {
       if (entry.type === 'cmd') {
-        typeCommand(pre, entry, nextLine);
+        typeCommand(pre, entry, function() {
+          shown(index, entry);
+          nextLine();
+        });
       } else {
         removeCursor(pre);
         appendLine(pre, entry);
         addCursor(pre);
         syncTerminalViewport(pre);
+        shown(index, entry);
         nextLine();
       }
     }, entry.delay);
@@ -233,9 +249,171 @@ function appendBlankLine(pre) {
   pre.appendChild(row);
 }
 
+// ── Mini Workbench beside the terminal ─────────────────────────────
+//
+// The same run as the Web UI shows it. index.html holds the finished run;
+// with JS and motion allowed the panel follows the terminal through
+// runTerminal's hooks, so the two can never drift apart.
+
+// What each line of the script means for the Workbench, found by its text
+// (never by its position, so lines can be added or moved freely).
+var WORKBENCH_MARKERS = {
+  start: /^\$ uv run sag project\b/,
+  deps: /✓ dependencies resolved\b/,
+  build: /\bBUILD SUCCESS\b/,
+  tests: /\btests:\s*(\d+)\s+passed,\s*(\d+)\s+failed\b/,
+  done: /✓ Setup completed\b/,
+};
+
+// The Workbench state after the given terminal lines (their text) are shown.
+function workbenchState(texts) {
+  var s = { status: 'idle', deps: 'waiting', build: 'waiting', tests: 'waiting', passed: 0, total: 0 };
+  texts.forEach(function(text) {
+    var m = WORKBENCH_MARKERS;
+    var counts = m.tests.exec(text);
+    if (m.start.test(text)) {
+      s.status = 'running';
+      s.deps = 'running';
+    } else if (m.deps.test(text)) {
+      s.deps = 'done';
+      s.build = 'running';
+    } else if (m.build.test(text)) {
+      s.build = 'success';
+      s.tests = 'running';
+    } else if (counts) {
+      s.tests = 'passed';
+      s.passed = Number(counts[1]);
+      s.total = s.passed + Number(counts[2]);
+    } else if (m.done.test(text)) {
+      s.status = 'success';
+    }
+  });
+  return s;
+}
+
+// One step of the Workbench's crater strip: every ramp character moves up or
+// down one density step in a repeating three-step wave (as CraterStrip does).
+var WORKBENCH_DENSITY = ' .:-=+*#%@';
+function shiftDensity(line, phase) {
+  var out = '';
+  for (var i = 0; i < line.length; i++) {
+    var at = WORKBENCH_DENSITY.indexOf(line[i]);
+    if (at <= 0) {
+      out += line[i];
+      continue;
+    }
+    var step = ((phase + i) % 3 + 3) % 3 - 1;
+    out += WORKBENCH_DENSITY[Math.min(9, Math.max(1, at + step))];
+  }
+  return out;
+}
+
+var WORKBENCH_TEXT = {
+  status: { idle: 'Queued', running: 'Running', success: 'Success' },
+  deps: { waiting: 'waiting', running: 'resolving', done: 'resolved' },
+  build: { waiting: 'waiting', running: 'building', success: 'success' },
+  tests: { waiting: 'waiting', running: 'running', passed: 'passed' },
+};
+var STRIP_INTERVAL = 180; // ms per crater-strip step while the run is live
+var COUNT_UP_MS = 600;    // the test count climbs to its total in this time
+
+// Returns the terminal hooks that drive the panel, or null to leave the
+// finished markup alone (no panel, no-JS fallback, reduced motion).
+function initMiniWorkbench(doc, win) {
+  var panel = doc.querySelector('.mwb');
+  var root = doc.documentElement;
+  var reduced = win.matchMedia && win.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!panel || !root.classList.contains('js') || reduced || !win.requestAnimationFrame) return null;
+
+  function field(name) { return panel.querySelector('[data-mwb="' + name + '"]'); }
+  var strip = panel.querySelector('.mwb-strip');
+  var fill = panel.querySelector('.mwb-testbar-fill');
+  var landing = panel.querySelectorAll('.mwb-row, .mwb-card');
+  var craterRow = strip.textContent;
+  var shown = [];
+  var state = null;
+  var stripTimer = 0;
+  var countFrame = 0;
+
+  function count(n, total) { return n + '/' + total; }
+
+  function stopStrip() {
+    clearInterval(stripTimer);
+    stripTimer = 0;
+    strip.textContent = craterRow;
+  }
+
+  function startStrip() {
+    var phase = 0;
+    stripTimer = setInterval(function() {
+      phase++;
+      strip.textContent = shiftDensity(craterRow, phase);
+    }, STRIP_INTERVAL);
+  }
+
+  function countUp(total, passed) {
+    var start = Date.now();
+    function tick() {
+      var t = Math.min(1, (Date.now() - start) / COUNT_UP_MS);
+      var eased = 1 - Math.pow(1 - t, 3);
+      field('count').textContent = count(Math.round(passed * eased), total);
+      countFrame = t < 1 ? win.requestAnimationFrame(tick) : 0;
+    }
+    countFrame = win.requestAnimationFrame(tick);
+  }
+
+  function render(next, prev) {
+    panel.setAttribute('data-status', next.status);
+    panel.setAttribute('data-deps', next.deps);
+    panel.setAttribute('data-build', next.build);
+    panel.setAttribute('data-tests', next.tests);
+    field('status').textContent = WORKBENCH_TEXT.status[next.status];
+    field('deps').textContent = WORKBENCH_TEXT.deps[next.deps];
+    field('build').textContent = WORKBENCH_TEXT.build[next.build];
+    field('tests').textContent = WORKBENCH_TEXT.tests[next.tests];
+    field('result').textContent = next.status === 'success'
+      ? 'success ' + count(next.passed, next.total)
+      : 'no result';
+    fill.style.width = next.total ? (100 * next.passed / next.total) + '%' : '0%';
+
+    if (next.tests === 'passed' && (!prev || prev.tests !== 'passed')) {
+      countUp(next.total, next.passed);
+    } else if (next.tests !== 'passed') {
+      field('count').textContent = '—';
+    }
+    if (next.status === 'running' && !stripTimer) startStrip();
+    if (next.status !== 'running' && stripTimer) stopStrip();
+    if (next.status === 'success' && prev && prev.status === 'running') {
+      Array.prototype.forEach.call(landing, function(el) { el.classList.add('mwb-landing'); });
+    }
+  }
+
+  return {
+    onReset: function() {
+      if (countFrame) win.cancelAnimationFrame(countFrame);
+      countFrame = 0;
+      stopStrip();
+      Array.prototype.forEach.call(landing, function(el) { el.classList.remove('mwb-landing'); });
+      shown = [];
+      state = workbenchState(shown);
+      render(state, null);
+    },
+    onStep: function(index, entry) {
+      shown.push(entry.text);
+      var next = workbenchState(shown);
+      render(next, state);
+      state = next;
+    },
+  };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
+    TERMINAL_LINES: TERMINAL_LINES,
     TERMINAL_VISIBLE_ROWS: TERMINAL_VISIBLE_ROWS,
     trimTerminalRows: trimTerminalRows,
+    runTerminal: runTerminal,
+    workbenchState: workbenchState,
+    shiftDensity: shiftDensity,
   };
 }
