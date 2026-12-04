@@ -872,8 +872,9 @@ header.g {
     animation: mwb-ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;
   }
 
+  /* Sweep peak at 20% amber keeps status text at AA: 6.05 on the row, 5.21 on the card. */
   .js .mwb-landing {
-    background-image: linear-gradient(100deg, transparent 30%, rgba(244, 164, 88, 0.45) 50%, transparent 70%);
+    background-image: linear-gradient(100deg, transparent 30%, rgba(244, 164, 88, 0.2) 50%, transparent 70%);
     background-repeat: no-repeat;
     background-size: 200% 100%;
     animation: mwb-sweep 800ms ease-out 1 both;
