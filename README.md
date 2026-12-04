@@ -11,17 +11,18 @@
   <a href="https://doi.org/10.1145/3786582.3786818">Paper (ICSE-NIER '26)</a>
 </p>
 
-## The problem
+Give Setup Agent (SAG) a repository URL and it clones the project into a fresh Docker container, installs the toolchain it needs (JDK, Maven, Gradle, or Python), builds it, runs its tests, and writes a report of what happened. It supports Maven, Gradle, and Python (`pytest`) projects. Unlike a general coding agent that decides for itself when it is done, SAG checks every "done" claim against actual evidence in the container before moving on.
 
-Before anyone can work on a repository, someone has to get it to build and its tests to run: find the JDK or Python it needs, install the build tool it expects, work through the build until it passes, and run the tests. This first step is manual, and it is different for every project.
+## Why SAG
 
-An LLM agent can do this work. But an agent left to itself also decides when it is finished, and it can report a working setup when the build produced nothing or the tests never ran.
-
-SAG does the first step and does not take the model's word for it. It takes a repository URL, clones the repository into a fresh Docker container, installs the toolchain the project needs, builds it, runs the tests, and writes down what happened. The run is split into five phases, and each time the model says a phase is done, SAG checks that claim against what is physically in the container before the run moves on. It works with Maven, Gradle and Python (pytest) projects.
+- **Evidence-checked progress, not self-reported success.** SAG enforces five phases (provision, analyze, build, test, report) and checks build artifacts, test report files, and command exit codes in the container before closing each phase. Unsupported claims are rejected and the model must keep working.
+- **Honest test results.** A run cannot claim "tests passed" when the tests never ran. Every result distinguishes what was measured from what was not, and reports counts of passed, failed, errored, and skipped tests.
+- **One sealed record behind every view.** The terminal output, written report, and web UI are all drawn from the same sealed record of the run, so they cannot disagree.
+- **A built container ready to use.** The project stays built inside its Docker container afterwards, so you can open a shell straight into it.
 
 ## Quick start
 
-You need Python 3.11 or newer with [`uv`](https://docs.astral.sh/uv/), a running Docker daemon, and an API key for a model with native tool calling ([which models work](docs/guide/getting-started.md#what-you-need)).
+You need Python 3.11+ with `uv`, a running Docker daemon, and an API key for any model with native tool calling ([supported models](docs/guide/getting-started.md#what-you-need)).
 
 ```bash
 git clone https://github.com/Codegass/Setup-Agent.git
@@ -30,64 +31,58 @@ uv sync
 cp .env.example .env
 ```
 
-Edit `.env`: set `SAG_ACTION_MODEL`, `SAG_ACTION_PROVIDER` and the matching API key. Then set up a small project:
+Edit `.env` to set `SAG_ACTION_MODEL`, `SAG_ACTION_PROVIDER`, and the matching API key, then set up a project:
 
 ```bash
 uv run sag project https://github.com/apache/commons-cli.git --record
 ```
 
-This creates the container `sag-commons-cli` from `ubuntu:24.04`, runs the setup while printing one line per tool call, and ends by printing a table of the result (the *result card*) and writing a report into a session directory under `logs/`. The command exits `0` when the card's `Summary` row reads `success`, otherwise `1`. The container keeps running afterwards, with the project built inside it; `uv run sag remove sag-commons-cli` removes it.
+This creates the `sag-commons-cli` container, installs the toolchain, builds and tests the project while printing each step, prints a summary of the result, and writes a report under `logs/`. It exits `0` when the result's `Summary` is `success`, otherwise `1`. The built project stays in the container afterwards; remove it with `uv run sag remove sag-commons-cli` (see [Getting started](docs/guide/getting-started.md) for all options).
 
-No API key yet? The repository ships the record of one finished run, which you can read right away:
+No API key yet? Inspect the finished run shipped in this repository:
 
 ```bash
 uv run sag trajectory tests/fixtures/report_document/commons-cli
 uv run sag result tests/fixtures/report_document/commons-cli
 ```
 
-To look at runs in the browser, start the local Workbench and open [http://127.0.0.1:8765](http://127.0.0.1:8765):
+## See it in the browser
 
 ```bash
 uv run sag ui --port 8765
 ```
 
-[Getting started](docs/guide/getting-started.md) walks through each of these steps and the options of `sag project`.
+![SAG Workbench showing the apache/commons-cli workspace with build and test results, SAG checks, navigation tabs for Overview, Flow, Tests, Build, Evidence, Logs, and Report, and buttons to launch setups or open a terminal.](assets/readme/workbench.png)
+
+*Open `http://127.0.0.1:8765` to browse containers (workspaces), view build and test results alongside every step, log, and report, launch new setups, or open a terminal; it has no authentication, so keep it on localhost ([The Workbench](docs/guide/workbench.md)).*
+
+## Results
+
+A comparison of SAG with Claude Code and OpenCode across 53 Java projects, all using the same model, is currently running. Results will be published here once it finishes.
 
 ## How it works
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/readme/run-dark.svg">
-    <img src="assets/readme/run-light.svg" width="100%" alt="How a run works. On the host, one model, the harness and an optional advisor. The run goes through five phases (provision, analyze, build, test, report), each closed by a gate that checks evidence. Project commands run inside a Docker container, which returns receipts, artifacts and test reports.">
+    <img src="assets/readme/run-light.svg" width="100%" alt="How a run works: on the host, one model and an optional advisor run through five phases (provision, analyze, build, test, report). Before closing each phase, SAG checks evidence inside the Docker container, including build artifacts, command exit codes, and test reports.">
   </picture>
 </p>
 
-One model does the work, through native tool calls. Around it, SAG's own controller code (the *harness*) owns the order of the phases, grades the model's claims, and does part of the work itself. An *advisor*, a separate model request that starts from a fresh context, gives a second opinion and nothing else; it is on by default and can be switched off. Every project command runs inside the container; SAG itself runs on the host.
-
-A run goes through five phases in a fixed order: provision, analyze, build, test and report. The model chooses its own tool calls inside a phase and ends it by claiming that the phase is done or blocked. The claim alone does not move the run on: a *gate*, a check in SAG's code, first compares it with the evidence, such as the checkout, the build artifacts and the test report files.
-
-A claim that says no more than the evidence shows is accepted. A claim stronger than the evidence is rejected, and the model stays in the same phase with the facts the gate found.
-
-Three things follow from this design:
-
-- **The model does not grade itself.** Every Maven, Gradle and pytest command that goes through SAG's build runner leaves a *receipt* in the container: the command, its exit code and the test report files it wrote, each with a hash of its content. The gates read receipts, artifacts and reports, not the model's description of them.
-- **One record behind every view.** The harness keeps a ledger of every call, result and grading, and the result is sealed, written once, before the report is written. The terminal output, the written report and the Workbench are rendered from that one record, so they cannot describe the same run differently, and the report cannot change the result.
-- **A result says what was measured and what was not.** The result separates what the project did (its build, its tests) from what SAG could not confirm, and it never prints a zero where nothing was measured. A test phase closed as `success` means the tests ran to completion, not that they all passed; the counts of passed, failed, errored and skipped tests are carried into the result as facts.
-
-[How a run works](docs/guide/how-a-run-works.md) has the full description.
+One model does the work through tool calls; SAG's own code runs the five phases in order and checks each "done" claim against the container before moving on. Every project command runs inside the container, while SAG itself runs on your machine. An optional second-opinion model (the advisor) reviews progress from a fresh context; it is on by default and can be switched off. See [How a run works](docs/guide/how-a-run-works.md) for the full walkthrough.
 
 ## Documentation
 
 | Guide | What is in it |
 |---|---|
-| [Getting started](docs/guide/getting-started.md) | Requirements, installation, a recorded run to read first, your own first run, the options of `sag project`. |
-| [How a run works](docs/guide/how-a-run-works.md) | The phases and their gates, what the harness does on its own, the model's tools, how the JDK and Maven are chosen, how Python projects are set up, long commands and limits. |
-| [The record](docs/guide/record.md) | The ledger and the sealed result, and the files in a session directory. |
-| [Reading a result](docs/guide/results.md) | The result card row by row, how the Summary word is decided, tokens and time, the report. |
+| [Getting started](docs/guide/getting-started.md) | Requirements, installation, inspecting the sample run, your first setup, and `sag project` options. |
+| [How a run works](docs/guide/how-a-run-works.md) | The five phases and checks, tool calls, Java and Python toolchain selection, and limits. |
+| [The record](docs/guide/record.md) | The sealed record and the files written to each session directory. |
+| [Reading a result](docs/guide/results.md) | How the result table, `Summary` status, token counts, timing, and written report work. |
 | [Commands](docs/guide/commands.md) | Every `sag` command and what each one needs. |
-| [The Workbench](docs/guide/workbench.md) | The local web application: what it shows, what it can start, and two cautions. |
-| [Configuration](docs/guide/configuration.md) | Settings and their defaults: models and keys, the advisor, limits, containers, logging. |
-| [Pinned tasks and official CI](docs/guide/pinned-tasks.md) | Fixing the commit and the commands in advance, comparing with an official CI job, and running SAG inside another framework's container. |
+| [The Workbench](docs/guide/workbench.md) | What the local web UI shows, what it can start, and localhost cautions. |
+| [Configuration](docs/guide/configuration.md) | Models, API keys, the optional advisor, limits, containers, and logging defaults. |
+| [Pinned tasks and official CI](docs/guide/pinned-tasks.md) | Pinning commits and commands, comparing with official CI, and running inside external containers. |
 | [Development](docs/guide/development.md) | Running the tests, building the Workbench frontend, and where to start reading the code. |
 | [Status and limits](docs/guide/status-and-limits.md) | The current version and what SAG does not do. |
 
