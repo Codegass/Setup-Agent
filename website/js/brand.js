@@ -125,7 +125,18 @@ function runIntro(doc, win) {
     frame = win.requestAnimationFrame(step);
   }
 
+  // Fade only to a painted figure: wait for the picture's <img> to load and
+  // decode (a failed decode fades anyway). The watchdog still caps the wait.
   function crossfade() {
+    var img = doc.querySelector('#hero-figure img');
+    var ready = (!img || !img.decode || (img.complete && img.naturalWidth))
+      ? Promise.resolve()
+      : img.decode();
+    ready.then(fade, fade);
+  }
+
+  function fade() {
+    if (finished) return;
     root.classList.add('intro-fade');
     later(function() {
       ascii.hidden = true;
@@ -209,6 +220,8 @@ function initBrandMotion() {
   var root = document.documentElement;
   // The head script's fallback already showed the page as written.
   if (!root.classList.contains('js')) return;
+  // Tells the head script's fallback that the intro has started.
+  window.sagMotion = true;
   try {
     runIntro(document, window);
     initReveal(document, window);
@@ -221,14 +234,14 @@ function initBrandMotion() {
   }
 }
 
-// Tells the head script's fallback that the motion code arrived.
-if (typeof window !== 'undefined') window.sagMotion = true;
-
+// brand.js sits at the end of <body>, so the hero, the sections and the
+// crater are already parsed: start now rather than on DOMContentLoaded,
+// which would also wait for main.js.
 if (typeof document !== 'undefined' && document.addEventListener) {
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', initBrandMotion);
-  } else {
+  if (document.readyState !== 'loading' || document.getElementById('hero-cmd')) {
     initBrandMotion();
+  } else {
+    document.addEventListener('DOMContentLoaded', initBrandMotion);
   }
 }
 
