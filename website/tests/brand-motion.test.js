@@ -124,3 +124,19 @@ test('every .js hidden start state waits for no-preference motion', () => {
       `"${rule.selector}" hides content outside ${MOTION}`);
   }
 });
+
+test('the demo Workbench moves only with no-preference motion', () => {
+  const css = fs.readFileSync(path.join(__dirname, '..', 'css', 'style.css'), 'utf8');
+  const MOTION = '@media screen and (prefers-reduced-motion: no-preference)';
+  const moving = cssRules(css).filter((r) =>
+    r.selector.includes('.mwb') &&
+    /(^|;)\s*(opacity:\s*0|animation|transition)\b/.test(r.body.trim()));
+
+  assert.ok(moving.length >= 3, `found only ${moving.length} moving .mwb rules`);
+  for (const rule of moving) {
+    assert.ok(rule.selector.split(',').every((s) => s.trim().startsWith('.js')),
+      `"${rule.selector}" moves without JS`);
+    assert.ok(rule.parents.includes(MOTION),
+      `"${rule.selector}" moves outside ${MOTION}`);
+  }
+});

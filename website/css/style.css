@@ -164,12 +164,96 @@ header.g {
   justify-content: flex-end;
 }
 
-.nav-end small {
+/* ============================================================
+   VERSION SWITCH
+   v0.3.0 (the paper's design and data) is checked in the markup; choosing
+   v0.4.0 (under development) swaps every .v-040 alternate in for its .v-030
+   twin, page-wide. The plain rule keeps 0.4.0 hidden in a browser without
+   :has, so it shows v0.3.0 only, never both.
+   ============================================================ */
+
+.v-040 { display: none; }
+body:has(#ver-040:checked) .v-040 { display: block; }
+body:has(#ver-040:checked) .g.v-040 { display: grid; }
+body:has(#ver-040:checked) .v-030 { display: none; }
+
+/* The switch and the panel tabs are named radio groups: each radio is
+   hidden but focusable and sits right before its label, the visible
+   control. */
+.vh-radio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.nav-end { padding-left: 12px; padding-right: 12px; }
+
+.ver-switch { display: flex; }
+
+/* v0.4.0's label is two lines: the number, then "under development"
+   ("dev" where the nav cell is narrow). */
+.ver-opt {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 36px;
+  padding: 4px 8px;
   font-family: var(--mono);
-  font-size: 0.75rem;
-  letter-spacing: 0.12em;
+  font-size: 0.6875rem;
+  letter-spacing: 0.06em;
+  line-height: 1.25;
+  white-space: nowrap;
+  color: var(--fg-dim);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: color 0.2s, background 0.2s;
+}
+
+.ver-opt ~ .ver-opt { border-left: none; }
+.ver-opt:hover { color: var(--fg); }
+
+.ver-long,
+.ver-short {
+  font-size: 0.5625rem;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--fg-faint);
+}
+
+.ver-short { display: none; }
+
+@media (max-width: 640px), (min-width: 901px) and (max-width: 1299px) {
+  .ver-long { display: none; }
+  .ver-short { display: block; }
+}
+
+.ver-switch .vh-radio:checked + .ver-opt {
+  color: var(--paper);
+  background: var(--iris);
+  border-color: var(--iris);
+}
+
+.ver-switch .vh-radio:focus-visible + .ver-opt {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* v0.4.0 has no results yet: a line in place of the paper's numbers. The
+   paper's cells sit in a wrapper that leaves them in the grid. */
+.paper-results { display: contents; }
+
+.results-pending p {
+  max-width: 760px;
+  padding: 8px 4px 20px;
+  font-size: 1rem;
+  line-height: 1.7;
+  font-weight: 300;
+  color: var(--fg-dim);
 }
 
 /* ============================================================
@@ -617,22 +701,277 @@ header.g {
 
 @keyframes blink { 50% { opacity: 0; } }
 
-/* Ink block with the crater study drawn in lilac: the SVG is used as a
-   mask so its glyphs take the lilac background colour. */
+/* Ink block holding a small Workbench: the same run as the Web UI shows it,
+   in the Workbench's dark palette (webui/src/styles.css `.dark`, converted
+   from oklch). Ratios are against the surface each colour sits on. */
 .demo-side {
   background: var(--ink);
   position: relative;
   min-height: 400px;
   border-left: none !important;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-width: 0; /* the strip's long line must not widen the grid column */
+  padding: 32px 32px 56px;
 }
 
-.demo-side::before {
-  content: '';
-  position: absolute;
-  inset: 32px;
-  background-color: var(--lilac);
-  -webkit-mask: url('../assets/brand/crater-ascii.svg') center / contain no-repeat;
-  mask: url('../assets/brand/crater-ascii.svg') center / contain no-repeat;
+.mwb {
+  --mwb-bg: #181224;           /* Workbench background */
+  --mwb-card: var(--ink);      /* Workbench card */
+  --mwb-fg: var(--paper);      /* 16.35 on bg, 14.37 on card */
+  --mwb-muted: #B3AEBF;        /*  8.45 on bg,  7.42 on card */
+  --mwb-border: rgba(247, 242, 232, 0.12);
+  --mwb-track: #312941;
+  --mwb-idle: #B2AFBA;         /*  8.46 on bg,  6.34 on idle-soft */
+  --mwb-idle-soft: #2F2C37;
+  --mwb-running: #8FB0F8;      /*  8.46 on bg,  6.33 on running-soft */
+  --mwb-running-soft: #1F2D4C;
+  --mwb-success: #79C685;      /*  8.89 on bg,  7.81 on card, 6.75 on success-soft */
+  --mwb-success-soft: #19321D;
+  --mwb-success-border: #2E5C36;
+  width: 100%;
+  max-width: 520px;
+  margin: 0 auto;
+  background: var(--mwb-bg);
+  border: 1px solid var(--mwb-border);
+  border-radius: 8px;
+  overflow: hidden;
+  color: var(--mwb-fg);
+  font-family: var(--sans);
+}
+
+.mwb-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--mwb-border);
+}
+
+.mwb-wordmark {
+  flex: none;
+  width: auto;
+  height: 14px;
+}
+
+.mwb-divider {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  background: var(--mwb-border);
+}
+
+.mwb-title {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--mwb-muted);
+}
+
+/* The crater-character strip: drifts while the run is live (main.js). */
+.mwb-strip {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 200px;
+  overflow: hidden;
+  white-space: pre;
+  font-family: var(--mono);
+  font-size: 8px;
+  line-height: 1;
+  color: var(--mwb-muted);
+  user-select: none;
+}
+
+.mwb-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--mwb-border);
+}
+
+.mwb-dot {
+  position: relative;
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-top: 6px;
+  border-radius: 50%;
+  background: var(--mwb-success);
+}
+
+.mwb-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mwb-row-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mwb-project,
+.mwb-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mwb-project {
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.mwb-meta {
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  color: var(--mwb-muted);
+}
+
+.mwb-status,
+.mwb-result,
+.mwb-count {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--mwb-success);
+}
+
+.mwb-card {
+  margin: 12px 14px 14px;
+  padding: 10px 12px;
+  background: var(--mwb-card);
+  border: 1px solid var(--mwb-success-border);
+  border-radius: 6px;
+}
+
+.mwb-card-title {
+  display: block;
+  margin-bottom: 4px;
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--mwb-muted);
+}
+
+.mwb-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 5px 0;
+}
+
+.mwb-label {
+  flex: none;
+  width: 92px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+
+.mwb-chip {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.6875rem;
+  font-weight: 500;
+  background: var(--mwb-success-soft);
+  color: var(--mwb-success);
+}
+
+.mwb-testbar {
+  flex: 1 1 auto;
+  min-width: 24px;
+  max-width: 120px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--mwb-track);
+  overflow: hidden;
+}
+
+.mwb-testbar-fill {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--mwb-success);
+}
+
+/* States before the finish, set by main.js as the terminal plays. */
+.mwb[data-status="running"] .mwb-dot { background: var(--mwb-running); }
+.mwb[data-status="idle"] .mwb-dot { background: var(--mwb-idle); }
+.mwb[data-status="running"] .mwb-status { color: var(--mwb-running); }
+.mwb[data-status="idle"] .mwb-status { color: var(--mwb-idle); }
+.mwb:not([data-status="success"]) .mwb-result,
+.mwb:not([data-tests="passed"]) .mwb-count { color: var(--mwb-muted); }
+.mwb:not([data-status="success"]) .mwb-card { border-color: var(--mwb-border); }
+
+.mwb[data-deps="waiting"] .mwb-chip-deps,
+.mwb[data-build="waiting"] .mwb-chip-build,
+.mwb[data-tests="waiting"] .mwb-chip-tests {
+  background: var(--mwb-idle-soft);
+  color: var(--mwb-idle);
+}
+
+.mwb[data-deps="running"] .mwb-chip-deps,
+.mwb[data-build="running"] .mwb-chip-build,
+.mwb[data-tests="running"] .mwb-chip-tests {
+  background: var(--mwb-running-soft);
+  color: var(--mwb-running);
+}
+
+/* Motion: the row and card fade in when the command starts, the live dot
+   pings, the test bar grows, and a finished run gets one amber sweep
+   (decoration only, as in the Workbench). */
+@media screen and (prefers-reduced-motion: no-preference) {
+  .js .mwb-row,
+  .js .mwb-card {
+    transition: opacity 300ms ease;
+  }
+
+  .js .mwb[data-status="idle"] .mwb-row,
+  .js .mwb[data-status="idle"] .mwb-card {
+    opacity: 0;
+  }
+
+  .js .mwb-testbar-fill {
+    transition: width 600ms ease-out;
+  }
+
+  .js .mwb[data-status="running"] .mwb-dot::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: inherit;
+    animation: mwb-ping 1s cubic-bezier(0, 0, 0.2, 1) infinite;
+  }
+
+  /* Sweep peak at 20% amber keeps status text at AA: 6.05 on the row, 5.21 on the card. */
+  .js .mwb-landing {
+    background-image: linear-gradient(100deg, transparent 30%, rgba(244, 164, 88, 0.2) 50%, transparent 70%);
+    background-repeat: no-repeat;
+    background-size: 200% 100%;
+    animation: mwb-sweep 800ms ease-out 1 both;
+  }
+}
+
+@keyframes mwb-ping {
+  75%, 100% { transform: scale(2.5); opacity: 0; }
+}
+
+@keyframes mwb-sweep {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
 }
 
 .demo-label {
@@ -750,11 +1089,64 @@ header.g {
   bottom: -1px;
 }
 
-.arch-tab.active { color: var(--accent); border-bottom-color: var(--accent); }
-.arch-tab:hover:not(.active) { color: var(--fg-dim); }
+.arch-tab:hover { color: var(--fg-dim); }
 
+.ver-note {
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  color: var(--fg-dim);
+  font-weight: 300;
+  max-width: 700px;
+}
+
+.dev-tag {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 6px;
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--status-warn);
+  border: 1px solid currentColor;
+}
+
+.arch-view .arch-tabs { margin-top: 20px; }
+
+.arch-tabs .vh-radio:checked + .arch-tab {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+
+.arch-tabs .vh-radio:focus-visible + .arch-tab {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Each view's overview shows by a plain rule, so it stays up without :has;
+   the other panels show when their radio is checked. */
 .arch-panel { display: none; padding: 32px 0; animation: fadeUp 0.3s ease; }
-.arch-panel.active { display: block; }
+
+#p4-overview, #p-overview { display: block; }
+
+.arch-tabs:has(#a4-overview:not(:checked)) ~ #p4-overview,
+.arch-tabs:has(#a3-overview:not(:checked)) ~ #p-overview { display: none; }
+
+.arch-tabs:has(#a4-advisor:checked) ~ #p4-advisor,
+.arch-tabs:has(#a4-docker:checked) ~ #p4-docker,
+.arch-tabs:has(#a4-record:checked) ~ #p4-record,
+.arch-tabs:has(#a3-dual:checked) ~ #p-dual,
+.arch-tabs:has(#a3-docker:checked) ~ #p-docker,
+.arch-tabs:has(#a3-verify:checked) ~ #p-verify { display: block; }
+
+/* Without :has nothing can switch: the page stays on v0.3.0, its paper
+   panels stack without tabs, and the switch offers v0.3.0 only. */
+@supports not selector(:has(*)) {
+  .arch-view .arch-tabs,
+  .ver-switch label[for="ver-040"] { display: none; }
+  .arch-view .arch-panel { display: block; }
+}
 
 @keyframes fadeUp {
   from { opacity: 0; transform: translateY(8px); }
@@ -948,6 +1340,125 @@ header.g {
 }
 
 .explain strong { color: var(--fg); font-weight: 500; }
+
+.dia-box code,
+.explain code {
+  font-family: var(--mono);
+  font-size: 0.95em;
+}
+
+/* ── 0.4.0 diagrams ── */
+.dia-grow { flex: 1; min-width: 0; }
+.dia-box h5.dia-file { text-transform: none; letter-spacing: 0.04em; }
+.dia-bidi-mid { margin: 16px 0; }
+
+/* Bidi arrows point sideways while the boxes sit side by side and turn
+   vertical when they stack (640px and below). */
+.dir-v { display: none; }
+
+.dia-bidi-wrap .dia-bidi-item {
+  max-width: 150px;
+  justify-content: center;
+  text-align: center;
+  line-height: 1.5;
+}
+
+/* Overview: host roles above, the five phases in a row below */
+.run-roles > .dia-box { flex: 1; min-width: 0; }
+
+.run-phases {
+  list-style: none;
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 24px;
+  margin: 18px 0 0;
+  padding: 0;
+}
+
+.run-phase { min-width: 0; }
+
+.run-phase + .run-phase::before {
+  content: "\2192";
+  content: "\2192" / "";
+  position: absolute;
+  left: -19px;
+  top: 50%;
+  transform: translateY(-50%);
+  font-size: 14px;
+  line-height: 1;
+  color: var(--fg-faint);
+}
+
+.run-phase .meta {
+  font-size: 0.5625rem;
+  color: var(--status-ok);
+}
+
+.run-rules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 28px;
+  margin-top: 16px;
+  font-family: var(--mono);
+  font-size: 0.5625rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--fg-dim);
+}
+
+.run-rules .tag-yes,
+.run-rules .tag-no {
+  font-size: inherit;
+  padding: 1px 5px;
+}
+
+.adv-limits { margin-top: 14px; }
+
+.dock-host { flex: 0 0 200px; }
+
+.dock-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.rec-row > .dia-section { min-width: 0; }
+
+@media (max-width: 900px) {
+  .run-phases {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+  .run-phase + .run-phase::before {
+    content: "\2193";
+    content: "\2193" / "";
+    left: 50%;
+    top: -18px;
+    transform: translateX(-50%);
+  }
+  .rec-row { flex-direction: column; }
+  .rec-row .dia-arrow { flex-direction: row; padding: 4px 0; }
+  .rec-row .dia-arrow .arr { transform: rotate(90deg); }
+}
+
+@media (max-width: 640px) {
+  .dock-host { flex: 1 1 auto; }
+  .dia-bidi-wrap {
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px 14px;
+    padding: 4px 0;
+  }
+  .dia-bidi-wrap .dia-bidi-item { max-width: none; }
+  .dia-bidi-wrap .dia-bidi-mid { margin: 0; }
+  .dir-h { display: none; }
+  .dir-v { display: inline; }
+}
+
+@media (max-width: 440px) {
+  .dock-grid { grid-template-columns: minmax(0, 1fr); }
+}
 
 /* ── Architecture Overview · single-screen 2x2 grid ── */
 .arch-overview .diagram,
@@ -1265,7 +1776,7 @@ header.g {
     line-height: 1.3;
     word-break: break-word;
   }
-  .arch-tab.active {
+  .arch-tabs .vh-radio:checked + .arch-tab {
     border-bottom-width: 2px;
   }
   /* Reduce outer horizontal padding on phone so content uses more width */
@@ -1581,6 +2092,8 @@ header.g {
     grid-template-columns: 1fr !important;
   }
 
+  .demo-side { padding: 24px 16px 48px; }
+
   .feat-grid {
     grid-template-columns: 1fr;
   }
@@ -1596,7 +2109,8 @@ header.g {
   }
 
   .nav-brand { grid-column: 1; grid-row: 1; }
-  .nav-end { grid-column: 2; grid-row: 1; }
+  .nav-end { grid-column: 2; grid-row: 1; padding-left: 8px; padding-right: 8px; }
+  .ver-opt { min-height: 44px; padding: 4px 6px; }
   .nav-link { min-height: 44px; }
 
   /* Hero stacks: text on paper above, the iris block with the figure below. */

@@ -49,7 +49,13 @@
   <a class="gc nav-link" href="https://github.com/Codegass/Setup-Agent" target="_blank" rel="noopener noreferrer">GitHub</a>
   <a class="gc nav-link" href="https://doi.org/10.1145/3786582.3786818" target="_blank" rel="noopener noreferrer">Paper</a>
   <div class="gc nav-end">
-    <small>SAG v0.3.0</small>
+    <!-- Version switch for the whole page. CSS only: v0.3.0 is checked in
+         the markup and `body:has(#ver-040:checked)` swaps in every .v-040
+         alternate. Nothing remembers the choice, so a visit opens on v0.3.0. -->
+    <div class="ver-switch" role="radiogroup" aria-label="SAG version">
+      <input class="vh-radio" type="radio" name="sag-version" id="ver-030" checked><label class="ver-opt" for="ver-030">v0.3.0</label>
+      <input class="vh-radio" type="radio" name="sag-version" id="ver-040"><label class="ver-opt" for="ver-040"><span>v0.4.0</span> <span class="ver-long">under development</span><span class="ver-short">dev</span></label>
+    </div>
   </div>
 </header>
 
@@ -81,7 +87,8 @@
   <div class="gc get-started">
     <div class="get-started-intro">
       <h2 class="get-started-title">Get started</h2>
-      <p class="hero-sub">Not a Dockerfile generator. An autonomous dual-model agent that reasons, acts, and verifies inside isolated Docker containers — turning hours of Java project setup into minutes of autonomous execution.</p>
+      <p class="hero-sub v-040">One model does the work, and an optional advisor, on by default, gives it a second opinion. Give SAG a repository URL and it clones the project into a fresh Docker container, installs the toolchain it needs, builds it, runs its tests and writes a report, checking every &ldquo;done&rdquo; against evidence in the container before moving on.</p>
+      <p class="hero-sub v-030">Not a Dockerfile generator. An autonomous dual-model agent that reasons, acts, and verifies inside isolated Docker containers — turning hours of Java project setup into minutes of autonomous execution.</p>
     </div>
 
     <div class="install">
@@ -113,6 +120,14 @@
 
 <!-- RESULTS -->
 <div id="results" class="g tone-ink reveal">
+  <div class="gc col-full section-label v-040">
+    <small>Results &middot; v0.4.0 &middot; Under development</small>
+  </div>
+  <div class="gc col-full results-pending v-040">
+    <p>Results for 0.4.0 are being collected: a comparison of SAG with Claude Code and OpenCode across 53 Java projects, all using the same model, is currently running. They will be published here once it finishes.</p>
+  </div>
+  <!-- The paper's results: a display:contents wrapper keeps the cells in the grid. -->
+  <div class="v-030 paper-results">
   <div class="gc col-full section-label">
     <small>Evaluation Results &middot; 15 Apache Projects &middot; 180 Runs</small>
   </div>
@@ -136,13 +151,22 @@
     <div class="stat-label">Test Execution Rate</div>
     <div class="stat-detail">Average across all configurations</div>
   </div>
+  </div>
 </div>
 
 <!-- KEY FINDING -->
-<div class="g reveal">
+<div class="g reveal v-030">
   <div class="gc finding">
     <blockquote>"Role specialization beats raw capacity — pairing a chain-of-thought Thinking Model with a smaller Action Model achieves higher success at 5.5&times; lower cost than uniformly applying powerful models."</blockquote>
     <div class="finding-attr">Core Finding &middot; SAG Paper &middot; ICSE-NIER '26</div>
+  </div>
+</div>
+<!-- The paper's finding argues for the two-model design, so v0.4.0 keeps
+     the paper row here with the README's own claim instead. -->
+<div class="g reveal v-040">
+  <div class="gc finding">
+    <blockquote>&ldquo;Unlike a general coding agent that decides for itself when it is done, SAG checks every &lsquo;done&rsquo; claim against actual evidence in the container before moving on.&rdquo;</blockquote>
+    <div class="finding-attr">SAG README &middot; v0.4.0 &middot; Under development</div>
   </div>
 </div>
 
@@ -160,6 +184,46 @@
     <pre id="demo-pre"></pre>
   </div>
   <div class="gc demo-side">
+    <!-- The same run in the Web UI. Written as the finished run; js/main.js
+         replays it in step with the terminal when motion is allowed. -->
+    <div class="mwb" role="group" aria-label="The same run in the SAG Workbench" data-status="success" data-deps="done" data-build="success" data-tests="passed">
+      <div class="mwb-bar">
+        <img class="mwb-wordmark" src="assets/brand/wordmark-reverse.svg" alt="" width="284" height="116">
+        <span class="mwb-divider" aria-hidden="true"></span>
+        <span class="mwb-title">Workbench</span>
+        <span class="mwb-strip" aria-hidden="true">+*#%%@@#+*++=------::::::----==+=-==++===--:....::-==---------.:..</span>
+      </div>
+      <div class="mwb-row">
+        <span class="mwb-dot" aria-hidden="true"></span>
+        <span class="mwb-row-main">
+          <span class="mwb-row-line">
+            <span class="mwb-project">commons-cli</span>
+            <span class="mwb-status" data-mwb="status">Success</span>
+          </span>
+          <span class="mwb-row-line">
+            <span class="mwb-meta">maven &middot; JDK 11</span>
+            <span class="mwb-result" data-mwb="result">success 847/847</span>
+          </span>
+        </span>
+      </div>
+      <div class="mwb-card">
+        <small class="mwb-card-title">Result</small>
+        <div class="mwb-line">
+          <span class="mwb-label">Dependencies</span>
+          <span class="mwb-chip mwb-chip-deps" data-mwb="deps">resolved</span>
+        </div>
+        <div class="mwb-line">
+          <span class="mwb-label">Build</span>
+          <span class="mwb-chip mwb-chip-build" data-mwb="build">success</span>
+        </div>
+        <div class="mwb-line">
+          <span class="mwb-label">Tests</span>
+          <span class="mwb-chip mwb-chip-tests" data-mwb="tests">passed</span>
+          <span class="mwb-testbar" aria-hidden="true"><span class="mwb-testbar-fill"></span></span>
+          <span class="mwb-count" data-mwb="count">847/847</span>
+        </div>
+      </div>
+    </div>
     <small class="demo-label">Setup Agent</small>
   </div>
 </div>
@@ -167,17 +231,30 @@
 <!-- FEATURES -->
 <div id="features" class="g tone-iris reveal">
   <div class="gc col-full section-label">
-    <small>Features</small>
+    <small class="v-030">Features</small>
+    <small class="v-040">Features &middot; v0.4.0 &middot; Under development</small>
   </div>
   <div class="gc col-full feat-wrap">
     <div class="feat-grid">
       <div class="feat-item">
-        <small class="feat-title">Dual-Model ReAct Engine</small>
-        <p>Separates reasoning from execution. A chain-of-thought Thinking Model plans while a smaller Action Model translates plans into tool invocations via function calling. The 12.09 thinking-to-action ratio validates this separation.</p>
+        <div class="v-040">
+          <small class="feat-title">One Model, One Advisor</small>
+          <p>One model does the work through native tool calls. An advisor gives a second opinion from a fresh context, as text only. It is on by default, consulted on entering build and test, and cannot run commands, change the project or decide a result.</p>
+        </div>
+        <div class="v-030">
+          <small class="feat-title">Dual-Model ReAct Engine</small>
+          <p>Separates reasoning from execution. A chain-of-thought Thinking Model plans while a smaller Action Model translates plans into tool invocations via function calling. The 12.09 thinking-to-action ratio validates this separation.</p>
+        </div>
       </div>
       <div class="feat-item">
-        <small class="feat-title">Container-Native Isolation</small>
-        <p>SAG operates entirely within Docker containers — not generating Dockerfiles, but interactively exploring and configuring inside them. Zero host pollution, fully reproducible.</p>
+        <div class="v-040">
+          <small class="feat-title">Every Command in Docker</small>
+          <p>Every project command runs inside a fresh Docker container, through docker exec, while SAG itself runs on your machine. No directory is mounted from the host, and the project stays built in its container afterwards, so you can open a shell straight into it.</p>
+        </div>
+        <div class="v-030">
+          <small class="feat-title">Container-Native Isolation</small>
+          <p>SAG operates entirely within Docker containers — not generating Dockerfiles, but interactively exploring and configuring inside them. Zero host pollution, fully reproducible.</p>
+        </div>
       </div>
       <div class="feat-item">
         <small class="feat-title">Evidence-Based Validation</small>
@@ -188,8 +265,14 @@
         <p>A project setup runs as an engine-driven sequence — provision, analyze, build, test, report. The agent works inside one phase at a time with a clean context window, and the engine advances only on real build evidence.</p>
       </div>
       <div class="feat-item">
-        <small class="feat-title">Focused Tool Set</small>
-        <p>Six intent-driven tools — build, project, search, bash, files, report — behind verb-based actions. Long build output becomes a retrievable reference instead of flooding the agent's context window.</p>
+        <div class="v-040">
+          <small class="feat-title">Eight Native Tools</small>
+          <p>The model works through eight native tools: project, build, bash, file_io, search, advisor, phase and report. Large tool output is stored in full and can be read back through search, so the model is not limited to the excerpt it was shown.</p>
+        </div>
+        <div class="v-030">
+          <small class="feat-title">Focused Tool Set</small>
+          <p>Six intent-driven tools — build, project, search, bash, files, report — behind verb-based actions. Long build output becomes a retrievable reference instead of flooding the agent's context window.</p>
+        </div>
       </div>
       <div class="feat-item">
         <small class="feat-title">Reliability Guards</small>
@@ -210,15 +293,294 @@
   <div class="gc col-full arch-content">
     <span class="arch-title">How SAG Works.</span>
 
-    <div class="arch-tabs">
-      <button class="arch-tab active" data-tab="overview" onclick="showTab(event, 'overview')">Overview</button>
-      <button class="arch-tab" data-tab="dual" onclick="showTab(event, 'dual')">Dual-Model</button>
-      <button class="arch-tab" data-tab="docker" onclick="showTab(event, 'docker')">Docker</button>
-      <button class="arch-tab" data-tab="verify" onclick="showTab(event, 'verify')">Validation</button>
+    <div class="arch-view v-040">
+      <p class="ver-note dev-note"><span class="dev-tag">v0.4.0 &middot; Under development</span> The code on main, not released yet: the changelog lists it as Unreleased.</p>
+      <p class="ver-note paper-note">The ICSE-NIER '26 paper describes the earlier design, which used a separate thinking model. The v0.3.0 view shows it.</p>
+
+      <div class="arch-tabs" role="radiogroup" aria-label="0.4.0 diagrams">
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-overview" checked><label class="arch-tab" for="a4-overview">Overview</label>
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-advisor"><label class="arch-tab" for="a4-advisor">Model &amp; Advisor</label>
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-docker"><label class="arch-tab" for="a4-docker">Docker &amp; Receipts</label>
+        <input class="vh-radio" type="radio" name="arch-040" id="a4-record"><label class="arch-tab" for="a4-record">One Record</label>
+      </div>
+
+      <!-- Overview: one run, five phases -->
+      <div id="p4-overview" class="arch-panel">
+        <div class="diagram run-dia">
+          <div class="dia-section">
+            <div class="dia-section-header c-dark">On the host &middot; sag project</div>
+            <div class="dia-row run-roles">
+              <div class="dia-box c-iris">
+                <h5>01 &middot; Model</h5>
+                <ul>
+                  <li>One model does the work</li>
+                  <li>Chooses its tool calls inside a phase</li>
+                  <li>Ends a phase as done or blocked, with references to evidence</li>
+                </ul>
+              </div>
+              <div class="dia-box c-dark">
+                <h5>02 &middot; Harness</h5>
+                <ul>
+                  <li>Owns the phase order</li>
+                  <li>Surveys the repository itself</li>
+                  <li>Checks every claim against evidence</li>
+                  <li>Waits on long-running jobs</li>
+                </ul>
+              </div>
+              <div class="dia-box c-amber">
+                <h5>03 &middot; Advisor</h5>
+                <ul>
+                  <li>Optional, on by default</li>
+                  <li>Advice only</li>
+                  <li>Consulted on entering build and test</li>
+                  <li>Cannot run commands or decide a result</li>
+                </ul>
+              </div>
+            </div>
+          </div>
+
+          <ol class="run-phases">
+            <li class="dia-box c-dark run-phase">
+              <h5>01 &middot; Provision</h5>
+              <ul><li>Gate checks: the checkout exists and its commit is on record</li></ul>
+            </li>
+            <li class="dia-box c-dark run-phase">
+              <h5>02 &middot; Analyze</h5>
+              <ul><li>Gate checks: the repository survey is on record</li></ul>
+            </li>
+            <li class="dia-box c-dark run-phase">
+              <h5>03 &middot; Build</h5>
+              <ul><li>Gate checks: artifacts, modules and build receipts</li></ul>
+            </li>
+            <li class="dia-box c-dark run-phase">
+              <h5>04 &middot; Test</h5>
+              <ul><li>Gate checks: the runner completed and its reports are tied to its receipt</li></ul>
+              <div class="meta">Ends: evidence fixed, verdict.json written once</div>
+            </li>
+            <li class="dia-box c-dark run-phase">
+              <h5>05 &middot; Report</h5>
+              <ul><li>Gate checks: the report matches the result in verdict.json</li></ul>
+            </li>
+          </ol>
+
+          <div class="run-rules">
+            <span>The run only moves forward</span>
+            <span><span class="tag-yes">Accepted</span> &rarr; next phase</span>
+            <span><span class="tag-no">Rejected</span> &rarr; same phase</span>
+          </div>
+        </div>
+        <p class="explain">
+          <strong>One model does the work</strong>, through native tool calls. SAG's own code, the harness, owns the order of the phases: provision &rarr; analyze &rarr; build &rarr; test &rarr; report. The model cannot reorder or skip them. It ends a phase by calling the <code>phase</code> tool with done or blocked, an outcome and references to evidence, and a <strong>gate</strong> compares that claim with the evidence. A claim that says no more than the evidence shows is accepted; a stronger one is rejected, and the model stays in the same phase with the facts the gate found. <strong>When the test phase ends, the evidence is fixed and the result is written once to <code>verdict.json</code>.</strong> The report cannot change it.
+        </p>
+      </div>
+
+      <!-- The model and the advisor -->
+      <div id="p4-advisor" class="arch-panel">
+        <div class="diagram">
+          <div class="dia-row">
+            <div class="dia-box c-iris dia-grow">
+              <h5>The model</h5>
+              <ul>
+                <li>Does the work through native tool calls</li>
+                <li>Chooses its own tool calls inside a phase</li>
+                <li>Ends a phase with the <code>phase</code> tool: done or blocked, an outcome, references to evidence</li>
+              </ul>
+              <div class="meta">Tools: project &middot; build &middot; bash &middot; file_io &middot; search &middot; advisor &middot; phase &middot; report</div>
+            </div>
+            <div class="dia-bidi dia-bidi-wrap">
+              <div class="dia-bidi-item">asks, with an optional question <span class="dir-h">&rarr;</span><span class="dir-v">&darr;</span></div>
+              <div class="dia-bidi-item dia-bidi-mid">second opinion</div>
+              <div class="dia-bidi-item"><span class="dir-h">&larr;</span><span class="dir-v">&uarr;</span> text</div>
+            </div>
+            <div class="dia-box c-amber dia-grow">
+              <h5>The advisor</h5>
+              <ul>
+                <li>Starts from a fresh context</li>
+                <li>Returns text, nothing else</li>
+                <li>Consulted once each time the run enters build and test</li>
+                <li>The model may call it at any time</li>
+              </ul>
+              <div class="meta">On by default &middot; can be switched off</div>
+            </div>
+          </div>
+          <div class="dia-row adv-limits">
+            <div class="dia-box c-red dia-grow">
+              <h5>The advisor cannot</h5>
+              <ul>
+                <li>Run commands</li>
+                <li>Change the project</li>
+                <li>Decide a result</li>
+              </ul>
+            </div>
+            <div class="dia-box c-dark dia-grow">
+              <h5>When it is not there</h5>
+              <ul>
+                <li>Switched off, over its per-phase cap, or its provider fails</li>
+                <li>The run simply continues</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+        <p class="explain">
+          <strong>One model does the work; the advisor gives a second opinion and nothing else.</strong> It starts from a fresh context and returns text. By default the harness consults it once each time the run enters build and test, and the model may ask it at any time. It cannot run commands, change the project or decide a result: <strong>the gates decide what is accepted, from the evidence.</strong>
+        </p>
+      </div>
+
+      <!-- Docker and receipts -->
+      <div id="p4-docker" class="arch-panel">
+        <div class="diagram">
+          <div class="dia-row">
+            <div class="dia-box c-dark dock-host">
+              <h5>On the host</h5>
+              <ul>
+                <li>The loop</li>
+                <li>The model and advisor requests</li>
+                <li>Web search and page reads</li>
+                <li>The record</li>
+                <li>The final report</li>
+              </ul>
+              <div class="meta">SAG itself runs on your machine.</div>
+            </div>
+            <div class="dia-bidi dia-bidi-wrap">
+              <div class="dia-bidi-item">tool calls <span class="dir-h">&rarr;</span><span class="dir-v">&darr;</span></div>
+              <div class="dia-bidi-item dia-bidi-mid">docker exec</div>
+              <div class="dia-bidi-item"><span class="dir-h">&larr;</span><span class="dir-v">&uarr;</span> receipts &middot; artifacts &middot; test reports</div>
+            </div>
+            <div class="dia-section dia-grow">
+              <div class="dia-section-header c-red">Docker container &middot; sag-&lt;project&gt;</div>
+              <div class="dock-grid">
+                <div class="dia-box c-dark">
+                  <h5>Checkout</h5>
+                  <ul>
+                    <li>/workspace/&lt;project&gt;</li>
+                    <li>No directory is mounted from the host</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-iris">
+                  <h5>Toolchain</h5>
+                  <ul>
+                    <li>JDK, Maven, Gradle</li>
+                    <li>Installed by the run</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-amber">
+                  <h5>Project commands</h5>
+                  <ul>
+                    <li>mvn &middot; gradle &middot; bash</li>
+                    <li>Every project command runs here</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-green">
+                  <h5>Evidence</h5>
+                  <ul>
+                    <li>/workspace/.setup_agent/</li>
+                    <li>One receipt per runner call</li>
+                    <li>verdict.json</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="dia-callout">
+          <p>Every Maven and Gradle command that goes through the build runner writes one <strong>receipt</strong> in the container: the command, its working directory, its exit code, the test report files it wrote or changed, each with a hash of its content, the commit, and the toolchain it ran on. <strong>A receipt is written once and never edited.</strong></p>
+          <div class="tag">Every project command runs in Docker &middot; SAG runs on the host</div>
+        </div>
+      </div>
+
+      <!-- One record, three views -->
+      <div id="p4-record" class="arch-panel">
+        <div class="diagram">
+          <div class="dia-row rec-row">
+            <div class="dia-section">
+              <div class="dia-section-header c-dark">The record</div>
+              <div class="dia-col">
+                <div class="dia-box c-dark">
+                  <h5 class="dia-file">control_events.jsonl</h5>
+                  <ul>
+                    <li>The ledger, written on the host, append-only</li>
+                    <li>Every call, result and grading, with each turn's time and tokens</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-green">
+                  <h5 class="dia-file">verdict.json</h5>
+                  <ul>
+                    <li>The result, written once when the evidence is fixed</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-amber">
+                  <h5>Receipts and container files</h5>
+                  <ul>
+                    <li>Count as evidence only when the ledger recorded their exact bytes</li>
+                  </ul>
+                </div>
+              </div>
+            </div>
+            <div class="dia-arrow"><span class="arr">&rarr;</span><span class="lbl">read only</span></div>
+            <div class="dia-section">
+              <div class="dia-section-header c-dark">Two read-only derivations</div>
+              <div class="dia-col">
+                <div class="dia-box c-iris">
+                  <h5>01 &middot; Trajectory</h5>
+                  <ul>
+                    <li>The run as turns: the call, its result, the grading, the time and the tokens</li>
+                  </ul>
+                  <div class="meta">sag trajectory</div>
+                </div>
+                <div class="dia-box c-iris">
+                  <h5>02 &middot; Result card</h5>
+                  <ul>
+                    <li>Seven rows in a fixed order: CI command &middot; Official CI &middot; Not confirmed by SAG &middot; Run &middot; Summary &middot; Coverage &middot; Report</li>
+                  </ul>
+                  <div class="meta">sag result</div>
+                </div>
+              </div>
+            </div>
+            <div class="dia-arrow"><span class="arr">&rarr;</span><span class="lbl">feeds</span></div>
+            <div class="dia-section">
+              <div class="dia-section-header c-dark">Three views</div>
+              <div class="dia-col">
+                <div class="dia-box c-dark">
+                  <h5>01 &middot; Terminal</h5>
+                  <ul>
+                    <li>Turn stream while the run goes, result block when it ends</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-dark">
+                  <h5>02 &middot; Report</h5>
+                  <ul>
+                    <li>setup-report-&lt;timestamp&gt;.md, rendered on the host at run end</li>
+                  </ul>
+                </div>
+                <div class="dia-box c-dark">
+                  <h5>03 &middot; Workbench</h5>
+                  <ul>
+                    <li>The local web UI</li>
+                  </ul>
+                  <div class="meta">sag ui</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="explain">
+          <strong>One record feeds the terminal, the report and the Workbench.</strong> The block at the end of a run, the Result section of the report and the Workbench's result band are three renderings of the one result card, so they cannot describe the same run differently. <strong>Console logs are never a source:</strong> they show what the loop was doing, not what it recorded.
+        </p>
+      </div>
     </div>
 
+    <div class="arch-view v-030">
+      <p class="ver-note">The design described in the ICSE-NIER '26 paper.</p>
+
+      <div class="arch-tabs" role="radiogroup" aria-label="0.3.0 paper diagrams">
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-overview" checked><label class="arch-tab" for="a3-overview">Overview</label>
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-dual"><label class="arch-tab" for="a3-dual">Dual-Model</label>
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-docker"><label class="arch-tab" for="a3-docker">Docker</label>
+        <input class="vh-radio" type="radio" name="arch-030" id="a3-verify"><label class="arch-tab" for="a3-verify">Validation</label>
+      </div>
+
     <!-- Overview -->
-    <div id="p-overview" class="arch-panel active">
+    <div id="p-overview" class="arch-panel">
       <div class="diagram arch-overview">
         <div class="arch-grid">
 
@@ -517,6 +879,7 @@
         <p>LLMs hallucinate — especially about success. The File Validator uses the <strong>file system as ground truth</strong>, not the model's interpretation of command output. This dual-source feedback means even smaller, cheaper models drive the action loop reliably, enabling the <strong>84.4% success rate with mini models</strong>.</p>
         <div class="tag">Hallucination-Resistant by Design</div>
       </div>
+    </div>
     </div>
   </div>
 </div>
