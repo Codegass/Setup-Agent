@@ -164,12 +164,96 @@ header.g {
   justify-content: flex-end;
 }
 
-.nav-end small {
+/* ============================================================
+   VERSION SWITCH
+   v0.3.0 (the paper's design and data) is checked in the markup; choosing
+   v0.4.0 (under development) swaps every .v-040 alternate in for its .v-030
+   twin, page-wide. The plain rule keeps 0.4.0 hidden in a browser without
+   :has, so it shows v0.3.0 only, never both.
+   ============================================================ */
+
+.v-040 { display: none; }
+body:has(#ver-040:checked) .v-040 { display: block; }
+body:has(#ver-040:checked) .g.v-040 { display: grid; }
+body:has(#ver-040:checked) .v-030 { display: none; }
+
+/* The switch and the panel tabs are named radio groups: each radio is
+   hidden but focusable and sits right before its label, the visible
+   control. */
+.vh-radio {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.nav-end { padding-left: 12px; padding-right: 12px; }
+
+.ver-switch { display: flex; }
+
+/* v0.4.0's label is two lines: the number, then "under development"
+   ("dev" where the nav cell is narrow). */
+.ver-opt {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  min-height: 36px;
+  padding: 4px 8px;
   font-family: var(--mono);
-  font-size: 0.75rem;
-  letter-spacing: 0.12em;
+  font-size: 0.6875rem;
+  letter-spacing: 0.06em;
+  line-height: 1.25;
+  white-space: nowrap;
+  color: var(--fg-dim);
+  border: 1px solid var(--border);
+  cursor: pointer;
+  transition: color 0.2s, background 0.2s;
+}
+
+.ver-opt ~ .ver-opt { border-left: none; }
+.ver-opt:hover { color: var(--fg); }
+
+.ver-long,
+.ver-short {
+  font-size: 0.5625rem;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
-  color: var(--fg-faint);
+}
+
+.ver-short { display: none; }
+
+@media (max-width: 640px), (min-width: 901px) and (max-width: 1299px) {
+  .ver-long { display: none; }
+  .ver-short { display: block; }
+}
+
+.ver-switch .vh-radio:checked + .ver-opt {
+  color: var(--paper);
+  background: var(--iris);
+  border-color: var(--iris);
+}
+
+.ver-switch .vh-radio:focus-visible + .ver-opt {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
+/* v0.4.0 has no results yet: a line in place of the paper's numbers. The
+   paper's cells sit in a wrapper that leaves them in the grid. */
+.paper-results { display: contents; }
+
+.results-pending p {
+  max-width: 760px;
+  padding: 8px 4px 20px;
+  font-size: 1rem;
+  line-height: 1.7;
+  font-weight: 300;
+  color: var(--fg-dim);
 }
 
 /* ============================================================
@@ -1007,80 +1091,25 @@ header.g {
 
 .arch-tab:hover { color: var(--fg-dim); }
 
-/* The version switch and the panel tabs are named radio groups: each radio
-   is hidden but focusable and sits right before its label, the visible
-   control. Each group's first radio is checked in the markup, so the page
-   needs no JavaScript. */
-.vh-radio {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  border: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
-}
-
-/* Page-wide version alternates (.v-040 / .v-030): the Architecture views,
-   the Get started intro and the design Features cards. The plain rule keeps
-   0.3.0 hidden in a browser without :has, so it shows the 0.4.0 copy only. */
-.v-030 { display: none; }
-body:has(#ver-030:checked) .v-030 { display: block; }
-body:has(#ver-030:checked) .v-040 { display: none; }
-
-.ver-switch {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  margin-bottom: 16px;
-}
-
-.ver-caption {
-  font-family: var(--mono);
-  font-size: 0.6875rem;
-  letter-spacing: 0.1em;
-  text-transform: uppercase;
-  color: var(--fg-faint);
-  margin-right: 12px;
-}
-
-.ver-opt {
-  display: inline-flex;
-  align-items: center;
-  min-height: 44px;
-  padding: 0 16px;
-  font-family: var(--mono);
-  font-size: 0.75rem;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--fg-dim);
-  border: 1px solid var(--border);
-  cursor: pointer;
-  transition: color 0.2s, background 0.2s;
-}
-
-.ver-opt ~ .ver-opt { border-left: none; }
-.ver-opt:hover { color: var(--fg); }
-
-.ver-switch .vh-radio:checked + .ver-opt {
-  color: var(--paper);
-  background: var(--iris);
-  border-color: var(--iris);
-}
-
-.ver-switch .vh-radio:focus-visible + .ver-opt {
-  outline: 2px solid var(--ink);
-  outline-offset: 2px;
-}
-
 .ver-note {
   font-size: 0.8125rem;
   line-height: 1.6;
   color: var(--fg-dim);
   font-weight: 300;
   max-width: 700px;
+}
+
+.dev-tag {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 1px 6px;
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--status-warn);
+  border: 1px solid currentColor;
 }
 
 .arch-view .arch-tabs { margin-top: 20px; }
@@ -1111,11 +1140,11 @@ body:has(#ver-030:checked) .v-040 { display: none; }
 .arch-tabs:has(#a3-docker:checked) ~ #p-docker,
 .arch-tabs:has(#a3-verify:checked) ~ #p-verify { display: block; }
 
-/* Without :has the controls cannot switch anything: hide them and stack
-   every 0.4.0 panel instead. */
+/* Without :has nothing can switch: the page stays on v0.3.0, its paper
+   panels stack without tabs, and the switch offers v0.3.0 only. */
 @supports not selector(:has(*)) {
-  .ver-switch,
-  .arch-view .arch-tabs { display: none; }
+  .arch-view .arch-tabs,
+  .ver-switch label[for="ver-040"] { display: none; }
   .arch-view .arch-panel { display: block; }
 }
 
@@ -2080,7 +2109,8 @@ body:has(#ver-030:checked) .v-040 { display: none; }
   }
 
   .nav-brand { grid-column: 1; grid-row: 1; }
-  .nav-end { grid-column: 2; grid-row: 1; }
+  .nav-end { grid-column: 2; grid-row: 1; padding-left: 8px; padding-right: 8px; }
+  .ver-opt { min-height: 44px; padding: 4px 6px; }
   .nav-link { min-height: 44px; }
 
   /* Hero stacks: text on paper above, the iris block with the figure below. */
